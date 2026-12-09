@@ -27,6 +27,7 @@ public:
     double upload_seconds() const { return upload_s_; }
     int vocab() const { return vocab_; }
     void reset();
+    void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
 
 private:

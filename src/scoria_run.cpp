@@ -17,11 +17,22 @@ int main(int argc, char** argv) {
     std::vector<int> ids;
     int gen = 0, ctx = 8192;
     const char* dump = nullptr;
+    int seek = 0;
+    bool quiet = false;   // no per-position top-5 (and no logits copy) while feeding ids
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
             for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
         } else if (!strcmp(argv[i], "--gen") && i + 1 < argc) gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--seek") && i + 1 < argc) seek = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--quiet")) quiet = true;
+        else if (!strcmp(argv[i], "--ids-file") && i + 1 < argc) {
+            FILE* f = fopen(argv[++i], "r");
+            if (!f) { perror("ids-file"); return 2; }
+            int v; char c;
+            while (fscanf(f, "%d", &v) == 1) { ids.push_back(v); if (fscanf(f, "%c", &c) != 1) break; }
+            fclose(f);
+        }
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
     }
     scoria::ModelOptions opt;
@@ -31,9 +42,12 @@ int main(int argc, char** argv) {
     printf("loaded in %.1f s (upload %.1f s)\n",
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.upload_seconds());
     FILE* df = dump ? fopen(dump, "wb") : nullptr;
-    int pos = 0, next = -1;
+    int pos = seek, next = -1;
+    if (seek) m.seek(seek);
+    auto tp = std::chrono::steady_clock::now();
     for (int id : ids) {
         next = m.step(id, pos++);
+        if (quiet) continue;
         const auto& lg = m.logits();
         if (df) fwrite(lg.data(), 4, lg.size(), df);
         std::vector<int> idx(lg.size());
@@ -44,6 +58,10 @@ int main(int argc, char** argv) {
         printf("\n");
     }
     if (df) fclose(df);
+    {
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+        printf("fed %zu tokens one step each in %.3f s = %.1f tok/s (teacher-forced decode)\n", ids.size(), s, ids.size() / s);
+    }
     if (gen > 0) {
         std::vector<int> out;
         auto t1 = std::chrono::steady_clock::now();

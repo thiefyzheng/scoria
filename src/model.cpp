@@ -269,6 +269,26 @@ Model::~Model() {
     for (auto* w : L_) delete w;  // device buffers are released with the process (prototype)
 }
 
+__global__ void fill_rand(__half* p, size_t n, uint32_t seed) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        uint32_t h = (uint32_t)i * 2654435761u ^ seed;
+        h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; h *= 3266489917u; h ^= h >> 16;
+        p[i] = __float2half(((h & 0xffff) / 65536.f - 0.5f) * 3.f);
+    }
+}
+
+void Model::seek(int pos) {
+    uint32_t seed = 1;
+    for (auto* w : L_) {
+        if (w->gdn) continue;
+        fill_rand<<<1024, 256, 0, st_>>>(w->qc.K, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+        fill_rand<<<1024, 256, 0, st_>>>(w->qc.V, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+        fill_rand<<<1024, 256, 0, st_>>>(w->qc.Ik, (size_t)(pos / qsa::GS) * qsa::ID, seed++);
+    }
+    HIPCHECK(hipStreamSynchronize(st_));
+    tokens_.resize(pos, 0);
+}
+
 void Model::reset() {
     for (auto* w : L_)
         if (w->gdn) {
@@ -407,6 +427,7 @@ void Model::enqueue(int parity) {
     pn_ = 0;
     auto* acc = static_cast<hc::Acc*>(hc_acc_);
     constexpr int NB = 96;
+    constexpr int NBU = NB;
     const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
     // hc accumulators: mix m of the step uses acc[m & 1] (the final mixer acc[2]); each up_mix zeroes the buffer of
     // the next mix, which nothing reads at that point. The pending residual combine (res += blk * inject) is applied
@@ -417,9 +438,9 @@ void Model::enqueue(int parity) {
     bool pending = false;
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
         hc::Acc* a = acc_of(mix_i);
-        if (!skip("hcdown")) hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
+        hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
         mark("hc down_partial");
-        if (!skip("hcup")) hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1));
+        hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1));
         mark("hc up_mix");
         ++mix_i;
         pending = false;
@@ -539,7 +560,7 @@ void Model::enqueue(int parity) {
                                                pending ? blk_ : nullptr, inject_);
         mark("final hc down");
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
-        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
+        hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
                                         acc_of(n_mix + 1));
         mark("final hc up");
         if (!skip("head")) gemv(mat("lm_head.weight"), mixed_, logits_d_);
