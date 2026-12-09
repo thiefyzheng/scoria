@@ -44,13 +44,16 @@ def dense_class(n):
 
 def parse_spec(s):
     d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None,
-         "attn": None, "gdn": None, "shexp": None, "pleproj": None}
+         "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None}
     for kv in s.split(","):
         k, v = kv.split("=")
         d[k] = v
     for k in ("head", "hc", "attn", "gdn", "shexp", "pleproj"):
         if d[k] is None:
             d[k] = d["dense"]
+    for k in ("egu", "edn"):
+        if d[k] is None:
+            d[k] = d["experts"]
     return d
 
 
@@ -59,6 +62,11 @@ def fq(w, enc):
         return w
     if enc == "f16":  # control: fp16 rounding (~5e-4 relative), far below int8
         return w.half().float()
+    if enc == "q4g32s":
+        return SP.dec_q4g32(SP.enc_q4g32s(w), list(w.shape))
+    m = re.fullmatch(r"q(\d)g(\d+)(a?)", enc)
+    if m and enc != "q4g32":
+        return SP.fq_qbits(w, int(m.group(1)), int(m.group(2)), asym=bool(m.group(3)))
     shape = list(w.shape)
     if enc == "q4g32" and len(shape) == 3:
         return SP.decode(SP.encode(w, enc), enc, shape)
@@ -68,8 +76,10 @@ def fq(w, enc):
 def fake_quant_layer(layer, spec):
     with torch.no_grad():
         for n, p in layer.named_parameters():
-            if n.endswith(("experts.gate_up_proj", "experts.down_proj")):
-                p.copy_(fq(p.data, spec["experts"]))
+            if n.endswith("experts.gate_up_proj"):
+                p.copy_(fq(p.data, spec["egu"]))
+            elif n.endswith("experts.down_proj"):
+                p.copy_(fq(p.data, spec["edn"]))
             elif DENSE.search(n):
                 p.copy_(fq(p.data, spec[dense_class(n)]))
 

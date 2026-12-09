@@ -147,6 +147,57 @@ def dec_q4g32(p, shape):
     return (u * s).reshape(shape)
 
 
+def _groups(w, g):
+    k = w.shape[-1]
+    return w.float().reshape(-1, k // g, g)
+
+
+def enc_q4g32s(w, cands=(0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10)):
+    """q4g32 storage, scale chosen per group from m/-8 * f (f in cands) to minimise the squared error.
+    Same decode as q4g32."""
+    shp = w.shape
+    k = shp[-1]
+    g = _groups(w, 32)
+    idx = g.abs().argmax(dim=-1, keepdim=True)
+    m = torch.gather(g, -1, idx)
+    best_err, best_u, best_d = None, None, None
+    for f in cands:
+        d16 = (m / -8.0 * f).to(torch.float16)
+        df = d16.float()
+        inv = torch.where(df != 0, 1.0 / df, torch.zeros_like(df))
+        u = torch.round(g * inv + 8.0).clamp(0, 15)
+        err = ((u - 8.0) * df - g).pow(2).sum(-1, keepdim=True)
+        if best_err is None:
+            best_err, best_u, best_d = err, u, d16
+        else:
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_u = torch.where(better, u, best_u)
+            best_d = torch.where(better, d16, best_d)
+    u = best_u.to(torch.uint8).reshape(-1, k)
+    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+    return {"codes": packed, "scales": best_d.reshape(-1, k // 32).contiguous()}
+
+
+def fq_qbits(w, bits, g, asym=False):
+    """Fake-quant only (no packed layout yet): symmetric or asymmetric b-bit, f16 scale (and f16 min) per group."""
+    x = _groups(w, g)
+    if asym:
+        lo, hi = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
+        d = ((hi - lo) / (2 ** bits - 1)).to(torch.float16).float()
+        lo = lo.to(torch.float16).float()
+        inv = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
+        q = torch.round((x - lo) * inv).clamp(0, 2 ** bits - 1)
+        return (q * d + lo).reshape(w.shape)
+    half = 2 ** (bits - 1)
+    idx = x.abs().argmax(dim=-1, keepdim=True)
+    m = torch.gather(x, -1, idx)
+    d = (m / -half).to(torch.float16).float()
+    inv = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
+    q = torch.round(x * inv).clamp(-half, half - 1)
+    return (q * d).reshape(w.shape)
+
+
 def enc_q8_0(w):
     r, k = w.shape
     g = w.float().reshape(r, k // 32, 32)
