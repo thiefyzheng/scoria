@@ -286,3 +286,36 @@ device memory). 78.3 → 88.8 tok/s on a 128-token greedy run, bit-identical log
 - **The dense-q6_K-base row is unexplained.** It came out *worse* than all-q5_K. llama-quantize's per-ftype
   overrides (q6_K base changes the attn/ssm picks) are the likely reason, so I take no conclusion from it.
 - **The eval is deterministic.** The q8_0 control shows zero KLD, so differences at the 0.003 level are real.
+
+### Expert formats, larger sample (6 x 512 wiki tokens = 1536 scored positions; dense BF16, KLD vs BF16)
+
+| experts | bpw | KLD | top-1 |
+|---|---:|---:|---:|
+| q4g32 (RTN) | 4.5 | 0.0769 | 90.1% |
+| gate/up q4g32, down q5g64 | 4.75 | 0.0688 | 89.4% |
+| gate q4g32, up/down q5g64 | 5.0 | 0.0577 | 90.6% |
+| q5g64 | 5.25 | 0.0440 | 91.7% |
+| q5g32 | 5.5 | 0.0445 | 92.1% |
+| head only q5g32 | — | 0.0037 | 95.8% |
+| head only q6g32 (2 x 256 sample) | — | 0.00095 | 97.6% |
+| head only q4g32 (2 x 256 sample) | — | 0.0162 | 92.1% |
+
+- **Group size:** q5 at group 64 is as good as group 32, so group 64 it is.
+- **Gate vs up:** at 4–5 bits the up projection is the more sensitive half, as in llama.cpp. Moving up to 5 bits buys
+  0.011; moving down buys 0.008.
+- **The head:** q6g32 is nearly free (+0.001) and saves about 110 MB against i8g64. q5 (+0.004) and q4 (+0.016) are
+  not free.
+
+**VRAM budget.** Usable VRAM is about 23.4 GiB. Non-expert GPU weights are 2.72 GiB and scratch is about 0.3 GiB.
+
+| context | KV | KV size | expert budget | fits |
+|---|---|---:|---:|---|
+| 128K | fp16 | 2.56 GiB | ~17.8 GiB, ~4.7 bpw | gate/up q4 + down q5g64 (4.75) only just |
+| 128K | int8 | 1.36 GiB | ~19.0 GiB, ~5.0 bpw | gate q4g32 + up/down q5g64 (5.0) |
+| 256K | int8 | 2.7 GiB | ~17.7 GiB, ~4.7 bpw | — |
+
+At 128K, int8 KV plus the 5.0-bpw mix (about 0.058 + 0.003) beats fp16 KV plus 4.75 bpw (0.069). A q6 head buys
+another ~0.1 GiB.
+
+These are budget estimates; measure them on the real pack before choosing. Next steps for quality are better 4-bit
+rounding (asymmetric/K-quant-style or GPTQ) for gate, and the packed q5g64 format plus kernels.
