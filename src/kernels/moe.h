@@ -5,6 +5,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
 #include <cstdint>
 
 namespace scoria::moe {
@@ -102,6 +103,87 @@ __global__ void combine(const float* __restrict__ y, const float* __restrict__ w
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= H) return;
     float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < TOPK; ++s) a += w[s] * y[s * H + n];
+    out[n] = a;
+}
+
+// Router: logits[e] = Wr[e] . x for e < 256 (bf16 weights), plus logits[256] = shared_expert_gate . x.
+// grid 33 (8 waves per block, a wave per row; block 32 does only row 256), block 256.
+__global__ void __launch_bounds__(256) router_logits(const __hip_bfloat16* __restrict__ Wr,
+                                                     const __hip_bfloat16* __restrict__ Wsg, const float* __restrict__ x,
+                                                     float* __restrict__ logits) {
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row > 256) return;
+    const __hip_bfloat16* w = row < 256 ? Wr + (size_t)row * H : Wsg;
+    float a = 0.f;
+    for (int k = lane * 8; k < H; k += 256) {
+        const uint4 v = *reinterpret_cast<const uint4*>(w + k);
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            a += __uint_as_float(u[j] << 16) * x[k + 2 * j];
+            a += __uint_as_float(u[j] & 0xffff0000u) * x[k + 2 * j + 1];
+        }
+    }
+    for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+    if (lane == 0) logits[row] = a;
+}
+
+// top-8 of 256 logits; weights = softmax over the selected 8 (= softmax then renormalize, norm_topk_prob).
+// Also sgate = sigmoid(logits[256]). grid 1, block 256.
+template <int TOPK>
+__global__ void __launch_bounds__(256) router_topk(const float* __restrict__ logits, int* __restrict__ ids,
+                                                   float* __restrict__ w, float* __restrict__ sgate) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ float sel_v[TOPK];
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    float v = logits[t];
+    for (int k = 0; k < TOPK; ++k) {
+        float m = v;
+        int mi = t;
+        for (int o = 16; o; o >>= 1) {
+            const float om = __shfl_xor(m, o, 32);
+            const int oi = __shfl_xor(mi, o, 32);
+            if (om > m || (om == m && oi < mi)) { m = om; mi = oi; }
+        }
+        if (lane == 0) { bv[wv] = m; bi[wv] = mi; }
+        __syncthreads();
+        if (t == 0) {
+            float bm = bv[0];
+            int b = bi[0];
+            for (int i = 1; i < 8; ++i)
+                if (bv[i] > bm || (bv[i] == bm && bi[i] < b)) { bm = bv[i]; b = bi[i]; }
+            ids[k] = b;
+            sel_v[k] = bm;
+        }
+        __syncthreads();
+        if (t == ids[k]) v = -INFINITY;
+        __syncthreads();
+    }
+    if (t == 0) {
+        float mx = sel_v[0], z = 0.f;
+        for (int k = 0; k < TOPK; ++k) z += __expf(sel_v[k] - mx);
+        for (int k = 0; k < TOPK; ++k) w[k] = __expf(sel_v[k] - mx) / z;
+        *sgate = 1.f / (1.f + __expf(-logits[256]));
+    }
+}
+
+// shared expert activation: h[i] = silu(gu[i]) * gu[F + i]   (gu = [gate(512) | up(512)] from one GEMV pass)
+__global__ void shexp_act(const float* __restrict__ gu, float* __restrict__ h) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < F) { const float g = gu[i]; h[i] = g / (1.f + __expf(-g)) * gu[F + i]; }
+}
+
+// moe_out[n] = sum_slot w[slot] * y[slot][n] + sgate * shexp[n]
+template <int TOPK>
+__global__ void combine_shared(const float* __restrict__ y, const float* __restrict__ w,
+                               const float* __restrict__ shexp, const float* __restrict__ sgate,
+                               float* __restrict__ out) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= H) return;
+    float a = *sgate * shexp[n];
 #pragma unroll
     for (int s = 0; s < TOPK; ++s) a += w[s] * y[s * H + n];
     out[n] = a;

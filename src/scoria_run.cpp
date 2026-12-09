@@ -1,0 +1,57 @@
+// scoria-run: feed token ids one decode step at a time, print the top-5 after each, optionally greedy-generate,
+// and dump the logits of every fed position (for comparison with ref/ref_forward.py).
+// usage: scoria-run PACK --ids 1,2,3 [--gen N] [--dump logits.bin] [--ctx N]
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "model.h"
+
+int main(int argc, char** argv) {
+    if (argc < 3) { fprintf(stderr, "usage: scoria-run PACK --ids a,b,c [--gen N] [--dump FILE] [--ctx N]\n"); return 2; }
+    std::vector<int> ids;
+    int gen = 0, ctx = 8192;
+    const char* dump = nullptr;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
+            for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
+        } else if (!strcmp(argv[i], "--gen") && i + 1 < argc) gen = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
+    }
+    scoria::ModelOptions opt;
+    opt.max_ctx = ctx;
+    auto t0 = std::chrono::steady_clock::now();
+    scoria::Model m(argv[1], opt);
+    printf("loaded in %.1f s (upload %.1f s)\n",
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.upload_seconds());
+    FILE* df = dump ? fopen(dump, "wb") : nullptr;
+    int pos = 0, next = -1;
+    for (int id : ids) {
+        next = m.step(id, pos++);
+        const auto& lg = m.logits();
+        if (df) fwrite(lg.data(), 4, lg.size(), df);
+        std::vector<int> idx(lg.size());
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+        printf("pos %3d tok %6d -> top5", pos - 1, id);
+        for (int j = 0; j < 5; ++j) printf(" %d(%.3f)", idx[j], lg[idx[j]]);
+        printf("\n");
+    }
+    if (df) fclose(df);
+    if (gen > 0) {
+        std::vector<int> out;
+        auto t1 = std::chrono::steady_clock::now();
+        for (int i = 0; i < gen; ++i) { out.push_back(next); next = m.step(next, pos++); }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        printf("generated:");
+        for (int t : out) printf(" %d", t);
+        printf("\n%d tokens in %.3f s = %.1f tok/s (unfused baseline)\n", gen, s, gen / s);
+    }
+    return 0;
+}

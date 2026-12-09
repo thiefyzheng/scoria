@@ -51,4 +51,48 @@ __global__ void __launch_bounds__(256) i8g(const int8_t* __restrict__ W, const _
     }
 }
 
+// Small bf16 GEMV: y[n] = W[n] . x, wave per row, K % 256 == 0. grid ceil(N/8), block 256.
+__global__ void __launch_bounds__(256) bf16(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                            float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const uint16_t* w = W + (size_t)row * K;
+    float a = 0.f;
+    for (int k = lane * 8; k < K; k += 256) {
+        const uint4 v = *reinterpret_cast<const uint4*>(w + k);
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            a += __uint_as_float(u[j] << 16) * x[k + 2 * j];
+            a += __uint_as_float(u[j] & 0xffff0000u) * x[k + 2 * j + 1];
+        }
+    }
+    for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+    if (lane == 0) y[row] = a;
+}
+
+// argmax over n floats, one block of 1024 (two-pass not needed for 248k: strided scan)
+__global__ void __launch_bounds__(1024) argmax(const float* __restrict__ x, int n, int* __restrict__ out,
+                                               float* __restrict__ outv) {
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    float m = -INFINITY;
+    int mi = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (x[i] > m) { m = x[i]; mi = i; }
+    for (int o = 16; o; o >>= 1) {
+        const float om = __shfl_xor(m, o, 32);
+        const int oi = __shfl_xor(mi, o, 32);
+        if (om > m || (om == m && oi < mi)) { m = om; mi = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) { bv[threadIdx.x >> 5] = m; bi[threadIdx.x >> 5] = mi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < 32; ++i)
+            if (bv[i] > bv[0] || (bv[i] == bv[0] && bi[i] < bi[0])) { bv[0] = bv[i]; bi[0] = bi[i]; }
+        *out = bi[0];
+        if (outv) *outv = bv[0];
+    }
+}
+
 }  // namespace scoria::gemv

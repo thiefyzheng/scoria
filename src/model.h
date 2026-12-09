@@ -1,0 +1,71 @@
+// Qwen4-35B-A3B decode engine, first assembly: one token per step, plain kernel launches on one stream
+// (no persistent kernel yet). Correctness first: this is the baseline the fused megakernel must match.
+#pragma once
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "pack.h"
+
+namespace scoria {
+
+struct ModelOptions {
+    int max_ctx = 8192;
+};
+
+class Model {
+public:
+    Model(const std::string& pack_path, const ModelOptions& opt);
+    ~Model();
+    // Run one token at position pos (positions must be fed in order from 0). Returns argmax; logits() on host.
+    int step(int token, int pos);
+    const std::vector<float>& logits();
+    double upload_seconds() const { return upload_s_; }
+    int vocab() const { return vocab_; }
+    void reset();
+
+private:
+    struct Mat { const int8_t* codes; const __half* scales; int N, K; };
+    struct LayerW;
+    void gemv(const Mat& m, const float* x, float* y);
+    Mat mat(const std::string& name) const;
+    const float* f32(const std::string& name) const;
+    const void* raw(const std::string& name) const;
+    void ple_embed(int pos);
+
+    Pack pack_;
+    ModelOptions opt_;
+    hipStream_t st_ = nullptr;
+    double upload_s_ = 0;
+    int vocab_ = 0, n_layers_ = 0;
+    std::vector<std::string> layer_types_;
+    std::vector<LayerW*> L_;
+    // host-side PLE
+    std::vector<int64_t> ple_mult_, ple_off_, ple_size_;
+    std::vector<int> tokens_;
+    int eos_ = 0;
+    // device buffers
+    float *res_ = nullptr, *mixed_ = nullptr, *inject_ = nullptr, *blk_ = nullptr, *tmp_ = nullptr, *tmp2_ = nullptr;
+    float *logits_d_ = nullptr, *gam_all_ = nullptr;
+    void* hc_acc_ = nullptr;
+    float *emb_h_ = nullptr, *emb_d_ = nullptr;  // pinned host staging + device (token embedding / PLE rows)
+    float *ple_key_ = nullptr, *ple_val_ = nullptr, *ple_state_ = nullptr;
+    int *ids_ = nullptr, *argmax_d_ = nullptr;
+    float *w_ = nullptr, *sgate_ = nullptr, *rlogits_ = nullptr, *ey_ = nullptr;
+    __half *xh_ = nullptr, *eh_ = nullptr;
+    float* inv_freq_ = nullptr;
+    // qsa scratch
+    float *qf_ = nullptr, *qgate_ = nullptr, *iq_ = nullptr, *score_ = nullptr, *pm_ = nullptr, *pl_ = nullptr,
+          *pacc_ = nullptr;
+    int *selg_ = nullptr, *nsel_ = nullptr;
+    // final mixer (padded copy of the down matrix to the 272-wide layout)
+    int8_t* fin_codes_ = nullptr;
+    __half* fin_scales_ = nullptr;
+    std::vector<float> logits_h_;
+    bool logits_valid_ = false;
+};
+
+}  // namespace scoria

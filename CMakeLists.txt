@@ -10,8 +10,9 @@ endif()
 
 find_package(hip REQUIRED)
 
-add_library(scoria_core STATIC src/pack.cpp)
-set_source_files_properties(src/pack.cpp PROPERTIES LANGUAGE HIP)
+add_library(scoria_core STATIC src/pack.cpp src/model.cpp)
+set_source_files_properties(src/pack.cpp src/model.cpp PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS -munsafe-fp-atomics)
 target_include_directories(scoria_core PUBLIC src third_party)
 target_link_libraries(scoria_core PUBLIC hip::host)
 
@@ -39,3 +40,7 @@ add_executable(test_hc tests/test_hc.cpp)
 set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)
 target_compile_options(test_hc PRIVATE -munsafe-fp-atomics)
 target_link_libraries(test_hc PRIVATE scoria_core)
+
+add_executable(scoria-run src/scoria_run.cpp)
+set_source_files_properties(src/scoria_run.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(scoria-run PRIVATE scoria_core)
