@@ -3,6 +3,7 @@
 // usage: scoria-run PACK --ids 1,2,3 [--gen N] [--dump logits.bin] [--ctx N]
 #include <algorithm>
 #include <chrono>
+#include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,8 +43,11 @@ int main(int argc, char** argv) {
     opt.kv_bits = kvb;
     auto t0 = std::chrono::steady_clock::now();
     scoria::Model m(argv[1], opt);
-    printf("loaded in %.1f s (upload %.1f s)\n",
-           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.upload_seconds());
+    size_t vfree = 0, vtot = 0;
+    (void)hipMemGetInfo(&vfree, &vtot);
+    printf("loaded in %.1f s (upload %.1f s); VRAM used %.2f GiB of %.2f GiB\n",
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.upload_seconds(),
+           (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
     FILE* df = dump ? fopen(dump, "wb") : nullptr;
     int pos = seek, next = -1;
     if (seek) m.seek(seek);
