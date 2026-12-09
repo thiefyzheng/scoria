@@ -878,6 +878,11 @@ void Model::run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::
         HIPCHECK(hipStreamBeginCapture(st_, hipStreamCaptureModeGlobal));
         fn();
         HIPCHECK(hipStreamEndCapture(st_, &g));
+        if (getenv("SCORIA_GRAPH_NODES")) {
+            size_t nn = 0;
+            HIPCHECK(hipGraphGetNodes(g, nullptr, &nn));
+            fprintf(stderr, "graph key %d: %zu nodes\n", key, nn);
+        }
         HIPCHECK(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
         HIPCHECK(hipGraphDestroy(g));
     }
@@ -908,7 +913,8 @@ void Model::step_batch(const int* tokens, int M, int pos0, int* out) {
     const bool keep = vM_ < 0;   // set by step_verify
     run_graph(bgraph_, (M * 2 + parity0) * 2 + keep, [&] { enqueue_batch(M, parity0, keep); });
     HIPCHECK(hipStreamSynchronize(st_));
-    if (prof_ && pos0 >= 8) {
+    static const int prof_from = getenv("SCORIA_PROF_FROM") ? atoi(getenv("SCORIA_PROF_FROM")) : 8;
+    if (prof_ && pos0 >= prof_from) {
         for (int i = 1; i < pn_; ++i) {
             float ms; HIPCHECK(hipEventElapsedTime(&ms, pev_[i - 1], pev_[i]));
             psum_[plab_[i]] += ms;
@@ -973,7 +979,7 @@ const std::vector<float>& Model::batch_logits(int m) {
 // experiment: expert ids t*8+k (mode 1, consecutive) or (t*8+k)*31 % 256 (mode 2, scattered)
 __global__ void fake_ids(int* ids, int M, int mode) {
     const int i = threadIdx.x;
-    if (i < 8 * M) ids[i] = mode == 1 ? i : (i * 31) % 256;
+    if (i < 8 * M) ids[i] = mode == 1 ? i : mode == 3 ? (i & 7) * 29 : (i * 31) % 256;   // 3: every token the same 8
 }
 
 void Model::hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
@@ -1055,8 +1061,11 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             const int ss = opt_.max_ctx / qsa::GS + 1;
             qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, M), 256, 0, st_>>>(q, k, v, w->qp, w->qc, pp, qf_, qgate_, TS);
             qsa::prep_index<<<dim3(qsa::IH + 1, M), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pp, iq_, TS);
-            qsa::index_scores<<<dim3(score_blocks, M), 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss);
-            qsa::select_topk2<<<dim3(1, M), 1024, 0, st_>>>(score_, pp, selg_, nsel_, ss);
+            mark("qsa prep");
+            if (!skip("qsascore")) qsa::index_scores<<<dim3(score_blocks, M), 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss);
+            mark("qsa score");
+            if (!skip("qsatopk")) qsa::select_topk2<<<dim3(1, M), 1024, 0, st_>>>(score_, pp, selg_, nsel_, ss);
+            mark("qsa topk");
             if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
             else qsa::attn_partial<<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
             qsa::attn_combine<<<dim3(qsa::NH, M), 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, TMP2(0), TS);
@@ -1089,6 +1098,10 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
     } else {
 
 #define GUR(MM) ((MM) >= 3 ? 2 : 1)
+#ifndef GUW_SEL
+#define GUW_SEL 4
+#endif
+#define GUW(MM) GUW_SEL   // waves per gateup_m block
 #define DNY(MM) false   // token-parallel down (2D grid of moe2::down): measured slower than down_m
 #define SPLIT(MM) false   // shared expert as its own launch: measured slower
 
@@ -1096,9 +1109,9 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         case MM: \
             if (SPLIT(MM)) moe2::shared_gateup_m<MM><<<moe2::SH_BLOCKS, 128, 0, st_>>>(MX(0), hc::NE, w->sh_gu.codes, \
                 w->sh_gu.scales, TMP(0), TS); \
-            if (skip("moegu")) {} else if (w->up5) moe2::gateup_m<MM, true, GUR(MM), SPLIT(MM)><<<8 * MM * (moe::F / (4 * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 128, 0, st_>>>( \
+            if (skip("moegu")) {} else if (w->up5) moe2::gateup_m<MM, true, GUR(MM), SPLIT(MM), GUW(MM)><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
                 w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
-            else moe2::gateup_m<MM, false, GUR(MM), SPLIT(MM)><<<8 * MM * (moe::F / (4 * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 128, 0, st_>>>( \
+            else moe2::gateup_m<MM, false, GUR(MM), SPLIT(MM), GUW(MM)><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
                 w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
             mark("moe gateup"); \
             if (skip("moedn")) {} else if (DNY(MM)) { \
