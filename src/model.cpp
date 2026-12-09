@@ -280,6 +280,11 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
+    if (const char* e = getenv("SCORIA_DUMP_IDS")) {
+        ids_dump_ = fopen(e, "wb");
+        use_graph_ = false;
+        HIPCHECK(hipHostMalloc((void**)&ids_pin_, 8 * 64 * sizeof(int)));
+    }
     if (opt_.max_ctx / qsa::GS > 64 * 1024) throw std::runtime_error("max_ctx above 256K: select_topk2 KPT too small");
     route_cnt_ = dalloc<int>(1);
     gdn_ssq_ = dalloc<float>(gdn::NV * 4);
@@ -445,6 +450,7 @@ int Model::step(int token, int pos) {
         enqueue(parity);
     }
     HIPCHECK(hipStreamSynchronize(st_));
+    if (ids_dump_) fwrite(ids_pin_, sizeof(int), 8 * n_layers_, ids_dump_);
     if (prof_ && pos >= 8) {   // skip warm-up / capture steps
         for (int i = 1; i < pn_; ++i) {
             float ms; HIPCHECK(hipEventElapsedTime(&ms, pev_[i - 1], pev_[i]));
@@ -570,6 +576,9 @@ void Model::enqueue(int parity) {
             if (!skip("route")) moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, mixed_,
                                              rlogits_, route_cnt_, ids_, w_, sgate_);
             mark("moe2 route");
+            if (ids_dump_) {   // debug (SCORIA_DUMP_IDS, non-graph): routed expert ids per layer
+                HIPCHECK(hipMemcpyAsync(ids_pin_ + 8 * l, ids_, 32, hipMemcpyDeviceToHost, st_));
+            }
             float* sgu = tmp_;
             if (w->up5) moe2::gateup<moe2::GU_RPW, true><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
                 w->ew_g, w->ew_u, ids_, mixed_, eh_, w->sh_gu.codes, w->sh_gu.scales, sgu);

@@ -98,6 +98,23 @@ The night's progression at short context, each step A/B-checked and exact agains
 On the 5-token reference prompt, KLD vs BF16 is 0.0143 for the q5 pack against 0.0200 for the q4 pack. The
 whole-pack KLD at 6×512 tokens is running (`~/qwen4/refout/kld-packs-6x512-wiki.log`).
 
+## Expert routing locality (measured on 1024 real tokens, wiki and code)
+
+I dumped the routed ids with the q4 pack and `SCORIA_DUMP_IDS`; the files are `~/qwen4/refout/ids-{wiki,code}.bin`, int32 [T][40][8].
+
+| | wiki | code |
+|---|---:|---:|
+| experts shared with the previous token (per layer) | 46% | 39% |
+| distinct experts per layer, 2 tokens (vs 16) | 12.3 | 12.9 |
+| distinct experts per layer, 4 tokens (vs 32) | 19.2 | 20.6 |
+| distinct experts per layer, 8 tokens (vs 64) | 29.8 | 32.2 |
+| routings that go to the 16 hottest experts of a layer | 54% | 50% |
+
+What this means:
+- **A batched step (MTP verify) reads much less expert data than M separate steps.** It reads 23% less at M=2 and 40% less at M=4. Experts are about 60% of decode bytes, so an M=2 step should cost about 1.25× a single step, not 2×. This is the strongest argument for building the batched step next.
+- **The MALL cannot hold the previous token's experts.** That would be about 540 MB per token at q4 against 96 MB of MALL, so the 46% overlap is not a free cache hit across tokens. It only pays off inside one batched step.
+- **Pinning hot experts in the MALL is not worth it.** 96 MB holds about 1.4 experts per layer, and RDNA3 gives no explicit MALL residency control anyway. Using the MALL for the MTP draft set (the PoC below) remains the better use.
+
 ## MTP-in-MALL proof of concept (`bench/mtp_mall_bench.hip`)
 
 - **Method.** Model a draft working set (MTP dense + draft head rows) resident in the 96 MB Infinity Cache while

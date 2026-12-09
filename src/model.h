@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <vector>
@@ -78,6 +79,8 @@ private:
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;
     bool moe_old_ = false;
+    FILE* ids_dump_ = nullptr;
+    int* ids_pin_ = nullptr;
     bool kv8_ = true;
     int* route_cnt_ = nullptr;
     float* gdn_ssq_ = nullptr;
