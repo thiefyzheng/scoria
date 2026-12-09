@@ -49,9 +49,13 @@ The converter takes the VRAM budget and allocates bits per expert matrix from me
   promote sensitive matrices to 5/6-bit codes (same kernel family, different unpack). Rounded with GPTQ-style error
   feedback against calibration statistics (Basalt measured −0.022 KLD from that alone).
 - Dense projections: int8 per-row (per-output-channel) scale; candidate 6-bit for qkv_gate/hc if KLD allows.
-- KV cache: int8 (Basalt: +0.002 KLD vs fp16). GDN state fp32.
+- KV cache: int8 for attention K/V (Basalt: +0.002 KLD vs fp16). **Indexer keys stay fp16** (they pick the
+  2,048 attended cells at long context; llama.cpp's `-ctk` quantizes them too) until a top-2048 overlap test
+  shows int8 is safe; +0.6 GiB at 256K. GDN state fp32.
 - Router, GDN alpha/beta, norms, indexer: bf16/fp32 as stored (tiny).
-- PLE table: Q8_0 or IQ4_NL in host RAM; gathered on CPU, 16 × 128 values uploaded per token (or pinned + GPU gather).
+- PLE table: **Q8_0** (21.8 GB) in host RAM, not IQ4_NL: mean-KLD cost of IQ4_NL is small (+0.0013, Basalt) but
+  reported long-tail/multi-turn tool-call regressions; RAM is available (62 GB). Gathered on CPU, 16 × 128 values
+  uploaded per token (or pinned + GPU gather).
 - Decode activations stay 16-bit (Basalt: W4A4 at decode costs +0.036 KLD). Prefill may use int8 activations + WMMA iu8.
 
 ## Decode step
@@ -144,3 +148,8 @@ Stages per GDN layer: [hc_up+mix] → [in-proj+conv+GDN] → [ssm_out+combine+hc
 6 barriers/layer, ~240/token ≈ 0.3 ms. Projection ≈ 70–75 µs/layer → ~3.6 ms/token with the head → ~275 tok/s
 undrafted. Next: small-shape GEMV kernels (split-K for long K, half-wave rows for K=256), then the fused stages
 one at a time against a CPU reference.
+
+hc kernels (`bench/hc_bench.hip`, checked against a double-precision CPU reference, max abs err ~1e-7):
+hc_up + gated mix 4.2 µs (naive 9.9); hc_down as split-K partials with per-stream sums of squares 7.2 µs standalone
+(naive 9.5), and it moves into the epilogue of the stage that writes the residual. Float atomics need
+`-munsafe-fp-atomics` (else CAS loops: 20–45 µs); LDS float atomics under 16-way contention cost ~28 µs.
