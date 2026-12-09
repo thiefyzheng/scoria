@@ -347,33 +347,13 @@ void Model::reset() {
 }
 
 void Model::gemv(const Mat& m, const float* x, float* y) {
-    // K-templated kernel: RPW2 x 8 waves for K <= 2048 (enough rows), RPW1 x 4 waves for long rows (enough waves)
-    static const int mask = getenv("SCORIA_I8K_OFF") ? atoi(getenv("SCORIA_I8K_OFF")) : 0;   // debug: bit per K case
-    const int bit = m.K == 512 ? 1 : m.K == 2048 ? 2 : m.K == 4096 ? 4 : m.K == 8192 ? 8 : 0;
-    if (!(mask & bit)) switch (m.K) {
+    // K = 2048: i8k, 2 rows per wave, all loads in flight; K = 4096: i8s split-K (8 waves share a row and each
+    // loads its x slice once). Cold-cache numbers in bench/dense_cold.cpp.
+    switch (m.K) {
+    case 2048: gemv::i8k<2048, 2><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+    case 4096: gemv::i8s<4096, 1><<<m.N, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
     case 512:  gemv::i8k<512, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-    case 2048: {
-        static const int v = getenv("SCORIA_G2K") ? atoi(getenv("SCORIA_G2K")) : 0;   // tuning knob
-        switch (v) {
-        case 1: gemv::i8k<2048, 1><<<(m.N + 7) / 8, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 2: gemv::i8k<2048, 2, 4><<<(m.N + 7) / 8, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 3: gemv::i8k<2048, 4, 4><<<(m.N + 15) / 16, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 4: gemv::i8k<2048, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 5: gemv::i8k<2048, 2, 8, false><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 6: gemv::i8k<2048, 4, 8><<<(m.N + 31) / 32, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        default: gemv::i8k<2048, 2><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        }
-    }
-    case 4096: {
-        static const int v = getenv("SCORIA_G4K") ? atoi(getenv("SCORIA_G4K")) : 0;   // tuning knob
-        switch (v) {
-        case 1: gemv::i8k<4096, 1, 8><<<(m.N + 7) / 8, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 2: gemv::i8k<4096, 1, 2><<<(m.N + 1) / 2, 64, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        case 3: gemv::i8k<4096, 1, 4, false><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        default: gemv::i8k<4096, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-        }
-    }
-    case 8192: gemv::i8k<8192, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+    case 8192: gemv::i8s<8192, 1><<<m.N, 512, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
     }
     constexpr int RPW = 2;
     gemv::i8g<64, RPW, true><<<(m.N + 8 * RPW - 1) / (8 * RPW), 256, 0, st_>>>(m.codes, m.scales, x, y, m.N, m.K);

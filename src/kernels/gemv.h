@@ -102,6 +102,49 @@ __global__ void __launch_bounds__(32 * WPB) i8k(const int8_t* __restrict__ W, co
     i8k_rows<K, RPW, NT>(W, S, x, y, N, (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW);
 }
 
+// i8g64 GEMV, split-K across the block's waves: block = K/512 waves and R rows; wave w covers k in
+// [512w, 512w + 512) of all R rows (R 16-byte loads per lane in flight), so each wave loads its x slice once and
+// reuses it R times (x traffic R/2 bytes per weight byte smaller than one-wave-per-row). Partials meet in LDS.
+// grid ceil(N / R), block 32 * K / 512.
+template <int K, int R, bool NT = true>
+__global__ void __launch_bounds__(32 * (K / 512)) i8s(const int8_t* __restrict__ W, const __half* __restrict__ S,
+                                                      const float* __restrict__ x, float* __restrict__ y, int N) {
+    static_assert(K % 512 == 0, "K must be a multiple of 512");
+    constexpr int NW = K / 512, G = 64, NG = K / G;
+    __shared__ float red[NW][R];
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const int row0 = blockIdx.x * R, k0 = wv * 512 + lane * 16;
+    v4i_t w[R];
+    __half sc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, N - 1);
+        w[r] = ld<NT>(reinterpret_cast<const v4i_t*>(W + (size_t)row * K + k0));
+        sc[r] = S[(size_t)row * NG + k0 / G];
+    }
+    float xv[16];
+    const float4* xp = reinterpret_cast<const float4*>(x + k0);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { const float4 t = xp[j]; xv[4*j] = t.x; xv[4*j+1] = t.y; xv[4*j+2] = t.z; xv[4*j+3] = t.w; }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int8_t* b = reinterpret_cast<const int8_t*>(&w[r]);
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) a += (float)b[j] * xv[j];
+        a *= __half2float(sc[r]);
+        for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+        if (lane == 0) red[wv][r] = a;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < R && row0 + (int)threadIdx.x < N) {
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) a += red[i][threadIdx.x];
+        y[row0 + threadIdx.x] = a;
+    }
+}
+
 // Small bf16 GEMV: y[n] = W[n] . x, wave per row, K % 256 == 0. grid ceil(N/8), block 256.
 __global__ void __launch_bounds__(256) bf16(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                             float* __restrict__ y, int N, int K) {
