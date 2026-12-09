@@ -153,3 +153,12 @@ hc kernels (`bench/hc_bench.hip`, checked against a double-precision CPU referen
 hc_up + gated mix 4.2 µs (naive 9.9); hc_down as split-K partials with per-stream sums of squares 7.2 µs standalone
 (naive 9.5), and it moves into the epilogue of the stage that writes the residual. Float atomics need
 `-munsafe-fp-atomics` (else CAS loops: 20–45 µs); LDS float atomics under 16-way contention cost ~28 µs.
+
+## Vision (later milestone)
+
+Vision tower: 27-layer ViT (hidden 1152, ~450 M params), 0.89 GB BF16. Plan: run it on the laptop's RTX 5060M
+(Blackwell, bf16/FP8 tensor cores, ~6.5 GB free while driving the panel) as a small PyTorch/CUDA worker using the
+checkpoint's own vision module; image embeddings (≤ 16K tokens × 2048 × fp16 ≈ 64 MB, ~10 ms over the XTX's
+PCIe 4.0 ×4) go to scoria via shared memory and are prefilled on the XTX. Frees 0.9 GB of XTX VRAM (~60K tokens
+of context, or ~+0.2 bpw on experts at 256K) and encodes concurrently with decode. Fallback without the 5060:
+weights in pinned host RAM, uploaded to the XTX only while encoding (~0.13 s/image).

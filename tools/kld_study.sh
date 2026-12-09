@@ -46,18 +46,18 @@ step_eval() {
       log=$R/$v-$set.log
       [ -f "$log" ] && grep -q 'Mean    KLD' "$log" && continue
       "$BIN/llama-perplexity" -m "$m" $DEV -ngl 99 --n-cpu-moe "$(ncmoe_for $v)" -t 6 \
-          --kl-divergence-base "$R/base-$set.kld" --kl-divergence > "$log" 2>&1
+          -c $CTX --kl-divergence-base "$R/base-$set.kld" --kl-divergence > "$log" 2>&1
     done
   done
-  summary
+  step_summary
 }
-summary() {
+step_summary() {
   printf "%-8s %-5s %10s %10s %10s %9s\n" experts set "KLD mean" "KLD p99" "top-1 %" "PPL ratio"
   for v in $VARIANTS; do for set in wiki code; do
     log=$R/$v-$set.log; [ -f "$log" ] || continue
     printf "%-8s %-5s %10s %10s %10s %9s\n" "$v" "$set" \
-      "$(awk '/Mean    KLD/{print $3}' "$log")" "$(awk '/99.0%   KLD/{print $3}' "$log")" \
-      "$(awk '/Same top p/{print $4}' "$log")" "$(awk '/Mean PPL\(Q\)\/PPL\(base\)/{print $3}' "$log")"
+      "$(awk '/Mean    KLD/{print $3}' "$log")" "$(awk '$1=="99.0%" && $2=="KLD:"{print $3}' "$log")" \
+      "$(awk '/^Same top p:/{print $4}' "$log")" "$(awk '/Mean PPL\(Q\)\/PPL\(base\)/{print $4}' "$log")"
   done; done
 }
 
