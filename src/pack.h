@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -37,7 +38,7 @@ public:
 
     // Copy every gpu-resident part into one device allocation (through pinned staging buffers).
     // Returns seconds taken. Part::dev is set for each part.
-    double upload();
+    double upload(const std::function<bool(const Tensor&)>& want = nullptr);
     void* device_base() const { return dev_base_; }
 
 private:

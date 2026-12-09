@@ -28,12 +28,27 @@ DENSE = re.compile(r"(q_proj|k_proj|v_proj|o_proj|index_qk_proj|in_proj_qkv|in_p
                    r"block_inject_weight|key_proj|value_proj|fc_embedding|fc_hidden)\.weight$")
 
 
+def dense_class(n):
+    if "hyper_connection" in n or "input_mix" in n or "block_inject" in n:
+        return "hc"
+    if "self_attn" in n:
+        return "attn"
+    if "linear_attn" in n:
+        return "gdn"
+    if "shared_expert" in n:
+        return "shexp"
+    if "ple." in n:
+        return "pleproj"
+    return "dense"
+
+
 def parse_spec(s):
-    d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None}
+    d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None,
+         "attn": None, "gdn": None, "shexp": None, "pleproj": None}
     for kv in s.split(","):
         k, v = kv.split("=")
         d[k] = v
-    for k in ("head", "hc"):
+    for k in ("head", "hc", "attn", "gdn", "shexp", "pleproj"):
         if d[k] is None:
             d[k] = d["dense"]
     return d
@@ -54,7 +69,7 @@ def fake_quant_layer(layer, spec):
             if n.endswith(("experts.gate_up_proj", "experts.down_proj")):
                 p.copy_(fq(p.data, spec["experts"]))
             elif DENSE.search(n):
-                p.copy_(fq(p.data, spec["hc"] if "hyper_connection" in n or "input_mix" in n else spec["dense"]))
+                p.copy_(fq(p.data, spec[dense_class(n)]))
 
 
 class FQNgram(nn.Module):

@@ -18,3 +18,15 @@ target_link_libraries(scoria_core PUBLIC hip::host)
 add_executable(scoria-info src/scoria_info.cpp)
 set_source_files_properties(src/scoria_info.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(scoria-info PRIVATE scoria_core)
+
+add_executable(test_moe tests/test_moe.cpp)
+set_source_files_properties(tests/test_moe.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_moe PRIVATE scoria_core)
+
+add_executable(test_gdn tests/test_gdn.cpp)
+set_source_files_properties(tests/test_gdn.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_gdn PRIVATE scoria_core)
+
+add_executable(test_qsa tests/test_qsa.cpp)
+set_source_files_properties(tests/test_qsa.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_qsa PRIVATE scoria_core)

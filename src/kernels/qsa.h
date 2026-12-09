@@ -1,0 +1,284 @@
+// QSA (indexed sparse attention) decode step, Qwen4-35B-A3B shapes:
+//   16 q heads x 256 (q_proj gives query|gate per head), 2 kv heads x 256, rope on the first 64 dims (theta 1e7)
+//   indexer: 4 q heads x 128 + 1 k head x 128, groups of 4 tokens, budget 2048 tokens = 512 groups + own tail
+// Caches (per layer; fp16 for now, int8 later):
+//   K, V        [T][2][256] fp16   (K after k_norm + rope)
+//   Ik          [T/4][128] fp16    compressed indexer keys: k_layernorm(mean of 4 raw keys), rope at group start
+//   tail        [4][128] f32       raw indexer keys of the open group
+// Step for token at position p (n = p + 1 tokens):
+//   prep -> index_scores (complete groups) -> select (top 512 groups) -> attn (split) -> combine (+ sigmoid gate)
+#pragma once
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cstdint>
+
+namespace scoria::qsa {
+
+constexpr int NH = 16, NKV = 2, HD = 256, ROT = 64, IH = 4, ID = 128, GS = 4, BUDGET_G = 512;
+constexpr int QPROJ = NH * HD * 2, MAXSEL = BUDGET_G * GS + GS - 1;
+
+struct Params {
+    const float* q_norm;    // [256]  (1 + w) applied in kernel
+    const float* k_norm;    // [256]
+    const float* iq_norm;   // [128]
+    const float* ik_norm;   // [128]
+    const float* inv_freq;  // [32]
+};
+
+struct Cache {
+    __half* K;      // [T][2][256]
+    __half* V;      // [T][2][256]
+    __half* Ik;     // [T/4][128]
+    float* tail;    // [4][128]
+};
+
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o, 32);
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[w] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < nw; ++i) s += red[i];
+    return s;
+}
+
+// rmsnorm (x * (1+w)) over blockDim.x == dim, then rope on the first 64 dims at position pos.
+__device__ __forceinline__ float norm_rope(float x, const float* w, int pos, const float* inv_freq, float* buf,
+                                           float* red) {
+    const int t = threadIdx.x, dim = blockDim.x;
+    const float ss = block_sum(x * x, red);
+    float y = x * rsqrtf(ss / dim + 1e-6f) * (1.f + w[t]);
+    buf[t] = y;
+    __syncthreads();
+    if (t < ROT) {
+        const float ang = (float)pos * inv_freq[t & 31];
+        float s, c;
+        sincosf(ang, &s, &c);
+        const float other = (t < 32) ? -buf[t + 32] : buf[t - 32];
+        y = y * c + other * s;
+    }
+    return y;
+}
+
+// grid 20, block 256: blocks 0-15 q heads (norm + rope; gate copied), 16-17 k heads (-> K cache), 18-19 v heads.
+__global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const float* __restrict__ kp,
+                                            const float* __restrict__ vp, Params P, Cache C, int pos,
+                                            float* __restrict__ qf, float* __restrict__ gate) {
+    __shared__ float buf[HD], red[8];
+    const int b = blockIdx.x, t = threadIdx.x;
+    if (b < NH) {
+        const float y = norm_rope(qp[b * 2 * HD + t], P.q_norm, pos, P.inv_freq, buf, red);
+        qf[b * HD + t] = y;
+        gate[b * HD + t] = qp[b * 2 * HD + HD + t];
+    } else if (b < NH + NKV) {
+        const int h = b - NH;
+        const float y = norm_rope(kp[h * HD + t], P.k_norm, pos, P.inv_freq, buf, red);
+        C.K[((size_t)pos * NKV + h) * HD + t] = __float2half(y);
+    } else {
+        const int h = b - NH - NKV;
+        C.V[((size_t)pos * NKV + h) * HD + t] = __float2half(vp[h * HD + t]);
+    }
+}
+
+// indexer q heads (blocks 0-3) and the indexer key (block 4: tail append, compress on group completion).
+// grid 5, block 128.
+__global__ void __launch_bounds__(128) prep_index(const float* __restrict__ ip, Params P, Cache C, int pos,
+                                                  float* __restrict__ iq) {
+    __shared__ float buf[ID], red[4];
+    const int b = blockIdx.x, t = threadIdx.x;
+    if (b < IH) {
+        iq[b * ID + t] = norm_rope(ip[b * ID + t], P.iq_norm, pos, P.inv_freq, buf, red);
+        return;
+    }
+    const float raw = ip[IH * ID + t];
+    const int slot = pos & (GS - 1);
+    C.tail[slot * ID + t] = raw;
+    if (slot == GS - 1) {  // group complete: compress
+        float m = 0.f;
+#pragma unroll
+        for (int j = 0; j < GS - 1; ++j) m += C.tail[j * ID + t];
+        m = (m + raw) * (1.f / GS);
+        const float y = norm_rope(m, P.ik_norm, pos - (GS - 1), P.inv_freq, buf, red);
+        C.Ik[(size_t)(pos >> 2) * ID + t] = __float2half(y);
+    }
+}
+
+// score[g] = sum_h relu(iq_h . Ik[g]) / sqrt(128), g < ng. One wave per group, 8 waves per block.
+__global__ void __launch_bounds__(256) index_scores(const float* __restrict__ iq, const __half* __restrict__ Ik,
+                                                    int ng, float* __restrict__ score) {
+    const int lane = threadIdx.x & 31;
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (g >= ng) return;
+    const __half2* kp = reinterpret_cast<const __half2*>(Ik + (size_t)g * ID) + lane * 2;
+    const float2 k0 = __half22float2(kp[0]), k1 = __half22float2(kp[1]);
+    float s = 0.f;
+#pragma unroll
+    for (int h = 0; h < IH; ++h) {
+        const float* q = iq + h * ID + lane * 4;
+        float d = q[0] * k0.x + q[1] * k0.y + q[2] * k1.x + q[3] * k1.y;
+        for (int o = 16; o; o >>= 1) d += __shfl_xor(d, o, 32);
+        s += fmaxf(d, 0.f);
+    }
+    if (lane == 0) score[g] = s * rsqrtf((float)ID);
+}
+
+// Order-preserving map of float to uint32 (larger float -> larger key).
+__device__ __forceinline__ uint32_t fkey(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Top-BUDGET_G groups by score (any order), one block of 1024 threads, 4 radix passes of 8 bits.
+// sel_groups gets min(ng, 512) group ids; *nsel the count.
+__global__ void __launch_bounds__(1024) select_topk(const float* __restrict__ score, int ng,
+                                                    int* __restrict__ sel_groups, int* __restrict__ nsel) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix, want, cnt_gt, cnt_eq;
+    const int t = threadIdx.x;
+    if (ng <= BUDGET_G) {
+        for (int g = t; g < ng; g += blockDim.x) sel_groups[g] = g;
+        if (t == 0) *nsel = ng;
+        return;
+    }
+    if (t == 0) { prefix = 0; want = BUDGET_G; }
+    __syncthreads();
+    uint32_t mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int g = t; g < ng; g += blockDim.x) {
+            const uint32_t k = fkey(score[g]);
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            uint32_t acc = 0;
+            int d = 255;
+            for (; d > 0; --d) {
+                if (acc + hist[d] >= want) break;
+                acc += hist[d];
+            }
+            want -= acc;
+            prefix |= (uint32_t)d << shift;
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // threshold key = prefix: take all keys > prefix, then `want` keys == prefix
+    if (t == 0) { cnt_gt = 0; cnt_eq = 0; }
+    __syncthreads();
+    const uint32_t thr = prefix, need_eq = want;
+    const uint32_t n_gt = BUDGET_G - need_eq;
+    for (int g = t; g < ng; g += blockDim.x) {
+        const uint32_t k = fkey(score[g]);
+        if (k > thr) sel_groups[atomicAdd(&cnt_gt, 1u)] = g;
+        else if (k == thr) {
+            const uint32_t e = atomicAdd(&cnt_eq, 1u);
+            if (e < need_eq) sel_groups[n_gt + e] = g;
+        }
+    }
+    if (t == 0) *nsel = BUDGET_G;
+}
+
+// Sparse attention over the selected groups' tokens + the open group's tokens (4*ng .. pos).
+// grid (NKV, S), block 256 = 8 waves; wave handles tokens j = wave, wave+8, ... of its block's slice.
+// Lane owns 8 dims of the 256; the 8 q heads of the kv head are in registers.
+// Partial results: m[S][NH], l[S][NH], acc[S][NH][256].
+__global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf, Cache C,
+                                                    const int* __restrict__ sel_groups, const int* __restrict__ nsel,
+                                                    int ng, int pos, float* __restrict__ pm, float* __restrict__ pl,
+                                                    float* __restrict__ pacc) {
+    constexpr int QH = NH / NKV;  // 8
+    __shared__ float sm[8][QH], sl[8][QH];
+    __shared__ float sacc[QH][HD];
+    const int kvh = blockIdx.x, split = blockIdx.y, S = gridDim.y;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int n_sel_tok = *nsel * GS, n_tail = pos + 1 - ng * GS, total = n_sel_tok + n_tail;
+    const int per = (total + S - 1) / S, j0 = split * per, j1 = min(total, j0 + per);
+    float q[QH][8];
+#pragma unroll
+    for (int h = 0; h < QH; ++h)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[h][i] = qf[(kvh * QH + h) * HD + lane * 8 + i] * (1.f / 16.f);  // 256^-0.5
+    float m[QH], l[QH], acc[QH][8];
+#pragma unroll
+    for (int h = 0; h < QH; ++h) { m[h] = -INFINITY; l[h] = 0.f; for (int i = 0; i < 8; ++i) acc[h][i] = 0.f; }
+    for (int j = j0 + wave; j < j1; j += 8) {
+        const int tok = (j < n_sel_tok) ? sel_groups[j >> 2] * GS + (j & 3) : ng * GS + (j - n_sel_tok);
+        const uint4 kr = *reinterpret_cast<const uint4*>(C.K + ((size_t)tok * NKV + kvh) * HD + lane * 8);
+        const uint4 vr = *reinterpret_cast<const uint4*>(C.V + ((size_t)tok * NKV + kvh) * HD + lane * 8);
+        const __half* kh = reinterpret_cast<const __half*>(&kr);
+        const __half* vh = reinterpret_cast<const __half*>(&vr);
+        float kf[8], vf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { kf[i] = __half2float(kh[i]); vf[i] = __half2float(vh[i]); }
+#pragma unroll
+        for (int h = 0; h < QH; ++h) {
+            float d = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d += q[h][i] * kf[i];
+            for (int o = 16; o; o >>= 1) d += __shfl_xor(d, o, 32);
+            const float mn = fmaxf(m[h], d), sc = __expf(m[h] - mn), p = __expf(d - mn);
+            l[h] = l[h] * sc + p;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[h][i] = acc[h][i] * sc + p * vf[i];
+            m[h] = mn;
+        }
+    }
+    // combine the 8 waves
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < QH; ++h) { sm[wave][h] = m[h]; sl[wave][h] = l[h]; }
+    for (int i = threadIdx.x; i < QH * HD; i += blockDim.x) (&sacc[0][0])[i] = 0.f;
+    __syncthreads();
+    float M[QH];
+#pragma unroll
+    for (int h = 0; h < QH; ++h) {
+        M[h] = -INFINITY;
+        for (int w = 0; w < 8; ++w) M[h] = fmaxf(M[h], sm[w][h]);
+    }
+    for (int w = 0; w < 8; ++w) {
+        if (w == wave) {
+#pragma unroll
+            for (int h = 0; h < QH; ++h) {
+                const float sc = (m[h] == -INFINITY) ? 0.f : __expf(m[h] - M[h]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sacc[h][lane * 8 + i] += acc[h][i] * sc;
+            }
+        }
+        __syncthreads();
+    }
+    const int base = (split * NKV + kvh) * QH;
+    for (int i = threadIdx.x; i < QH * HD; i += blockDim.x) pacc[(size_t)base * HD + i] = (&sacc[0][0])[i];
+    if (threadIdx.x < QH) {
+        const int h = threadIdx.x;
+        float L = 0.f;
+        for (int w = 0; w < 8; ++w) L += (sm[w][h] == -INFINITY) ? 0.f : sl[w][h] * __expf(sm[w][h] - M[h]);
+        pm[base + h] = M[h];
+        pl[base + h] = L;
+    }
+}
+
+// out[h*256+d] = (sum_s e^{m_s-M} acc_s) / (sum_s e^{m_s-M} l_s) * sigmoid(gate). grid NH, block 256.
+__global__ void __launch_bounds__(256) attn_combine(const float* __restrict__ pm, const float* __restrict__ pl,
+                                                    const float* __restrict__ pacc, int S,
+                                                    const float* __restrict__ gate, float* __restrict__ out) {
+    constexpr int QH = NH / NKV;
+    const int h = blockIdx.x, d = threadIdx.x, kvh = h / QH, hh = h % QH;
+    float M = -INFINITY;
+    for (int s = 0; s < S; ++s) M = fmaxf(M, pm[(s * NKV + kvh) * QH + hh]);
+    float L = 0.f, a = 0.f;
+    for (int s = 0; s < S; ++s) {
+        const int base = (s * NKV + kvh) * QH + hh;
+        const float m = pm[base];
+        if (m == -INFINITY) continue;
+        const float sc = __expf(m - M);
+        L += pl[base] * sc;
+        a += pacc[(size_t)base * HD + d] * sc;
+    }
+    const float g = gate[h * HD + d];
+    out[h * HD + d] = a / L / (1.f + __expf(-g));
+}
+
+}  // namespace scoria::qsa

@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -80,13 +81,13 @@ uint64_t Pack::bytes(const std::string& res) const {
     return n;
 }
 
-double Pack::upload() {
+double Pack::upload(const std::function<bool(const Tensor&)>& want) {
     auto t0 = std::chrono::steady_clock::now();
     constexpr uint64_t kAlign = 256;
     uint64_t total = 0;
     std::vector<Part*> todo;
     for (auto& [_, t] : tensors_)
-        if (t.res == "gpu")
+        if (t.res == "gpu" && (!want || want(t)))
             for (auto& [__, p] : t.parts) { todo.push_back(&p); total += (p.bytes + kAlign - 1) / kAlign * kAlign; }
     // keep file order so the reads stream sequentially
     std::sort(todo.begin(), todo.end(), [](const Part* a, const Part* b) { return a->off < b->off; });
