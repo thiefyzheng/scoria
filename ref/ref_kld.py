@@ -62,6 +62,10 @@ def fq(w, enc):
         return w
     if enc == "f16":  # control: fp16 rounding (~5e-4 relative), far below int8
         return w.half().float()
+    if enc.startswith("noise"):  # control: w * (1 + eps * N(0,1)), deterministic per tensor shape
+        eps = float(enc[5:])
+        gen = torch.Generator().manual_seed(int(w.numel()) % 2**31)
+        return w * (1 + eps * torch.randn(w.shape, generator=gen))
     if enc == "q4g32s":
         return SP.dec_q4g32(SP.enc_q4g32s(w), list(w.shape))
     m = re.fullmatch(r"q(\d)g(\d+)(a?)", enc)
