@@ -9,6 +9,7 @@
 
 #include "kernels/gdn.h"
 #include "kernels/gemv.h"
+#include "kernels/gemv_m.h"
 #include "kernels/hc.h"
 #include "kernels/moe.h"
 #include "kernels/moe2.h"
@@ -280,6 +281,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
+    if (const char* e = getenv("SCORIA_MOE_PER_TOKEN")) moe_per_token_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_DUMP_IDS")) {
         ids_dump_ = fopen(e, "wb");
         use_graph_ = false;
@@ -317,6 +319,32 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     pl_ = dalloc<float>(16 * qsa::NH);
     pacc_ = dalloc<float>((size_t)16 * qsa::NH * qsa::HD);
     logits_h_.resize(vocab_);
+    {   // batch step buffers
+        constexpr int B = MMAX;
+        b_.res = dalloc<float>((size_t)B * hc::HD);
+        b_.mixed = dalloc<float>((size_t)B * hc::NE);
+        b_.inject = dalloc<float>((size_t)B * 8);
+        b_.blk = dalloc<float>((size_t)B * hc::NE);
+        b_.tmp = dalloc<float>((size_t)B * 16384);
+        b_.tmp2 = dalloc<float>((size_t)B * 16384);
+        b_.logits = dalloc<float>((size_t)B * vocab_);
+        b_.emb = dalloc<float>((size_t)B * hc::NE);
+        b_.ple_dev = dalloc<float>((size_t)B * hc::NE);
+        b_.ple_key = dalloc<float>((size_t)B * hc::HD);
+        b_.ple_val = dalloc<float>((size_t)B * hc::NE);
+        b_.w = dalloc<float>((size_t)B * 8);
+        b_.sgate = dalloc<float>(B);
+        b_.rlogits = dalloc<float>((size_t)B * 264);
+        b_.acc = dalloc<hc::Acc>((size_t)B * 3);
+        b_.ids = dalloc<int>((size_t)B * 8);
+        b_.pos = dalloc<int>(B);
+        b_.argmax = dalloc<int>(B);
+        b_.eh = dalloc<__half>((size_t)B * 8 * moe::F);
+        HIPCHECK(hipHostMalloc(&b_.emb_pin, (size_t)B * hc::NE * 4));
+        HIPCHECK(hipHostMalloc(&b_.ple_pin, (size_t)B * hc::NE * 4));
+        HIPCHECK(hipHostMalloc(&b_.pos_pin, B * 4));
+        HIPCHECK(hipHostMalloc(&b_.out_pin, B * 4));
+    }
 }
 
 Model::~Model() {
@@ -401,7 +429,9 @@ void Model::gemv(const Mat& m, const float* x, float* y) {
 }
 
 // host: hashed n-gram rows for the token at pos -> emb_h_ (f32 [16 heads x 128]) -> emb_d_
-void Model::ple_embed(int pos) {
+void Model::ple_embed(int pos) { ple_embed_to(pos, ple_pin_); }
+
+void Model::ple_embed_to(int pos, float* dst) {
     int seg = 0;
     for (int j = pos - 1; j >= 0; --j)
         if (tokens_[j] == eos_) { seg = j + 1; break; }
@@ -420,7 +450,7 @@ void Model::ple_embed(int pos) {
             std::memcpy(&dh, r + b * 34, 2);
             const float d = (float)*reinterpret_cast<const _Float16*>(&dh);
             const int8_t* q = reinterpret_cast<const int8_t*>(r + b * 34 + 2);
-            for (int j = 0; j < 32; ++j) ple_pin_[h * D + b * 32 + j] = d * q[j];
+            for (int j = 0; j < 32; ++j) dst[h * D + b * 32 + j] = d * q[j];
         }
     }
 }
@@ -633,6 +663,206 @@ void Model::enqueue(int parity) {
     }
     gate_open();
     HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
+}
+
+// GDN a|b rows for M tokens (the bf16 half of gdn_in, same arithmetic). grid (2*NV/8, M), block 256.
+__global__ void __launch_bounds__(256) gdn_ab_m(const uint16_t* __restrict__ Wab, const float* __restrict__ xb, int xs,
+                                                float* __restrict__ abb, int ys) {
+    const float* x = xb + (size_t)blockIdx.y * xs;
+    float* ab = abb + (size_t)blockIdx.y * ys;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + wave;
+    if (row >= 2 * gdn::NV) return;
+    const uint16_t* w = Wab + (size_t)row * hc::NE;
+    uint4 v[hc::NE / 256];
+#pragma unroll
+    for (int i = 0; i < hc::NE / 256; ++i) v[i] = *reinterpret_cast<const uint4*>(w + i * 256 + lane * 8);
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < hc::NE / 256; ++i) {
+        const int k = i * 256 + lane * 8;
+        const uint32_t u[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            a += __uint_as_float(u[j] << 16) * x[k + 2 * j] + __uint_as_float(u[j] & 0xffff0000u) * x[k + 2 * j + 1];
+    }
+    for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+    if (lane == 0) ab[row] = a;
+}
+
+void Model::gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M) {
+#define SC_GM(MM) \
+    case MM: \
+        if (m.K == 2048) { gemv::i8k_m<2048, 2, MM><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, xs, y, ys, m.N); return; } \
+        if (m.K == 4096) { gemv::i8s_m<4096, 1, MM><<<m.N, 256, 0, st_>>>(m.codes, m.scales, x, xs, y, ys, m.N); return; } \
+        break;
+    switch (M) { SC_GM(1) SC_GM(2) SC_GM(3) SC_GM(4) SC_GM(5) SC_GM(6) SC_GM(7) SC_GM(8) }
+#undef SC_GM
+    for (int t = 0; t < M; ++t) gemv(m, x + (size_t)t * xs, y + (size_t)t * ys);
+}
+
+void Model::step_batch(const int* tokens, int M, int pos0, int* out) {
+    if (M < 1 || M > MMAX) throw std::runtime_error("step_batch: M out of range");
+    if (pos0 != (int)tokens_.size()) throw std::runtime_error("positions must be fed in order");
+    if (pos0 + M > opt_.max_ctx) throw std::runtime_error("context full");
+    for (int t = 0; t < M; ++t) tokens_.push_back(tokens[t]);
+    logits_valid_ = false;
+    blogits_m_ = -1;
+    const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
+    for (int t = 0; t < M; ++t) {
+        const uint16_t* e = E + (size_t)tokens[t] * hc::NE;
+        float* dst = b_.emb_pin + (size_t)t * hc::NE;
+        for (int i = 0; i < hc::NE; ++i) { uint32_t u = (uint32_t)e[i] << 16; std::memcpy(&dst[i], &u, 4); }
+        if (has_ple_) ple_embed_to(pos0 + t, b_.ple_pin + (size_t)t * hc::NE);
+        b_.pos_pin[t] = pos0 + t;
+    }
+    const int parity0 = pos0 & 1;
+    if (use_graph_) {
+        hipGraphExec_t& ge = bgraph_[M * 2 + parity0];
+        if (!ge) {
+            hipGraph_t g;
+            HIPCHECK(hipStreamBeginCapture(st_, hipStreamCaptureModeGlobal));
+            enqueue_batch(M, parity0);
+            HIPCHECK(hipStreamEndCapture(st_, &g));
+            HIPCHECK(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            HIPCHECK(hipGraphDestroy(g));
+        }
+        HIPCHECK(hipGraphLaunch(ge, st_));
+    } else {
+        enqueue_batch(M, parity0);
+    }
+    HIPCHECK(hipStreamSynchronize(st_));
+    for (int t = 0; t < M; ++t) out[t] = b_.out_pin[t];
+}
+
+const std::vector<float>& Model::batch_logits(int m) {
+    if (blogits_m_ != m) {
+        blogits_h_.resize(vocab_);
+        HIPCHECK(hipMemcpy(blogits_h_.data(), b_.logits + (size_t)m * vocab_, (size_t)vocab_ * 4, hipMemcpyDeviceToHost));
+        blogits_m_ = m;
+    }
+    return blogits_h_;
+}
+
+// The M-token step. Weight-streaming stages (dense projections, lm_head) run once over all M tokens; stages that
+// carry state from token to token (PLE conv, GDN recurrence + conv, QSA caches) and the hc mixes run per token in
+// order, so token t sees exactly the state a single step at its position would.
+void Model::enqueue_batch(int M, int parity0) {
+    auto* A = static_cast<hc::Acc*>(b_.acc);
+    constexpr int NB = 96, TS = 16384;
+    const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
+    const int n_mix = 2 * n_layers_;
+    int mix_i = 0;
+    bool pending = false;
+    auto acc_of = [&](int t, int m) { hc::Acc* a = A + 3 * t; return m == n_mix ? a + 2 : m == n_mix + 1 ? a : a + (m & 1); };
+    auto R = [&](int t) { return b_.res + (size_t)t * hc::HD; };
+    auto MX = [&](int t) { return b_.mixed + (size_t)t * hc::NE; };
+    auto INJ = [&](int t) { return b_.inject + (size_t)t * 8; };
+    auto BLK = [&](int t) { return b_.blk + (size_t)t * hc::NE; };
+    auto TMP = [&](int t) { return b_.tmp + (size_t)t * TS; };
+    auto TMP2 = [&](int t) { return b_.tmp2 + (size_t)t * TS; };
+    auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
+        for (int t = 0; t < M; ++t) {
+            hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, R(t), g, acc_of(t, mix_i), pending ? BLK(t) : nullptr, INJ(t));
+            hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc_of(t, mix_i), R(t), g, MX(t), INJ(t), acc_of(t, mix_i + 1));
+        }
+        ++mix_i;
+        pending = false;
+    };
+
+    HIPCHECK(hipMemcpyAsync(b_.pos, b_.pos_pin, M * 4, hipMemcpyHostToDevice, st_));
+    HIPCHECK(hipMemcpyAsync(b_.emb, b_.emb_pin, (size_t)M * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    if (has_ple_) HIPCHECK(hipMemcpyAsync(b_.ple_dev, b_.ple_pin, (size_t)M * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    for (int t = 0; t < M; ++t) bcast4<<<hc::HD / 256, 256, 0, st_>>>(b_.emb + (size_t)t * hc::NE, R(t));
+    for (int l = 0; l < n_layers_; ++l) {
+        LayerW* w = L_[l];
+        if (w->ple) {
+            if (pending) {
+                for (int t = 0; t < M; ++t) hc::combine<<<hc::HD / 256, 256, 0, st_>>>(R(t), BLK(t), INJ(t));
+                pending = false;
+            }
+            gemv_m(w->pk, b_.ple_dev, hc::NE, b_.ple_key, hc::HD, M);
+            gemv_m(w->pv, b_.ple_dev, hc::NE, b_.ple_val, hc::NE, M);
+            for (int t = 0; t < M; ++t)
+                ple::mix<<<ple::HC, 1024, 0, st_>>>(b_.ple_key + (size_t)t * hc::HD, b_.ple_val + (size_t)t * hc::NE, R(t),
+                                                    w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
+        }
+        hc_mix(w->ad_c, w->ad_s, w->a_up, w->a_gam);
+        if (w->gdn) {
+            // per token: qkv = tmp, z = tmp + CONV, ab = tmp2 + 8192, core = tmp2, o = tmp2 + 4096
+            gemv_m(w->qkvz, MX(0), hc::NE, TMP(0), TS, M);
+            gdn_ab_m<<<dim3(2 * gdn::NV / 8, M), 256, 0, st_>>>(w->pa, MX(0), hc::NE, TMP2(0) + 8192, TS);
+            for (int t = 0; t < M; ++t) {
+                const int par = parity0 ^ (t & 1);
+                float *qkv = TMP(t), *z = TMP(t) + gdn::CONV, *ab = TMP2(t) + 8192, *core = TMP2(t), *o = TMP2(t) + 4096;
+                gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[par], w->conv[par ^ 1],
+                                                             w->rec, w->A_log, w->dt_bias, core, z, w->norm_w, o,
+                                                             gdn_ssq_, gdn_cnt_);
+            }
+            gemv_m(w->out, TMP2(0) + 4096, TS, BLK(0), hc::NE, M);
+        } else {
+            // per token: q = tmp, k = tmp + 8192, v = k + 512, ix = v + 512; att = tmp2
+            gemv_m(w->qkvi, MX(0), hc::NE, TMP(0), TS, M);
+            for (int t = 0; t < M; ++t) {
+                float *q = TMP(t), *k = q + 8192, *v = k + 512, *ix = v + 512;
+                const int* pp = b_.pos + t;
+                qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pp, qf_, qgate_);
+                qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pp, iq_);
+                qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_);
+                qsa::select_topk2<<<1, 1024, 0, st_>>>(score_, pp, selg_, nsel_);
+                if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
+                else qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
+                qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, TMP2(t));
+            }
+            gemv_m(w->o, TMP2(0), TS, BLK(0), hc::NE, M);
+        }
+        pending = true;
+        hc_mix(w->md_c, w->md_s, w->m_up, w->m_gam);
+        for (int t = 0; t < M; ++t)   // routing per token (the router is 1 MB of bf16)
+            moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, MX(t),
+                                             b_.rlogits + 264 * t, route_cnt_, b_.ids + 8 * t, b_.w + 8 * t, b_.sgate + t);
+        if (moe_per_token_) {
+            for (int t = 0; t < M; ++t) {
+                int* ids = b_.ids + 8 * t;
+                float *wt = b_.w + 8 * t, *sg = b_.sgate + t, *sgu = TMP(t);
+                __half* eh = b_.eh + (size_t)t * 8 * moe::F;
+                if (w->up5) moe2::gateup<moe2::GU_RPW, true><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
+                    w->ew_g, w->ew_u, ids, MX(t), eh, w->sh_gu.codes, w->sh_gu.scales, sgu);
+                else moe2::gateup<moe2::GU_RPW, false><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
+                    w->ew_g, w->ew_u, ids, MX(t), eh, w->sh_gu.codes, w->sh_gu.scales, sgu);
+                if (w->dn5) moe2::down<1, 8, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids, wt, eh, w->sh_d.codes,
+                                                                               w->sh_d.scales, sgu, sg, BLK(t));
+                else moe2::down<1, 8, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids, wt, eh, w->sh_d.codes,
+                                                                         w->sh_d.scales, sgu, sg, BLK(t));
+            }
+        } else {
+#define SC_MOE(MM) \
+            case MM: \
+                if (w->up5) moe2::gateup_m<MM, true><<<8 * MM * (moe::F / 4) + moe2::SH_BLOCKS, 128, 0, st_>>>( \
+                    w->ew_g, w->ew_u, b_.ids, MX(0), hc::NE, b_.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
+                else moe2::gateup_m<MM, false><<<8 * MM * (moe::F / 4) + moe2::SH_BLOCKS, 128, 0, st_>>>( \
+                    w->ew_g, w->ew_u, b_.ids, MX(0), hc::NE, b_.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
+                if (w->dn5) moe2::down_m<MM, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, b_.ids, b_.w, b_.eh, \
+                    w->sh_d.codes, w->sh_d.scales, TMP(0), TS, b_.sgate, BLK(0), hc::NE); \
+                else moe2::down_m<MM, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, b_.ids, b_.w, b_.eh, \
+                    w->sh_d.codes, w->sh_d.scales, TMP(0), TS, b_.sgate, BLK(0), hc::NE); \
+                break;
+            switch (M) { SC_MOE(1) SC_MOE(2) SC_MOE(3) SC_MOE(4) SC_MOE(5) SC_MOE(6) SC_MOE(7) SC_MOE(8) }
+#undef SC_MOE
+        }
+        pending = true;
+    }
+    if (mix_i != n_mix) throw std::runtime_error("hc mix count");
+    const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+    for (int t = 0; t < M; ++t) {
+        hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, R(t), gam_all_, acc_of(t, n_mix),
+                                               pending ? BLK(t) : nullptr, INJ(t));
+        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc_of(t, n_mix), R(t), gam_all_, MX(t), INJ(t),
+                                        acc_of(t, n_mix + 1));
+    }
+    gemv_m(mat("lm_head.weight"), MX(0), hc::NE, b_.logits, vocab_, M);
+    gemv::argmax_m<<<M, 1024, 0, st_>>>(b_.logits, (size_t)vocab_, vocab_, b_.argmax);
+    HIPCHECK(hipMemcpyAsync(b_.out_pin, b_.argmax, M * 4, hipMemcpyDeviceToHost, st_));
 }
 
 const std::vector<float>& Model::logits() {

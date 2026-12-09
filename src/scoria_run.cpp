@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     const char* dump = nullptr;
     int seek = 0;
     bool quiet = false;
+    int batch = 0;   // --batch M: feed the ids M per step_batch
     int kvb = 0;   // 0 = auto   // no per-position top-5 (and no logits copy) while feeding ids
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
@@ -29,6 +30,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--seek") && i + 1 < argc) seek = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
         else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kvb = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ids-file") && i + 1 < argc) {
             FILE* f = fopen(argv[++i], "r");
             if (!f) { perror("ids-file"); return 2; }
@@ -52,8 +54,26 @@ int main(int argc, char** argv) {
     int pos = seek, next = -1;
     if (seek) m.seek(seek);
     auto tp = std::chrono::steady_clock::now();
+    if (batch > 0) {   // teacher-forced in chunks of M (last chunk may be shorter)
+        std::vector<int> out(batch);
+        size_t nsteps = 0;
+        for (size_t i = 0; i < ids.size(); i += batch) {
+            const int M = (int)std::min<size_t>(batch, ids.size() - i);
+            m.step_batch(ids.data() + i, M, pos, out.data());
+            pos += M;
+            ++nsteps;
+            next = out[M - 1];
+            if (df) for (int t = 0; t < M; ++t) { const auto& lg = m.batch_logits(t); fwrite(lg.data(), 4, lg.size(), df); }
+        }
+        if (df) fclose(df);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+        printf("fed %zu tokens in %zu batched steps (M=%d) in %.3f s = %.1f tok/s, %.3f ms/step\n", ids.size(), nsteps,
+               batch, s, ids.size() / s, 1000 * s / nsteps);
+        return 0;
+    }
     for (int id : ids) {
         next = m.step(id, pos++);
+        if (df && quiet) { const auto& lg = m.logits(); fwrite(lg.data(), 4, lg.size(), df); }
         if (quiet) continue;
         const auto& lg = m.logits();
         if (df) fwrite(lg.data(), 4, lg.size(), df);

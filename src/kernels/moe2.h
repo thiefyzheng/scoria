@@ -7,6 +7,7 @@
 #pragma once
 #include "moe.h"
 #include "gemv.h"
+#include "gemv_m.h"
 
 namespace scoria::moe2 {
 using namespace scoria::moe;
@@ -286,6 +287,172 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
         }
         for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
         if (lane == 0) out[row0 + r] = a;
+    }
+}
+
+
+// ---- M-token versions (bit-identical per token to gateup / down above) ----
+
+// Distinct experts of the M tokens' top-8 lists, in order of first appearance (t-major): uq[0..*nu). Threads
+// [0, 8M) of the block take part; call from every thread (contains __syncthreads).
+template <int M>
+__device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* uq, int* nu, int* flag) {
+    const int i = threadIdx.x;
+    int e = -1;
+    if (i < 8 * M) {
+        e = ids[i];
+        int first = 1;
+        for (int j = 0; j < i; ++j) if (ids[j] == e) { first = 0; break; }
+        flag[i] = first;
+    }
+    __syncthreads();
+    if (i < 8 * M && flag[i]) {
+        int r = 0;
+        for (int j = 0; j < i; ++j) r += flag[j];
+        uq[r] = e;
+    }
+    if (i == 0) { int n = 0; for (int j = 0; j < 8 * M; ++j) n += flag[j]; *nu = n; }
+    __syncthreads();
+}
+
+// grid 8M * (F/4) + SH_BLOCKS, block 128. Block (u, bx) streams expert uq[u]'s gate and up rows bx*4 + wave once and
+// applies them to every token that routed to it (h[t][slot]). Blocks past the union exit. The shared-expert blocks
+// run the M-token i8 GEMV (sgu + t * ss).
+template <int M, bool UP5 = false>
+__global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
+                                                int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
+                                                const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
+    constexpr int RB = F / 4, GB = 8 * M * RB;
+    if (blockIdx.x >= GB) {
+        const int b = blockIdx.x - GB;
+        gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
+        return;
+    }
+    __shared__ int uq[8 * M], flag[8 * M], nu;
+    expert_union<M>(ids, uq, &nu, flag);
+    const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
+    if (u >= nu) return;
+    const int lane = threadIdx.x & 31, e = uq[u], row = bx * 4 + (threadIdx.x >> 5);
+    v4i_t cg[2], cu[2];
+    __half2 sg, su;
+    uint32_t hu[2];
+    {
+        const size_t rg = (size_t)e * gw.stride + row, ru = (size_t)e * uw.stride + row;
+        const uint8_t* pg = gw.c + rg * (H / 2) + lane * 16;
+        const uint8_t* pu = uw.c + ru * (H / 2) + lane * 16;
+        cg[0] = ld_nt(pg); cg[1] = ld_nt(pg + 512);
+        cu[0] = ld_nt(pu); cu[1] = ld_nt(pu + 512);
+        const __half* sgp = gw.s + rg * (H / G);
+        sg = __halves2half2(sgp[lane], sgp[lane + 32]);
+        if constexpr (UP5) {
+            const __half* sup = uw.s + ru * (H / 64);
+            su = __halves2half2(sup[lane >> 1], sup[16 + (lane >> 1)]);
+            const uint32_t* hp = reinterpret_cast<const uint32_t*>(uw.hb + ru * (H / 8));
+            hu[0] = hp[lane]; hu[1] = hp[32 + lane];
+        } else {
+            const __half* sup = uw.s + ru * (H / G);
+            su = __halves2half2(sup[lane], sup[lane + 32]);
+        }
+    }
+#pragma unroll 1
+    for (int t = 0; t < M; ++t) {
+        int slot = -1;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) if (ids[8 * t + k] == e) slot = k;
+        if (slot < 0) continue;
+        h2_t x2[32];
+        const float* xt = x + (size_t)t * xs;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float4* xp = reinterpret_cast<const float4*>(xt + half * (H / 2) + lane * 32);
+#pragma unroll
+            for (int w8 = 0; w8 < 4; ++w8) {
+                const float4 lo = xp[2 * w8], hi = xp[2 * w8 + 1];
+                const float a[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) x2[16 * half + 4 * w8 + k] = h2_t{(_Float16)a[k], (_Float16)a[k + 4]};
+            }
+        }
+        const float2 fg = __half22float2(sg), fu = __half22float2(su);
+        float g = dot32h(cg[0], x2) * fg.x + dot32h(cg[1], x2 + 16) * fg.y;
+        float uu;
+        if constexpr (UP5) uu = dot32h5(cu[0], hu[0], x2) * fu.x + dot32h5(cu[1], hu[1], x2 + 16) * fu.y;
+        else uu = dot32h(cu[0], x2) * fu.x + dot32h(cu[1], x2 + 16) * fu.y;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); uu += __shfl_xor(uu, o, 32); }
+        if (lane == 0) h[(size_t)t * 8 * F + slot * F + row] = __float2half(g / (1.f + __expf(-g)) * uu);
+    }
+}
+
+// grid H / 8, block 256 (a wave per output row). Tokens in order; the shared expert's row is loaded once, and a
+// routed expert row repeated across tokens is re-read moments later by the same wave (L2). out + t * os.
+template <int M, bool DN5 = false>
+__global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids, const float* __restrict__ wts,
+                                              const __half* __restrict__ h, const int8_t* __restrict__ shc,
+                                              const __half* __restrict__ shs, const float* __restrict__ sgu, int ss,
+                                              const float* __restrict__ sgate, float* __restrict__ out, int os) {
+    constexpr int RP = 17, SP = 17, WPB = 8;
+    __shared__ h2_t hr[8 * 16 * RP];
+    __shared__ float hs[32 * SP];
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * WPB + (threadIdx.x >> 5);
+    const v4i_t cs = ld_nt(shc + (size_t)n * F + lane * 16);
+    const __half ssc = shs[(size_t)n * (F / 64) + lane / 4];
+#pragma unroll 1
+    for (int t = 0; t < M; ++t) {
+        const int* it = ids + 8 * t;
+        v4i_t c[4];
+        __half s[4];
+        uint32_t hb[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int g = (lane + 32 * q) & 15;
+            const size_t row = (size_t)it[(lane + 32 * q) >> 4] * H + n;
+            c[q] = ld_nt(dw.c + row * (F / 2) + g * 16);
+            if constexpr (DN5) {
+                s[q] = dw.s[row * (F / 64) + (g >> 1)];
+                hb[q] = reinterpret_cast<const uint32_t*>(dw.hb + row * (F / 8))[g];
+            } else {
+                s[q] = dw.s[row * (F / G) + g];
+            }
+        }
+        if (t) __syncthreads();   // the previous token's activations are no longer read
+        const __half* ht = h + (size_t)t * 8 * F;
+        for (int i = threadIdx.x; i < 8 * F / 8; i += 32 * WPB) {
+            const uint4 v = reinterpret_cast<const uint4*>(ht)[i];
+            const _Float16* e8 = reinterpret_cast<const _Float16*>(&v);
+            h2_t* dst = hr + (i >> 2) * RP + (i & 3) * 4;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) dst[k] = h2_t{e8[k], e8[k + 4]};
+        }
+        const float* st = sgu + (size_t)t * ss;
+        for (int i = threadIdx.x; i < F; i += 32 * WPB) {
+            const float g = st[i];
+            hs[(i >> 4) * SP + (i & 15)] = g / (1.f + __expf(-g)) * st[F + i];
+        }
+        float wl[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) wl[q] = wts[8 * t + ((lane + 32 * q) >> 4)];
+        const float sg = sgate[t];
+        __syncthreads();
+        float a = 0.f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int p = lane + 32 * q, slot = p >> 4, g = p & 15;
+            const h2_t* xp = hr + (slot * 16 + g) * RP;
+            if constexpr (DN5) a += wl[q] * __half2float(s[q]) * dot32h5(c[q], hb[q], xp);
+            else a += wl[q] * __half2float(s[q]) * dot32h(c[q], xp);
+        }
+        {
+            const int8_t* b = reinterpret_cast<const int8_t*>(&cs);
+            const float* xp = hs + lane * SP;
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) d += (float)b[j] * xp[j];
+            a += sg * __half2float(ssc) * d;
+        }
+        for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+        if (lane == 0) out[(size_t)t * os + n] = a;
     }
 }
 

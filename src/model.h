@@ -33,6 +33,11 @@ public:
     void reset();
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
+    // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
+    // argmax of every position to out[M]; batch_logits(m) gives position m's logits. Bit-identical to M step() calls.
+    static constexpr int MMAX = 8;
+    void step_batch(const int* tokens, int M, int pos0, int* out);
+    const std::vector<float>& batch_logits(int m);
 
 private:
     struct Mat { const int8_t* codes; const __half* scales; int N, K; };
@@ -44,6 +49,9 @@ private:
     const void* raw(const std::string& name) const;
     void ple_embed(int pos);
     void enqueue(int parity);   // the whole decode step on st_ (graph-capturable)
+    void enqueue_batch(int M, int parity0);   // M-token step on st_ (graph-capturable)
+    void gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M);
+    void ple_embed_to(int pos, float* dst);
 
     Pack pack_;
     ModelOptions opt_;
@@ -79,6 +87,7 @@ private:
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;
     bool moe_old_ = false;
+    bool moe_per_token_ = false;   // SCORIA_MOE_PER_TOKEN=1: batch step runs the MoE per token (A/B)
     FILE* ids_dump_ = nullptr;
     int* ids_pin_ = nullptr;
     bool kv8_ = true;
@@ -97,6 +106,19 @@ private:
     int pgate_ = 0;
     std::vector<float> logits_h_;
     bool logits_valid_ = false;
+    // batch step state (per-token slices; token m at base + m * stride)
+    struct Batch {
+        float *res, *mixed, *inject, *blk, *tmp, *tmp2, *logits, *emb, *ple_dev, *ple_key, *ple_val, *w, *sgate,
+              *rlogits;
+        void* acc;          // 3 hc::Acc per token
+        int *ids, *pos, *argmax;
+        __half* eh;
+        float *emb_pin, *ple_pin;
+        int *pos_pin, *out_pin;
+    } b_{};
+    std::map<int, hipGraphExec_t> bgraph_;   // key M * 2 + parity0
+    std::vector<float> blogits_h_;
+    int blogits_m_ = -1;
 };
 
 }  // namespace scoria
