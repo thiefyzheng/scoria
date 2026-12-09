@@ -243,3 +243,19 @@ the floor at q4 RTN. Compare formats on a larger sample against this floor, not 
 Five bits is the step that matters. The 5.5 bpw of q5g32 does not fit the 128K VRAM budget (~5.1 bpw), so the next
 candidates are q5 with larger groups (q5g64 at 5.25 bpw, q5g128 at 5.125) and error-feedback (GPTQ-style) rounding
 on q4.
+
+**Second expert sweep** (same setup):
+
+| experts | bpw | KLD | top-1 |
+|---|---:|---:|---:|
+| q5g64 | 5.25 | 0.035 | 93.7% |
+| q5g128 | 5.125 | 0.048 | 91.7% |
+| q4g32w (imatrix-weighted scale search) | 4.5 | 0.081 | 88.6% |
+| gate/up q4g32w + down q5g64 | 4.92 | 0.061 | 87.4% |
+
+The imatrix-weighted scale search lowers weight error (7.99% vs 8.75%) but does not lower KLD: plain RTN q4 is
+already at its limit, so the remaining lever is bits, not rounding. Best bpw/KLD points: q5g64 (5.25 bpw, 0.035)
+and q5g32 (5.5, 0.029).
+
+**HIP graphs:** the whole decode step is captured (two graphs, one per GDN conv ping-pong parity; position read from
+device memory). 78.3 → 88.8 tok/s on a 128-token greedy run, bit-identical logits on the reference prompt.
