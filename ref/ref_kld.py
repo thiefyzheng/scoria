@@ -57,6 +57,8 @@ def parse_spec(s):
 def fq(w, enc):
     if enc in ("bf16", None):
         return w
+    if enc == "f16":  # control: fp16 rounding (~5e-4 relative), far below int8
+        return w.half().float()
     shape = list(w.shape)
     if enc == "q4g32" and len(shape) == 3:
         return SP.decode(SP.encode(w, enc), enc, shape)
