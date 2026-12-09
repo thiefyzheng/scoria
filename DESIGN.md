@@ -179,3 +179,14 @@ Freeing 0.9 GB of XTX VRAM is worth ~60K tokens of context or ~+0.2 bpw on exper
   a CPU hop would add ~1 ms/step), MTP routed experts (per-draft-step round trip).
 - Future lever for 512K–1M context, not free: KV in pinned host RAM with a GPU cache of selected QSA blocks
   (~20 MB/token of selected cells at 256K; indexer keys must stay resident since they are scanned in full).
+
+## Cross-GPU path on this machine (measured in ~/dlss-offload, 2026-11-28)
+
+- No cross-vendor P2P: CUDA will not export dma-bufs, nvidia-drm maps only system memory, and Linux's
+  `pci_p2pdma` whitelist lacks the Core Ultra 200H host bridge (8086:7d06). Path: one pinned host buffer registered
+  with CUDA (`cuMemHostRegister`) and HIP (`hipHostRegister`); 5060 DMA in, XTX DMA out, no CPU copy.
+- XTX link (OCuLink, PCIe 4.0 ×4): ~7 GB/s one way, ~5.4 GB/s each way bidirectional; 3–4 GB/s under real load.
+  Host memory kind (WC/cached/imported) made no difference.
+- PCIe traffic slows the XTX's own work even below saturation (~9% for FSR 4). So: per-token link traffic stays at a
+  few KB (embedding + PLE rows, sampled tokens); vision embeddings cross once per image (≤ 64 MB, ~15–20 ms);
+  KV-in-host-RAM streaming for 512K+ context is riskier than its transfer time alone suggests.
