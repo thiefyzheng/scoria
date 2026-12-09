@@ -1,0 +1,118 @@
+// Hyper-connection mix (Qwen4MoeTextGatedResidual) for one token, on the pack layouts:
+//   down_inject  i8g64_t  codes [8192][272], scales f16 [128][272]   (rows 0-255 mix-down, 256-259 inject)
+//   up           i8g64    codes [8192][256], scales f16 [8192][4]
+//   gam = 1 + hc_norm.weight (f32 [8192], prepared at load)
+// xn_s = res_s * rsqrt(mean(res_s^2) + eps) * gam_s            (per stream s of 4, 2048 each)
+// lo = silu(Wd . xn / 4); gate = Wu . lo; mixed = mean_s xn_s * sigmoid(gate_s); inject_s = 2 sigmoid(Wi . xn / 4)
+// Split-K: block partials of P[s][o] = sum over its rows of W[o][k] * res[k] * gam[k] and of res^2 per stream go
+// to global accumulators with float atomics (build with -munsafe-fp-atomics); 1/rms is applied when finishing.
+#pragma once
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cstdint>
+
+namespace scoria::hc {
+
+constexpr int NE = 2048, HC = 4, HD = NE * HC, LR = 256, NI = 4, NO = LR + NI, NOP = 272, G = 64;
+constexpr float EPS = 1e-6f;
+
+struct Acc { float P[HC][NOP]; float ss[HC]; };   // zero before hc_down_partial
+
+// grid NB (e.g. 96), block 272 = 4 groups of 68; a thread owns outputs 4t..4t+3.
+__global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+                                                    const float* __restrict__ res, const float* __restrict__ gam,
+                                                    Acc* acc) {
+    __shared__ float red[4][HC][NOP];
+    __shared__ float ssr[4][HC];
+    const int nb = gridDim.x, b = blockIdx.x;
+    const int r0 = (int)((long)NE * b / nb), r1 = (int)((long)NE * (b + 1) / nb);
+    const int grp = threadIdx.x / 68, t = threadIdx.x % 68;
+    float a[HC][4] = {};
+    float ss[HC] = {};
+    for (int i = r0 + grp; i < r1; i += 4) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const int k = s * NE + i;
+            const float r = res[k];
+            ss[s] += r * r;
+            const float x = r * gam[k];
+            const int w = *reinterpret_cast<const int*>(Wt + (size_t)k * NOP + 4 * t);
+            const __half2* sp = reinterpret_cast<const __half2*>(St + (size_t)(k / G) * NOP + 4 * t);
+            const float2 s01 = __half22float2(sp[0]), s23 = __half22float2(sp[1]);
+            const float sc[4] = {s01.x, s01.y, s23.x, s23.y};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a[s][j] += (float)(int8_t)(w >> (8 * j)) * sc[j] * x;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) red[grp][s][4 * t + j] = a[s][j];
+        if (t == 0) ssr[grp][s] = ss[s];
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < HC * NOP; idx += 272) {
+        const int s = idx / NOP, o = idx % NOP;
+        if (o < NO) atomicAdd(&acc->P[s][o], red[0][s][o] + red[1][s][o] + red[2][s][o] + red[3][s][o]);
+    }
+    if (threadIdx.x < HC) {
+        const int s = threadIdx.x;
+        atomicAdd(&acc->ss[s], ssr[0][s] + ssr[1][s] + ssr[2][s] + ssr[3][s]);
+    }
+}
+
+// grid NB, block 256. Prologue (every block) finishes lo from the accumulators. One wave per index i:
+// half-wave h computes the gate rows of streams h and h+2 (16 lanes x 16 codes = 256 = LR).
+// inject (block 0) = 2 * sigmoid(v), ready for the combine.
+__global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
+                                              const Acc* __restrict__ acc, const float* __restrict__ res,
+                                              const float* __restrict__ gam, float* __restrict__ mixed,
+                                              float* __restrict__ inject) {
+    __shared__ float lo[LR];
+    __shared__ float rinv[HC];
+    if (threadIdx.x < HC) rinv[threadIdx.x] = rsqrtf(acc->ss[threadIdx.x] / NE + EPS);
+    __syncthreads();
+    for (int o = threadIdx.x; o < NO; o += 256) {
+        float v = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) v += acc->P[s][o] * rinv[s];
+        v *= 1.f / HC;
+        if (o < LR) lo[o] = v / (1.f + __expf(-v));
+        else if (blockIdx.x == 0) inject[o - LR] = 2.f / (1.f + __expf(-v));
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, h = lane >> 4, g = lane & 15;
+    float lr[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) lr[j] = lo[16 * g + j];
+    const int nw = gridDim.x * 8;
+    for (int i = blockIdx.x * 8 + (threadIdx.x >> 5); i < NE; i += nw) {
+        float m = 0.f;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int s = h + 2 * q, row = s * NE + i;
+            const int4 w = *reinterpret_cast<const int4*>(Wu + (size_t)row * LR + 16 * g);
+            const int wv[4] = {w.x, w.y, w.z, w.w};
+            float d = 0.f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d += (float)(int8_t)(wv[c] >> (8 * j)) * lr[4 * c + j];
+            d *= __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
+#pragma unroll
+            for (int o = 8; o; o >>= 1) d += __shfl_xor(d, o, 32);
+            const float xn = res[row] * gam[row] * rinv[s];
+            m += xn / (1.f + __expf(-d));
+        }
+        m += __shfl_xor(m, 16, 32);
+        if (lane == 0) mixed[i] = m / HC;
+    }
+}
+
+// res_s[i] += block_out[i] * inject_s   (the residual combine after attention / MoE). grid HD/256, block 256.
+__global__ void combine(float* __restrict__ res, const float* __restrict__ block_out, const float* __restrict__ inject) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < HD) res[k] += block_out[k % NE] * inject[k / NE];
+}
+
+}  // namespace scoria::hc

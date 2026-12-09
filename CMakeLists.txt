@@ -30,3 +30,12 @@ target_link_libraries(test_gdn PRIVATE scoria_core)
 add_executable(test_qsa tests/test_qsa.cpp)
 set_source_files_properties(tests/test_qsa.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_qsa PRIVATE scoria_core)
+
+add_executable(test_gemv tests/test_gemv.cpp)
+set_source_files_properties(tests/test_gemv.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_gemv PRIVATE scoria_core)
+
+add_executable(test_hc tests/test_hc.cpp)
+set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)
+target_compile_options(test_hc PRIVATE -munsafe-fp-atomics)
+target_link_libraries(test_hc PRIVATE scoria_core)
