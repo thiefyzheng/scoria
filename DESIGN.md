@@ -259,3 +259,30 @@ and q5g32 (5.5, 0.029).
 
 **HIP graphs:** the whole decode step is captured (two graphs, one per GDN conv ping-pong parity; position read from
 device memory). 78.3 → 88.8 tok/s on a 128-token greedy run, bit-identical logits on the reference prompt.
+
+### llama.cpp round 2 (GGUF mixes, KLD vs the Q8_0 reference, 2 sets)
+
+| variant (experts; everything else q8_0) | expert bpw | wiki KLD | wiki top-1 | code KLD |
+|---|---:|---:|---:|---:|
+| q4_K (round 1) | 4.5 | 0.0566 | 90.8% | 0.0196 |
+| q5_K (round 1) | 5.5 | 0.0327 | 93.1% | 0.0123 |
+| q6_K (round 1) | 6.56 | 0.0259 | 94.1% | 0.0100 |
+| gate/up iq4_xs, down q5_K | 4.67 | 0.0480 | 91.7% | 0.0186 |
+| gate/up q4_K, down q5_K | 4.83 | 0.0477 | 91.7% | 0.0169 |
+| gate q4_K, up/down q5_K | 5.17 | **0.0405** | 92.4% | 0.0148 |
+| gate/up q4_K, down q6_K | 5.19 | 0.0462 | 91.8% | 0.0164 |
+| layers 0-9 q5_K, rest q4_K | ~4.75 | 0.0509 | 91.4% | 0.0167 |
+| layers 10-19 q5_K, rest q4_K | ~4.75 | 0.0517 | 91.3% | 0.0173 |
+| layers 20-29 q5_K, rest q4_K | ~4.75 | 0.0490 | 91.7% | 0.0176 |
+| layers 30-39 q5_K, rest q4_K | ~4.75 | 0.0526 | 91.4% | 0.0183 |
+| q5_K, dense q6_K base | 5.5 | 0.0431 | 92.3% | 0.0197 |
+| q5_K, PLE table iq4_nl | 5.5 | 0.0373 | 92.6% | 0.0139 |
+| control: q8_0 vs itself, different offload | — | 0.0000 | 100% | 0.0000 |
+
+- **Up is the sensitive half.** At equal bits, up at q5 beats down at q6 (0.0405 vs 0.0462).
+- **No hot band of layers.** Each 10-layer band at q5 buys about 0.005–0.007, and the four bands sum to the full
+  q5_K result.
+- **The PLE table at iq4_nl costs about 0.005.** It lives in host RAM in scoria, so q8_0 there is free.
+- **The dense-q6_K-base row is unexplained.** It came out *worse* than all-q5_K. llama-quantize's per-ftype
+  overrides (q6_K base changes the attn/ssm picks) are the likely reason, so I take no conclusion from it.
+- **The eval is deterministic.** The q8_0 control shows zero KLD, so differences at the 0.003 level are real.

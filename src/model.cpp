@@ -286,8 +286,27 @@ void Model::gemv(const Mat& m, const float* x, float* y) {
     const int bit = m.K == 512 ? 1 : m.K == 2048 ? 2 : m.K == 4096 ? 4 : m.K == 8192 ? 8 : 0;
     if (!(mask & bit)) switch (m.K) {
     case 512:  gemv::i8k<512, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-    case 2048: gemv::i8k<2048, 2><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
-    case 4096: gemv::i8k<4096, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+    case 2048: {
+        static const int v = getenv("SCORIA_G2K") ? atoi(getenv("SCORIA_G2K")) : 0;   // tuning knob
+        switch (v) {
+        case 1: gemv::i8k<2048, 1><<<(m.N + 7) / 8, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 2: gemv::i8k<2048, 2, 4><<<(m.N + 7) / 8, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 3: gemv::i8k<2048, 4, 4><<<(m.N + 15) / 16, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 4: gemv::i8k<2048, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 5: gemv::i8k<2048, 2, 8, false><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 6: gemv::i8k<2048, 4, 8><<<(m.N + 31) / 32, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        default: gemv::i8k<2048, 2><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        }
+    }
+    case 4096: {
+        static const int v = getenv("SCORIA_G4K") ? atoi(getenv("SCORIA_G4K")) : 0;   // tuning knob
+        switch (v) {
+        case 1: gemv::i8k<4096, 1, 8><<<(m.N + 7) / 8, 256, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 2: gemv::i8k<4096, 1, 2><<<(m.N + 1) / 2, 64, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        case 3: gemv::i8k<4096, 1, 4, false><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        default: gemv::i8k<4096, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
+        }
+    }
     case 8192: gemv::i8k<8192, 1, 4><<<(m.N + 3) / 4, 128, 0, st_>>>(m.codes, m.scales, x, y, m.N); return;
     }
     constexpr int RPW = 2;
@@ -359,6 +378,12 @@ __global__ void spin_gate(volatile int* flag, int v) {
     if (threadIdx.x == 0) while (*flag < v) __builtin_amdgcn_s_sleep(2);
 }
 
+// SCORIA_SKIP=a,b,...: drop those kernel classes from the step (garbage output; for subtraction timing only)
+static bool skip(const char* what) {
+    static const std::string list = getenv("SCORIA_SKIP") ? std::string(",") + getenv("SCORIA_SKIP") + "," : "";
+    return !list.empty() && list.find(std::string(",") + what + ",") != std::string::npos;
+}
+
 void Model::mark(const char* label) {
     if (!prof_) return;
     if (pn_ >= (int)pev_.size()) { hipEvent_t e; HIPCHECK(hipEventCreate(&e)); pev_.push_back(e); plab_.push_back(nullptr); }
@@ -392,9 +417,9 @@ void Model::enqueue(int parity) {
     bool pending = false;
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
         hc::Acc* a = acc_of(mix_i);
-        hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
+        if (!skip("hcdown")) hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
         mark("hc down_partial");
-        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1));
+        if (!skip("hcup")) hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1));
         mark("hc up_mix");
         ++mix_i;
         pending = false;
@@ -426,22 +451,23 @@ void Model::enqueue(int parity) {
         if (w->gdn) {
             float *qkv = tmp_, *z = tmp_ + gdn::CONV, *ab = tmp2_ + 8192, *core = tmp2_, *o = tmp2_ + 4096;
             if (z != qkv + w->qkv.N) throw std::runtime_error("qkv|z scratch not adjacent");
-            gemv(w->qkvz, mixed_, qkv);
+            if (!skip("qkvz")) gemv(w->qkvz, mixed_, qkv);
             mark("gdn qkvz gemv");
-            gemv::bf16<<<8, 256, 0, st_>>>(w->pa, mixed_, ab, 2 * gdn::NV, hc::NE);   // a|b back-to-back
+            if (!skip("ab")) gemv::bf16<<<8, 256, 0, st_>>>(w->pa, mixed_, ab, 2 * gdn::NV, hc::NE);   // a|b back-to-back
             mark("gdn a|b bf16");
-            gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[parity],
+            if (!skip("gdncore")) gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[parity],
                                                          w->conv[parity ^ 1], w->rec, w->A_log, w->dt_bias, core);
                                                          mark("gdn core");
-            gdn::gdn_norm_gate<<<gdn::NV, 128, 0, st_>>>(core, z, w->norm_w, o);
+            if (!skip("normgate")) gdn::gdn_norm_gate<<<gdn::NV, 128, 0, st_>>>(core, z, w->norm_w, o);
             mark("gdn norm_gate");
-            gemv(w->out, o, blk_);
+            if (!skip("gdnout")) gemv(w->out, o, blk_);
             mark("gdn out gemv");
         } else {
             float *q = tmp_, *k = tmp_ + 8192, *v = k + 512, *ix = v + 512, *att = tmp2_;
             if (k != q + w->q.N || v != k + w->k.N || ix != v + w->v.N) throw std::runtime_error("q|k|v|idx scratch");
-            gemv(w->qkvi, mixed_, q);
+            if (!skip("qkvi")) gemv(w->qkvi, mixed_, q);
             mark("qsa qkvi gemv");
+            if (!skip("qsaattn")) {
             qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos_d_, qf_, qgate_);
             qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_);
             mark("qsa prep+prep_index");
@@ -451,24 +477,25 @@ void Model::enqueue(int parity) {
             qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
             qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
             mark("qsa attn");
-            gemv(w->o, att, blk_);
+            }
+            if (!skip("qsao")) gemv(w->o, att, blk_);
             mark("qsa o gemv");
         }
         combine();
         hc_mix(w->md_c, w->md_s, w->m_up, w->m_gam);
         if (!moe_old_) {   // MoE, fused: route | gate-up (+ shared gate|up) | down over all 9 experts + combine
-            moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, mixed_,
+            if (!skip("route")) moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, mixed_,
                                              rlogits_, route_cnt_, ids_, w_, sgate_);
             mark("moe2 route");
             float* sgu = tmp_;
-            moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(w->gu_c, w->gu_s, ids_, mixed_, eh_,
+            if (!skip("gateup")) moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(w->gu_c, w->gu_s, ids_, mixed_, eh_,
                                                                            w->sh_gu.codes, w->sh_gu.scales, sgu);
             mark("moe2 gateup");
             {
                 static const int dv = getenv("SCORIA_DN") ? atoi(getenv("SCORIA_DN")) : 0;   // tuning knob
 #define DNL(R, W) moe2::down<R, W><<<moe::H / ((R) * (W)), 32 * (W), 0, st_>>>(w->dn_c, w->dn_s, ids_, w_, eh_, \
                       w->sh_d.codes, w->sh_d.scales, sgu, sgate_, blk_)
-                switch (dv) {
+                if (!skip("down")) switch (dv) {
                 case 1: DNL(1, 4); break;
                 case 2: DNL(2, 4); break;
                 case 3: DNL(4, 8); break;
@@ -515,7 +542,7 @@ void Model::enqueue(int parity) {
         hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
                                         acc_of(n_mix + 1));
         mark("final hc up");
-        gemv(mat("lm_head.weight"), mixed_, logits_d_);
+        if (!skip("head")) gemv(mat("lm_head.weight"), mixed_, logits_d_);
         mark("lm_head gemv");
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
         mark("argmax");

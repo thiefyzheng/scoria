@@ -44,7 +44,7 @@ def dense_class(n):
 
 def parse_spec(s):
     d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None,
-         "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None}
+         "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None, "eg": None, "eu": None}
     for kv in s.split(","):
         k, v = kv.split("=")
         d[k] = v
@@ -54,6 +54,9 @@ def parse_spec(s):
     for k in ("egu", "edn"):
         if d[k] is None:
             d[k] = d["experts"]
+    for k in ("eg", "eu"):   # gate / up halves of gate_up_proj separately (default: egu)
+        if d[k] is None:
+            d[k] = d["egu"]
     return d
 
 
@@ -104,7 +107,13 @@ def fake_quant_layer(layer, spec, layer_idx=None):
     with torch.no_grad():
         for n, p in layer.named_parameters():
             if n.endswith("experts.gate_up_proj"):
-                p.copy_(fq_expert(p.data, spec["egu"], layer_idx, "gate"))
+                if spec["eg"] == spec["eu"]:
+                    p.copy_(fq_expert(p.data, spec["eg"], layer_idx, "gate"))
+                else:   # rows [0, F) gate, [F, 2F) up along the 2F dim
+                    d = [i for i, n_ in enumerate(p.shape) if n_ == 1024][0]
+                    g, u = p.data.split(512, dim=d)
+                    p.copy_(torch.cat([fq_expert(g.contiguous(), spec["eg"], layer_idx, "gate"),
+                                       fq_expert(u.contiguous(), spec["eu"], layer_idx, "gate")], dim=d))
             elif n.endswith("experts.down_proj"):
                 p.copy_(fq_expert(p.data, spec["edn"], layer_idx, "down"))
             elif DENSE.search(n):
