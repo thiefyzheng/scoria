@@ -79,6 +79,25 @@ The night's progression at short context, each step A/B-checked and exact agains
   GiB at 128K int8 KV), and a q6 head. Estimated KLD is about 0.06 vs BF16 with dense int8 on top. That needs the
   packed q5g64 format and kernels (not built yet).
 
+## Added after 06:00: the q5 expert pack (the 128K quality recipe)
+
+- **New format and pack.** The `q5g64` expert format is implemented end to end: codec bit-exact with the KLD
+  harness, converter options `--expert-gate/--expert-up/--expert-down`, and fused kernels. The pack
+  `~/qwen4/packs/qwen4-35b-a3b-g4u5d5-i8g64.scoria` (gate q4g32, up/down q5g64, 5.0 bpw experts; 43.6 GiB,
+  converted in 319 s) is **exact against its fake-quant reference** (KLD 0.00000).
+- **KV precision is chosen by VRAM.** fp16 is used if it fits next to the weights, otherwise int8.
+
+| pack | context | KV | VRAM | tok/s |
+|---|---|---|---:|---:|
+| q4 (4.5 bpw experts) | 8K | fp16 | — | 168 |
+| q5 mix (5.0 bpw) | 8K | fp16 | 21.44 GiB | 162 |
+| q5 mix | 128K, at position 126K | int8 (auto) | 22.70 GiB | 149 |
+| q5 mix | 256K | — | does not fit (OOM by ~0.1 GiB) | — |
+| q4 | 256K, at position 255K | int8 | 22.23 GiB | 149 |
+
+On the 5-token reference prompt, KLD vs BF16 is 0.0143 for the q5 pack against 0.0200 for the q4 pack. The
+whole-pack KLD at 6×512 tokens is running (`~/qwen4/refout/kld-packs-6x512-wiki.log`).
+
 ## MTP-in-MALL proof of concept (`bench/mtp_mall_bench.hip`)
 
 - **Method.** Model a draft working set (MTP dense + draft head rows) resident in the 96 MB Infinity Cache while

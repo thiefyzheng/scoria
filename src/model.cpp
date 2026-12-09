@@ -126,7 +126,17 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     };
     const int T = opt_.max_ctx;
     if (const char* e = getenv("SCORIA_KV")) opt_.kv_bits = atoi(e);
-    kv8_ = opt_.kv_bits == 8 || (opt_.kv_bits == 0 && T > 131072);
+    if (opt_.kv_bits == 0) {   // auto: fp16 K/V if it fits next to the weights (0.6 GiB kept for scratch), else int8
+        size_t vfree = 0, vtot = 0;
+        HIPCHECK(hipMemGetInfo(&vfree, &vtot));
+        int n_qsa = 0;
+        for (auto& lt : layer_types_) n_qsa += lt != "linear_attention";
+        const size_t kv16 = (size_t)n_qsa * T * qsa::NKV * qsa::HD * 2 * 2;
+        kv8_ = kv16 + (600ull << 20) > vfree;
+    } else {
+        kv8_ = opt_.kv_bits == 8;
+    }
+    if (getenv("SCORIA_VERBOSE")) fprintf(stderr, "K/V cache: %s\n", kv8_ ? "int8" : "fp16");
     for (int l = 0; l < n_layers_; ++l) {
         auto* w = new LayerW();
         const std::string P = "layers." + std::to_string(l) + ".";

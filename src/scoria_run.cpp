@@ -45,9 +45,9 @@ int main(int argc, char** argv) {
     scoria::Model m(argv[1], opt);
     size_t vfree = 0, vtot = 0;
     (void)hipMemGetInfo(&vfree, &vtot);
-    printf("loaded in %.1f s (upload %.1f s); VRAM used %.2f GiB of %.2f GiB\n",
+    printf("loaded in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.upload_seconds(),
-           (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
+           m.kv_int8() ? "int8" : "fp16", (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
     FILE* df = dump ? fopen(dump, "wb") : nullptr;
     int pos = seek, next = -1;
     if (seek) m.seek(seek);

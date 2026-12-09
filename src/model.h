@@ -15,8 +15,8 @@ namespace scoria {
 
 struct ModelOptions {
     int max_ctx = 8192;
-    int kv_bits = 0;   // QSA K/V cache: 16 (fp16), 8 (int8, fp16 scale per 32 dims) or 0 = auto (fp16 up to 128K,
-                       // int8 above: fp16 KV at 256K does not fit next to the weights). env SCORIA_KV overrides
+    int kv_bits = 0;   // QSA K/V cache: 16 (fp16), 8 (int8, fp16 scale per 32 dims) or 0 = auto (fp16 when it fits
+                       // in free VRAM after the weights, else int8). env SCORIA_KV overrides
 };
 
 class Model {
@@ -28,6 +28,7 @@ public:
     const std::vector<float>& logits();
     double upload_seconds() const { return upload_s_; }
     int vocab() const { return vocab_; }
+    bool kv_int8() const { return kv8_; }
     void reset();
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph

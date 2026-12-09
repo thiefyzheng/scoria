@@ -216,10 +216,12 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
                                             const __half* __restrict__ h, const int8_t* __restrict__ shc,
                                             const __half* __restrict__ shs, const float* __restrict__ sgu,
                                             const float* __restrict__ sgate, float* __restrict__ out) {
-    // LDS layout padded against bank conflicts: routed (slot, group of 32) chunks at stride 33 floats; the shared
-    // activation as 32 lane slices of 16 at stride 17 (a lane's reads then hit 32 distinct banks across the wave)
-    constexpr int RP = 33, SP = 17, SH0 = 8 * 16 * RP;
-    __shared__ float hs[SH0 + 32 * SP];
+    // LDS, padded against bank conflicts: routed activations (already fp16) as 16 fp16 pairs per (slot, group of 32)
+    // chunk in nibble-pair order (see dot32h), chunk stride 17 words; the shared activation (f32) as 32 lane slices
+    // of 16 at stride 17
+    constexpr int RP = 17, SP = 17;
+    __shared__ h2_t hr[8 * 16 * RP];
+    __shared__ float hs[32 * SP];
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW;
     // weight loads first (they only need ids), so DRAM latency overlaps the activation prologue below
@@ -248,17 +250,16 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
         ss[r] = shs[(size_t)n * (F / 64) + lane / 4];
     }
     // activation prologue, vectorised: 8*F halves as 16-byte chunks, then the shared expert's F values as float4s
-    for (int i = threadIdx.x; i < 8 * F / 8; i += 32 * WPB) {   // chunk i: elements 8i..8i+7
+    for (int i = threadIdx.x; i < 8 * F / 8; i += 32 * WPB) {   // word i: elements 8i..8i+7 -> 4 nibble pairs
         const uint4 v = reinterpret_cast<const uint4*>(h)[i];
-        const __half2* p2 = reinterpret_cast<const __half2*>(&v);
-        const int e0 = 8 * i, chunk = e0 >> 5, off = e0 & 31;   // (slot*16 + group), offset in the group
-        float* dst = hs + chunk * RP + off;
+        const _Float16* e8 = reinterpret_cast<const _Float16*>(&v);
+        h2_t* dst = hr + (i >> 2) * RP + (i & 3) * 4;   // chunk = 8i / 32, word in chunk = i % 4
 #pragma unroll
-        for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(p2[k]); dst[2 * k] = f.x; dst[2 * k + 1] = f.y; }
+        for (int k = 0; k < 4; ++k) dst[k] = h2_t{e8[k], e8[k + 4]};
     }
     for (int i = threadIdx.x; i < F; i += 32 * WPB) {
         const float g = sgu[i];
-        hs[SH0 + (i >> 4) * SP + (i & 15)] = g / (1.f + __expf(-g)) * sgu[F + i];
+        hs[(i >> 4) * SP + (i & 15)] = g / (1.f + __expf(-g)) * sgu[F + i];
     }
     float wl[4];
 #pragma unroll
@@ -271,13 +272,13 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int p = lane + 32 * q, slot = p >> 4, g = p & 15;
-            const float* xp = hs + (slot * 16 + g) * RP;
-            if constexpr (DN5) a += wl[q] * __half2float(s[r][q]) * dot32f5(c[r][q], hb[r][q], xp);
-            else a += wl[q] * __half2float(s[r][q]) * dot32(c[r][q], xp);
+            const h2_t* xp = hr + (slot * 16 + g) * RP;
+            if constexpr (DN5) a += wl[q] * __half2float(s[r][q]) * dot32h5(c[r][q], hb[r][q], xp);
+            else a += wl[q] * __half2float(s[r][q]) * dot32h(c[r][q], xp);
         }
         {
             const int8_t* b = reinterpret_cast<const int8_t*>(&cs[r]);
-            const float* xp = hs + SH0 + lane * SP;
+            const float* xp = hs + lane * SP;
             float d = 0.f;
 #pragma unroll
             for (int j = 0; j < 16; ++j) d += (float)b[j] * xp[j];
