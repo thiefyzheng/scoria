@@ -1,0 +1,53 @@
+// .scoria pack: mmap the file, parse the JSON header, upload the gpu-resident parts. See FORMAT.md.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace scoria {
+
+struct Part {
+    uint64_t off = 0, bytes = 0;     // relative to the data start
+    const uint8_t* host = nullptr;   // into the mmap
+    void* dev = nullptr;             // device copy (gpu-resident tensors, after upload)
+};
+
+struct Tensor {
+    std::string name, enc, res;
+    std::vector<int64_t> shape;
+    std::map<std::string, Part> parts;
+    double rel_err = -1;
+    const Part& part(const std::string& p) const;
+};
+
+class Pack {
+public:
+    explicit Pack(const std::string& path);
+    ~Pack();
+    Pack(const Pack&) = delete;
+    Pack& operator=(const Pack&) = delete;
+
+    const Tensor& t(const std::string& name) const;
+    bool has(const std::string& name) const { return tensors_.count(name) != 0; }
+    const std::map<std::string, Tensor>& tensors() const { return tensors_; }
+    const std::string& config_json() const { return config_; }
+    uint64_t bytes(const std::string& res) const;   // total part bytes with this residency
+
+    // Copy every gpu-resident part into one device allocation (through pinned staging buffers).
+    // Returns seconds taken. Part::dev is set for each part.
+    double upload();
+    void* device_base() const { return dev_base_; }
+
+private:
+    int fd_ = -1;
+    uint8_t* map_ = nullptr;
+    size_t map_len_ = 0;
+    uint64_t data_start_ = 0;
+    std::string config_;
+    std::map<std::string, Tensor> tensors_;
+    void* dev_base_ = nullptr;
+};
+
+}  // namespace scoria
