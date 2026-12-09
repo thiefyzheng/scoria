@@ -58,7 +58,15 @@ int main(int argc, char** argv) {
     Params P{dev(pf("q_norm.weight")), dev(pf("k_norm.weight")), dev(pf("indexer.q_layernorm.weight")),
              dev(pf("indexer.k_layernorm.weight")), dev(inv)};
     Cache C;
-    CK(hipMalloc(&C.K, (size_t)T * NKV * HD * 2)); CK(hipMalloc(&C.V, (size_t)T * NKV * HD * 2));
+    const bool kv8 = getenv("QSA_KV8") && getenv("QSA_KV8")[0] == '1';
+    if (kv8) {
+        C.K = C.V = nullptr;
+        CK(hipMalloc(&C.K8, (size_t)T * NKV * HD)); CK(hipMalloc(&C.V8, (size_t)T * NKV * HD));
+        CK(hipMalloc(&C.Ks, (size_t)T * NKV * KVNG * 2)); CK(hipMalloc(&C.Vs, (size_t)T * NKV * KVNG * 2));
+        printf("int8 K/V cache\n");
+    } else {
+        CK(hipMalloc(&C.K, (size_t)T * NKV * HD * 2)); CK(hipMalloc(&C.V, (size_t)T * NKV * HD * 2));
+    }
     CK(hipMalloc(&C.Ik, (size_t)(T / GS + 1) * ID * 2)); CK(hipMalloc(&C.tail, GS * ID * 4));
     float *dq = dev(q), *dk = dev(k), *dv = dev(v), *dix = dev(ix);
     float *qf, *gate, *iq, *score, *pm, *pl, *pacc, *out;
@@ -80,7 +88,8 @@ int main(int argc, char** argv) {
         prep_index<<<IH + 1, ID>>>(dix + (size_t)p * (IH + 1) * ID, P, C, dpos, iq);
         if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, dpos, score);
         select_topk2<<<1, 1024>>>(score, dpos, selg, nsel);
-        attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
+        if (kv8) attn_partial<true><<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
+        else attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
         attn_combine<<<NH, 256>>>(pm, pl, pacc, S, gate, out + (size_t)p * NH * HD);
         if (ng > BUDGET_G && p % 25 == 0) {
             std::vector<int> g(BUDGET_G);
@@ -125,13 +134,15 @@ int main(int argc, char** argv) {
     for (int it = 0; it < 100; ++it) {
         if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, dpos, score);
         select_topk2<<<1, 1024>>>(score, dpos, selg, nsel);
-        attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
+        if (kv8) attn_partial<true><<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
+        else attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
         attn_combine<<<NH, 256>>>(pm, pl, pacc, S, gate, out);
     }
     CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
     float ms; CK(hipEventElapsedTime(&ms, a, b));
     printf("scores+select+attn+combine at %d tokens: %.1f us/step (4 launches)\n", T, ms * 10);
-    bool ok = worst_lo < 5e-3 && (n_hi == 0 || sum_hi / n_hi < 5e-3) && (sel_checked == 0 || sel_overlap / sel_checked > 0.99);
+    const double tol = kv8 ? 2e-2 : 5e-3;   // int8 K/V: ~4e-3 mean relative error is expected
+    bool ok = worst_lo < tol && (n_hi == 0 || sum_hi / n_hi < tol) && (sel_checked == 0 || sel_overlap / sel_checked > 0.99);
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

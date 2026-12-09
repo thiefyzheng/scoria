@@ -18,7 +18,8 @@ int main(int argc, char** argv) {
     int gen = 0, ctx = 8192;
     const char* dump = nullptr;
     int seek = 0;
-    bool quiet = false;   // no per-position top-5 (and no logits copy) while feeding ids
+    bool quiet = false;
+    int kvb = 0;   // 0 = auto   // no per-position top-5 (and no logits copy) while feeding ids
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
             for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
@@ -26,6 +27,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--seek") && i + 1 < argc) seek = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
+        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kvb = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ids-file") && i + 1 < argc) {
             FILE* f = fopen(argv[++i], "r");
             if (!f) { perror("ids-file"); return 2; }
@@ -37,6 +39,7 @@ int main(int argc, char** argv) {
     }
     scoria::ModelOptions opt;
     opt.max_ctx = ctx;
+    opt.kv_bits = kvb;
     auto t0 = std::chrono::steady_clock::now();
     scoria::Model m(argv[1], opt);
     printf("loaded in %.1f s (upload %.1f s)\n",

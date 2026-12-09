@@ -15,6 +15,8 @@ namespace scoria {
 
 struct ModelOptions {
     int max_ctx = 8192;
+    int kv_bits = 0;   // QSA K/V cache: 16 (fp16), 8 (int8, fp16 scale per 32 dims) or 0 = auto (fp16 up to 128K,
+                       // int8 above: fp16 KV at 256K does not fit next to the weights). env SCORIA_KV overrides
 };
 
 class Model {
@@ -75,6 +77,7 @@ private:
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;
     bool moe_old_ = false;
+    bool kv8_ = true;
     int* route_cnt_ = nullptr;
     float* gdn_ssq_ = nullptr;
     int* gdn_cnt_ = nullptr;

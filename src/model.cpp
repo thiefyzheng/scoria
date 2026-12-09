@@ -123,6 +123,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         return dupload(v);
     };
     const int T = opt_.max_ctx;
+    if (const char* e = getenv("SCORIA_KV")) opt_.kv_bits = atoi(e);
+    kv8_ = opt_.kv_bits == 8 || (opt_.kv_bits == 0 && T > 131072);
     for (int l = 0; l < n_layers_; ++l) {
         auto* w = new LayerW();
         const std::string P = "layers." + std::to_string(l) + ".";
@@ -162,8 +164,16 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             w->qkvi = fmat({A + "q_proj.weight", A + "k_proj.weight", A + "v_proj.weight", A + "indexer.index_qk_proj.weight"});
             w->qp = qsa::Params{f32(A + "q_norm.weight"), f32(A + "k_norm.weight"), f32(A + "indexer.q_layernorm.weight"),
                                 f32(A + "indexer.k_layernorm.weight"), nullptr};
-            w->qc.K = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
-            w->qc.V = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
+            if (kv8_) {
+                w->qc.K = w->qc.V = nullptr;
+                w->qc.K8 = dalloc<int8_t>((size_t)T * qsa::NKV * qsa::HD);
+                w->qc.V8 = dalloc<int8_t>((size_t)T * qsa::NKV * qsa::HD);
+                w->qc.Ks = dalloc<__half>((size_t)T * qsa::NKV * qsa::KVNG);
+                w->qc.Vs = dalloc<__half>((size_t)T * qsa::NKV * qsa::KVNG);
+            } else {
+                w->qc.K = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
+                w->qc.V = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
+            }
             w->qc.Ik = dalloc<__half>((size_t)(T / qsa::GS + 1) * qsa::ID);
             w->qc.tail = dalloc<float>(qsa::GS * qsa::ID);
         }
@@ -310,8 +320,15 @@ void Model::seek(int pos) {
     uint32_t seed = 1;
     for (auto* w : L_) {
         if (w->gdn) continue;
-        fill_rand<<<1024, 256, 0, st_>>>(w->qc.K, (size_t)pos * qsa::NKV * qsa::HD, seed++);
-        fill_rand<<<1024, 256, 0, st_>>>(w->qc.V, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+        if (kv8_) {   // random codes and scales (timing only)
+            fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.K8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
+            fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.V8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
+            fill_rand<<<1024, 256, 0, st_>>>(w->qc.Ks, (size_t)pos * qsa::NKV * qsa::KVNG, seed++);
+            fill_rand<<<1024, 256, 0, st_>>>(w->qc.Vs, (size_t)pos * qsa::NKV * qsa::KVNG, seed++);
+        } else {
+            fill_rand<<<1024, 256, 0, st_>>>(w->qc.K, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+            fill_rand<<<1024, 256, 0, st_>>>(w->qc.V, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+        }
         fill_rand<<<1024, 256, 0, st_>>>(w->qc.Ik, (size_t)(pos / qsa::GS) * qsa::ID, seed++);
     }
     HIPCHECK(hipStreamSynchronize(st_));
@@ -523,7 +540,8 @@ void Model::enqueue(int parity) {
             mark("qsa index_scores");
             qsa::select_topk2<<<1, 1024, 0, st_>>>(score_, pos_d_, selg_, nsel_);
             mark("qsa select");
-            qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
+            if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
+            else qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
             qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
             mark("qsa attn");
             }

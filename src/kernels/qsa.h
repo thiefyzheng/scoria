@@ -1,7 +1,7 @@
 // QSA (indexed sparse attention) decode step, Qwen4-35B-A3B shapes:
 //   16 q heads x 256 (q_proj gives query|gate per head), 2 kv heads x 256, rope on the first 64 dims (theta 1e7)
 //   indexer: 4 q heads x 128 + 1 k head x 128, groups of 4 tokens, budget 2048 tokens = 512 groups + own tail
-// Caches (per layer; fp16 for now, int8 later):
+// Caches (per layer; K/V fp16, or int8 with a scale per (token, kv head)):
 //   K, V        [T][2][256] fp16   (K after k_norm + rope)
 //   Ik          [T/4][128] fp16    compressed indexer keys: k_layernorm(mean of 4 raw keys), rope at group start
 //   tail        [4][128] f32       raw indexer keys of the open group
@@ -26,11 +26,40 @@ struct Params {
 };
 
 struct Cache {
-    __half* K;      // [T][2][256]
+    __half* K;      // [T][2][256]   (fp16 cache; null when int8)
     __half* V;      // [T][2][256]
     __half* Ik;     // [T/4][128]
     float* tail;    // [4][128]
+    int8_t* K8 = nullptr;   // int8 cache: [T][2][256] codes, fp16 scale per 32 dims = absmax / 127
+    int8_t* V8 = nullptr;
+    __half* Ks = nullptr;   // [T][2][8]
+    __half* Vs = nullptr;
 };
+constexpr int KVG = 32, KVNG = HD / KVG;   // int8 KV scale group
+
+__device__ __forceinline__ float block_max(float v, float* red) {
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[w] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < nw; ++i) s = fmaxf(s, red[i]);
+    return s;
+}
+
+// store one 256-dim k or v head row (one value per thread) into the fp16 or int8 cache
+__device__ __forceinline__ void store_kv(const Cache& C, bool is_k, size_t row, float y, float* red) {
+    const int t = threadIdx.x;
+    if (!C.K8) { (is_k ? C.K : C.V)[row * HD + t] = __float2half(y); return; }
+    // one wave = one 32-dim group (block 256 = 8 waves)
+    float amax = fabsf(y);
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const __half sh = __float2half(amax > 0.f ? amax / 127.f : 1.f);
+    const float sc = __half2float(sh);
+    (is_k ? C.K8 : C.V8)[row * HD + t] = (int8_t)max(-127, min(127, __float2int_rn(y / sc)));
+    if ((t & 31) == 0) (is_k ? C.Ks : C.Vs)[row * KVNG + (t >> 5)] = sh;
+}
 
 __device__ __forceinline__ float block_sum(float v, float* red) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o, 32);
@@ -75,10 +104,10 @@ __global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const 
     } else if (b < NH + NKV) {
         const int h = b - NH;
         const float y = norm_rope(kp[h * HD + t], P.k_norm, pos, P.inv_freq, buf, red);
-        C.K[((size_t)pos * NKV + h) * HD + t] = __float2half(y);
+        store_kv(C, true, (size_t)pos * NKV + h, y, red);
     } else {
         const int h = b - NH - NKV;
-        C.V[((size_t)pos * NKV + h) * HD + t] = __float2half(vp[h * HD + t]);
+        store_kv(C, false, (size_t)pos * NKV + h, vp[h * HD + t], red);
     }
 }
 
@@ -267,6 +296,7 @@ __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ s
 // grid (NKV, S), block 256 = 8 waves; wave handles tokens j = wave, wave+8, ... of its block's slice.
 // Lane owns 8 dims of the 256; the 8 q heads of the kv head are in registers.
 // Partial results: m[S][NH], l[S][NH], acc[S][NH][256].
+template <bool I8 = false>
 __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf, Cache C,
                                                     const int* __restrict__ sel_groups, const int* __restrict__ nsel,
                                                     const int* __restrict__ pos_p, float* __restrict__ pm,
@@ -289,13 +319,24 @@ __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf
     for (int h = 0; h < QH; ++h) { m[h] = -INFINITY; l[h] = 0.f; for (int i = 0; i < 8; ++i) acc[h][i] = 0.f; }
     for (int j = j0 + wave; j < j1; j += 8) {
         const int tok = (j < n_sel_tok) ? sel_groups[j >> 2] * GS + (j & 3) : ng * GS + (j - n_sel_tok);
-        const uint4 kr = *reinterpret_cast<const uint4*>(C.K + ((size_t)tok * NKV + kvh) * HD + lane * 8);
-        const uint4 vr = *reinterpret_cast<const uint4*>(C.V + ((size_t)tok * NKV + kvh) * HD + lane * 8);
-        const __half* kh = reinterpret_cast<const __half*>(&kr);
-        const __half* vh = reinterpret_cast<const __half*>(&vr);
         float kf[8], vf[8];
+        const size_t row = (size_t)tok * NKV + kvh;
+        if constexpr (I8) {
+            const uint2 kr = *reinterpret_cast<const uint2*>(C.K8 + row * HD + lane * 8);
+            const uint2 vr = *reinterpret_cast<const uint2*>(C.V8 + row * HD + lane * 8);
+            const float ks = __half2float(C.Ks[row * KVNG + lane / 4]), vs = __half2float(C.Vs[row * KVNG + lane / 4]);
+            const int8_t* kb = reinterpret_cast<const int8_t*>(&kr);
+            const int8_t* vb = reinterpret_cast<const int8_t*>(&vr);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { kf[i] = __half2float(kh[i]); vf[i] = __half2float(vh[i]); }
+            for (int i = 0; i < 8; ++i) { kf[i] = kb[i] * ks; vf[i] = vb[i] * vs; }
+        } else {
+            const uint4 kr = *reinterpret_cast<const uint4*>(C.K + row * HD + lane * 8);
+            const uint4 vr = *reinterpret_cast<const uint4*>(C.V + row * HD + lane * 8);
+            const __half* kh = reinterpret_cast<const __half*>(&kr);
+            const __half* vh = reinterpret_cast<const __half*>(&vr);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { kf[i] = __half2float(kh[i]); vf[i] = __half2float(vh[i]); }
+        }
 #pragma unroll
         for (int h = 0; h < QH; ++h) {
             float d = 0.f;
