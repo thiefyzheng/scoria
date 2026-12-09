@@ -133,14 +133,15 @@ __global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes,
 // Per row and lane: routed (slot, group) pairs l, l+32, l+64, l+96 (slot = p / 16, group of 32 = p % 16) and
 // the shared row's 16-byte slice l (i8g64: group l / 4).
 constexpr int DN_RPW = 2;
-__global__ void __launch_bounds__(256) down(const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
+template <int RPW = DN_RPW, int WPB = 8>
+__global__ void __launch_bounds__(32 * WPB) down(const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
                                             const int* __restrict__ ids, const float* __restrict__ wts,
                                             const __half* __restrict__ h, const int8_t* __restrict__ shc,
                                             const __half* __restrict__ shs, const float* __restrict__ sgu,
                                             const float* __restrict__ sgate, float* __restrict__ out) {
     __shared__ float hs[8 * F + F];
-    for (int i = threadIdx.x; i < 8 * F; i += 256) hs[i] = __half2float(h[i]);
-    for (int i = threadIdx.x; i < F; i += 256) { const float g = sgu[i]; hs[8 * F + i] = g / (1.f + __expf(-g)) * sgu[F + i]; }
+    for (int i = threadIdx.x; i < 8 * F; i += 32 * WPB) hs[i] = __half2float(h[i]);
+    for (int i = threadIdx.x; i < F; i += 32 * WPB) { const float g = sgu[i]; hs[8 * F + i] = g / (1.f + __expf(-g)) * sgu[F + i]; }
     __syncthreads();
     const int lane = threadIdx.x & 31;
     int e[4];
@@ -148,11 +149,11 @@ __global__ void __launch_bounds__(256) down(const uint8_t* __restrict__ codes, c
 #pragma unroll
     for (int q = 0; q < 4; ++q) { const int slot = (lane + 32 * q) >> 4; e[q] = ids[slot]; wl[q] = wts[slot]; }
     const float sg = *sgate;
-    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * DN_RPW;
-    v4i_t c[DN_RPW][4], cs[DN_RPW];
-    __half s[DN_RPW][4], ss[DN_RPW];
+    const int row0 = (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW;
+    v4i_t c[RPW][4], cs[RPW];
+    __half s[RPW][4], ss[RPW];
 #pragma unroll
-    for (int r = 0; r < DN_RPW; ++r) {
+    for (int r = 0; r < RPW; ++r) {
         const int n = row0 + r;
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
@@ -165,7 +166,7 @@ __global__ void __launch_bounds__(256) down(const uint8_t* __restrict__ codes, c
         ss[r] = shs[(size_t)n * (F / 64) + lane / 4];
     }
 #pragma unroll
-    for (int r = 0; r < DN_RPW; ++r) {
+    for (int r = 0; r < RPW; ++r) {
         float a = 0.f;
 #pragma unroll
         for (int q = 0; q < 4; ++q) {

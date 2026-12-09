@@ -19,13 +19,23 @@ constexpr float EPS = 1e-6f;
 struct Acc { float P[HC][NOP]; float ss[HC]; };   // zero before hc_down_partial
 
 // grid NB (e.g. 96), block 272 = 4 groups of 68; a thread owns outputs 4t..4t+3.
+// blk/inject (optional): first apply the pending residual combine res_s[i] += blk[i] * inject_s on this block's rows
+// (rows are partitioned by block, so no other block touches them in this kernel).
 __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
-                                                    const float* __restrict__ res, const float* __restrict__ gam,
-                                                    Acc* acc) {
+                                                    float* __restrict__ res, const float* __restrict__ gam,
+                                                    Acc* acc, const float* __restrict__ blk = nullptr,
+                                                    const float* __restrict__ inject = nullptr) {
     __shared__ float red[4][HC][NOP];
     __shared__ float ssr[4][HC];
     const int nb = gridDim.x, b = blockIdx.x;
     const int r0 = (int)((long)NE * b / nb), r1 = (int)((long)NE * (b + 1) / nb);
+    if (blk) {
+        for (int j = threadIdx.x; j < HC * (r1 - r0); j += blockDim.x) {
+            const int s = j / (r1 - r0), i = r0 + j % (r1 - r0);
+            res[s * NE + i] += blk[i] * inject[s];
+        }
+        __syncthreads();
+    }
     const int grp = threadIdx.x / 68, t = threadIdx.x % 68;
     float a[HC][4] = {};
     float ss[HC] = {};
@@ -67,10 +77,12 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
 __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                               const Acc* __restrict__ acc, const float* __restrict__ res,
                                               const float* __restrict__ gam, float* __restrict__ mixed,
-                                              float* __restrict__ inject) {
+                                              float* __restrict__ inject, Acc* zero_next = nullptr) {
     __shared__ float lo[LR];
     __shared__ float rinv[HC];
     if (threadIdx.x < HC) rinv[threadIdx.x] = rsqrtf(acc->ss[threadIdx.x] / NE + EPS);
+    if (zero_next && blockIdx.x == gridDim.x - 1)   // the next mix's accumulator (not read by anyone now)
+        for (int i = threadIdx.x; i < (int)(sizeof(Acc) / 4); i += blockDim.x) reinterpret_cast<float*>(zero_next)[i] = 0.f;
     __syncthreads();
     for (int o = threadIdx.x; o < NO; o += 256) {
         float v = 0.f;

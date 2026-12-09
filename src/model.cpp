@@ -223,7 +223,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     tmp_ = dalloc<float>(16384);
     tmp2_ = dalloc<float>(16384);
     logits_d_ = dalloc<float>(vocab_);
-    hc_acc_ = dalloc<hc::Acc>(1);
+    hc_acc_ = dalloc<hc::Acc>(3);
     HIPCHECK(hipHostMalloc(&emb_h_, hc::NE * 4));
     HIPCHECK(hipHostMalloc(&emb_pin_, hc::NE * 4));
     HIPCHECK(hipHostMalloc(&ple_pin_, hc::NE * 4));
@@ -383,15 +383,23 @@ void Model::enqueue(int parity) {
     auto* acc = static_cast<hc::Acc*>(hc_acc_);
     constexpr int NB = 96;
     const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
+    // hc accumulators: mix m of the step uses acc[m & 1] (the final mixer acc[2]); each up_mix zeroes the buffer of
+    // the next mix, which nothing reads at that point. The pending residual combine (res += blk * inject) is applied
+    // by the next down_partial.
+    int mix_i = 0;
+    const int n_mix = 2 * n_layers_;
+    auto acc_of = [&](int m) { return m == n_mix ? acc + 2 : m == n_mix + 1 ? acc : acc + (m & 1); };
+    bool pending = false;
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
-        HIPCHECK(hipMemsetAsync(acc, 0, sizeof(hc::Acc), st_));
-        mark("hc memset");
-        hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, acc);
+        hc::Acc* a = acc_of(mix_i);
+        hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
         mark("hc down_partial");
-        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc, res_, g, mixed_, inject_);
+        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1));
         mark("hc up_mix");
+        ++mix_i;
+        pending = false;
     };
-    auto combine = [&]() { hc::combine<<<hc::HD / 256, 256, 0, st_>>>(res_, blk_, inject_); mark("hc combine"); };
+    auto combine = [&]() { pending = true; };
 
     HIPCHECK(hipMemcpyAsync(pos_d_, pos_pin_, 4, hipMemcpyHostToDevice, st_));
     HIPCHECK(hipMemcpyAsync(emb_d_, emb_pin_, hc::NE * 4, hipMemcpyHostToDevice, st_));
@@ -408,6 +416,7 @@ void Model::enqueue(int parity) {
         gate_close();
         LayerW* w = L_[l];
         if (w->ple) {
+            if (pending) { hc::combine<<<hc::HD / 256, 256, 0, st_>>>(res_, blk_, inject_); pending = false; }
             gemv(w->pk, ple_dev_, ple_key_);
             gemv(w->pv, ple_dev_, ple_val_);
             ple::mix<<<ple::HC, 1024, 0, st_>>>(ple_key_, ple_val_, res_, w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
@@ -455,8 +464,21 @@ void Model::enqueue(int parity) {
             moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(w->gu_c, w->gu_s, ids_, mixed_, eh_,
                                                                            w->sh_gu.codes, w->sh_gu.scales, sgu);
             mark("moe2 gateup");
-            moe2::down<<<moe::H / (8 * moe2::DN_RPW), 256, 0, st_>>>(w->dn_c, w->dn_s, ids_, w_, eh_, w->sh_d.codes,
-                                                                    w->sh_d.scales, sgu, sgate_, blk_);
+            {
+                static const int dv = getenv("SCORIA_DN") ? atoi(getenv("SCORIA_DN")) : 0;   // tuning knob
+#define DNL(R, W) moe2::down<R, W><<<moe::H / ((R) * (W)), 32 * (W), 0, st_>>>(w->dn_c, w->dn_s, ids_, w_, eh_, \
+                      w->sh_d.codes, w->sh_d.scales, sgu, sgate_, blk_)
+                switch (dv) {
+                case 1: DNL(1, 4); break;
+                case 2: DNL(2, 4); break;
+                case 3: DNL(4, 8); break;
+                case 4: DNL(4, 4); break;
+                case 5: DNL(1, 8); break;
+                case 6: DNL(2, 8); break;
+                default: DNL(1, 8);
+                }
+#undef DNL
+            }
             mark("moe2 down");
         } else {
             moe::router_logits<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate,
@@ -485,12 +507,13 @@ void Model::enqueue(int parity) {
     }
     gate_close();
     {   // final hyper-connection mixer (no inject) + head
-        HIPCHECK(hipMemsetAsync(acc, 0, sizeof(hc::Acc), st_));
-        mark("hc memset");
-        hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc);
+        if (mix_i != n_mix) throw std::runtime_error("hc mix count");
+        hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
+                                               pending ? blk_ : nullptr, inject_);
         mark("final hc down");
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
-        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc, res_, gam_all_, mixed_, inject_);
+        hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
+                                        acc_of(n_mix + 1));
         mark("final hc up");
         gemv(mat("lm_head.weight"), mixed_, logits_d_);
         mark("lm_head gemv");
