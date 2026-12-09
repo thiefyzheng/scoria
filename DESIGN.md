@@ -111,3 +111,36 @@ gate+up fused with SiLU 12.7 µs (741 GB/s, was ~76 µs as two launches); down 7
 x slice held in registers, lane-contiguous 32 B loads, one row per wave was best. Not yet checked against a
 CPU reference. **Empty kernel inside a graph: 3.6 µs/launch** → launch count per token must drop to ~100
 (2–3 fused kernels per layer) or go persistent.
+
+## Decode megakernel (persistent kernel) — design from `bench/persist_bench.hip`
+
+Synthetic GDN layer, 9 dependent int8 GEMV stages at real sizes (60.5 MB, ideal 67 µs at 900 GB/s), 8 layers:
+
+| | µs/layer | GB/s |
+|---|---:|---:|
+| A graph of per-stage kernels | 116 | 522 |
+| B persistent, grid barrier between stages | 110 | 549 |
+| C B + register prefetch of next stage's first row | 133 | 456 (register pressure) |
+
+Grid barrier (atomic counter + generation, agent scope): **1.2 µs** vs 3.6 µs per graph node. But sync is not the main
+loss; per-stage (graph, each alone): hc_down 260×8192 9.5 µs (ideal 2.4), hc_up 8192×256 9.9 µs (2.3),
+gdn_in 12288×2048 33.6 µs (28.0), ssm_out 15.5 (9.3), router+shexp 9.0 (3.5), experts g/u 16.6 (10.5), down 12.8 (6.4).
+The four hyper-connection stages cost ~38 µs/layer of which ~28 µs is latency.
+
+Restructuring (exact algebra, no approximation):
+
+- `hc_down` is linear in `xn = γ ⊙ res_s / rms_s`, and `rms_s` is one scalar per stream:
+  `lo = Σ_s (1/rms_s) · W_down[:, s] · (γ_s ⊙ res_s)`. The stage that writes residual rows i..j (out-proj or expert
+  down + combine) also accumulates their partial products into 4×260 floats and partial Σres² into 4 floats
+  (atomics); after the barrier every workgroup finishes `lo` in a few hundred FLOPs. hc_down disappears as a stage.
+  Requires W_down stored column-blocked by input row.
+- The router is linear in `mixed`: the hc_up+mix stage that produces mixed[k..k'] also accumulates partial router
+  logits (256 outputs). Top-8 + softmax is then recomputed redundantly by every workgroup.
+- GDN in-proj is partitioned by value head: a workgroup computes its head's q/k/v/z/β/α rows, then the conv1d,
+  l2-norms and state update locally; no grid sync between projection and recurrence.
+
+Stages per GDN layer: [hc_up+mix] → [in-proj+conv+GDN] → [ssm_out+combine+hc_down partials] →
+[hc_up+mix+router partials] → [top-8+expert g/u+shexp g/u] → [expert down+shexp down+combine+hc_down partials].
+6 barriers/layer, ~240/token ≈ 0.3 ms. Projection ≈ 70–75 µs/layer → ~3.6 ms/token with the head → ~275 tok/s
+undrafted. Next: small-shape GEMV kernels (split-K for long K, half-wave rows for K=256), then the fused stages
+one at a time against a CPU reference.

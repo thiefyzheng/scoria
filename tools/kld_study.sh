@@ -33,9 +33,10 @@ step_base() {
 step_variants() {
   for v in $VARIANTS; do
     out=$G/Qwen4-35B-A3B-exp-$v.gguf
-    [ -f "$out" ] || "$BIN/llama-quantize" --imatrix "$IMAT" \
+    [ -f "$out" ] || "$BIN/llama-quantize" --imatrix "$IMAT" --include-weights _exps \
         --tensor-type "ffn_(gate|up|down)_exps=$v" --tensor-type "per_layer_token_embd=q8_0" \
-        --token-embedding-type q8_0 --output-tensor-type q8_0 "$BF16" "$out" q8_0 16
+        --token-embedding-type q8_0 --output-tensor-type q8_0 "$BF16" "$out.tmp" q8_0 16 \
+        && mv "$out.tmp" "$out"
   done
 }
 step_eval() {
