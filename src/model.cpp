@@ -234,6 +234,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
+    if (opt_.max_ctx / qsa::GS > 64 * 1024) throw std::runtime_error("max_ctx above 256K: select_topk2 KPT too small");
     route_cnt_ = dalloc<int>(1);
     gdn_ssq_ = dalloc<float>(gdn::NV * 4);
     gdn_cnt_ = dalloc<int>(gdn::NV);
@@ -519,8 +520,9 @@ void Model::enqueue(int parity) {
             qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_);
             mark("qsa prep+prep_index");
             qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_);
-            qsa::select_topk<<<1, 1024, 0, st_>>>(score_, pos_d_, selg_, nsel_);
-            mark("qsa scores+select");
+            mark("qsa index_scores");
+            qsa::select_topk2<<<1, 1024, 0, st_>>>(score_, pos_d_, selg_, nsel_);
+            mark("qsa select");
             qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
             qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
             mark("qsa attn");

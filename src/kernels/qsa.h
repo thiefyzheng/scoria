@@ -185,6 +185,84 @@ __global__ void __launch_bounds__(1024) select_topk(const float* __restrict__ sc
     if (t == 0) *nsel = BUDGET_G;
 }
 
+// select_topk, v2: same result set as select_topk (keys > threshold, then the first `want` equal keys in index order
+// is NOT guaranteed: ties at the threshold are taken in atomic order, as before). Keys live in registers (KPT per
+// thread, 1024 threads: up to 64K groups = 256K tokens); per-wave histograms avoid the LDS atomic pile-up on the few
+// bins the exponent byte occupies; the threshold bin is found with a parallel suffix scan.
+template <int KPT = 64>
+__global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ score, const int* __restrict__ pos_p,
+                                                     int* __restrict__ sel_groups, int* __restrict__ nsel) {
+    const int ng = (*pos_p + 1) / GS;
+    const int t = threadIdx.x, wv = t >> 5;
+    if (ng <= BUDGET_G) {
+        for (int g = t; g < ng; g += blockDim.x) sel_groups[g] = g;
+        if (t == 0) *nsel = ng;
+        return;
+    }
+    __shared__ uint32_t wh[32][256];
+    __shared__ uint32_t tot[256];
+    __shared__ uint32_t s_prefix, s_want, cnt_gt, cnt_eq;
+    uint32_t key[KPT];
+#pragma unroll
+    for (int i = 0; i < KPT; ++i) {
+        const int g = t + i * 1024;
+        key[i] = g < ng ? fkey(score[g]) : 0u;   // 0 sorts below every real key (fkey(x) >= 0x007fffff)
+    }
+    uint32_t prefix = 0, want = BUDGET_G, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 32 * 256; i += 1024) (&wh[0][0])[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < KPT; ++i)
+            if (t + i * 1024 < ng && (key[i] & mask) == prefix) atomicAdd(&wh[wv][(key[i] >> shift) & 255], 1u);
+        __syncthreads();
+        if (t < 256) {
+            uint32_t c = 0;
+#pragma unroll 8
+            for (int w = 0; w < 32; ++w) c += wh[w][t];
+            tot[t] = c;
+        }
+        __syncthreads();
+        // suffix sums over bins (inclusive, from 255 down): bins > d hold suf[d+1]
+        if (t < 256) {
+            uint32_t v = tot[t];
+            // wave-level inclusive suffix scan in 8 waves of 32 bins, then add higher waves' totals
+            for (int o = 1; o < 32; o <<= 1) { const uint32_t u = __shfl_down(v, o, 32); if ((t & 31) + o < 32) v += u; }
+            wh[0][t] = v;   // reuse: per-wave suffix
+        }
+        __syncthreads();
+        if (t < 256) {
+            uint32_t v = wh[0][t];
+            for (int w = (t >> 5) + 1; w < 8; ++w) v += wh[0][w * 32];
+            tot[t] = v;     // tot[d] = number of candidates with digit >= d
+        }
+        __syncthreads();
+        // threshold digit d: tot[d] >= want and tot[d+1] < want (unique)
+        if (t < 256) {
+            const uint32_t above = t < 255 ? tot[t + 1] : 0u;
+            if (tot[t] >= want && above < want) { s_prefix = prefix | ((uint32_t)t << shift); s_want = want - above; }
+        }
+        __syncthreads();
+        prefix = s_prefix; want = s_want;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    if (t == 0) { cnt_gt = 0; cnt_eq = 0; }
+    __syncthreads();
+    const uint32_t n_gt = BUDGET_G - want;
+#pragma unroll
+    for (int i = 0; i < KPT; ++i) {
+        const int g = t + i * 1024;
+        if (g >= ng) continue;
+        if (key[i] > prefix) sel_groups[atomicAdd(&cnt_gt, 1u)] = g;
+        else if (key[i] == prefix) {
+            const uint32_t e = atomicAdd(&cnt_eq, 1u);
+            if (e < want) sel_groups[n_gt + e] = g;
+        }
+    }
+    if (t == 0) *nsel = BUDGET_G;
+}
+
 // Sparse attention over the selected groups' tokens + the open group's tokens (4*ng .. pos).
 // grid (NKV, S), block 256 = 8 waves; wave handles tokens j = wave, wave+8, ... of its block's slice.
 // Lane owns 8 dims of the 256; the 8 q heads of the kv head are in registers.

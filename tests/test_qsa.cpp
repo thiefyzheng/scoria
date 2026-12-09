@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
                                     qf, gate);
         prep_index<<<IH + 1, ID>>>(dix + (size_t)p * (IH + 1) * ID, P, C, dpos, iq);
         if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, dpos, score);
-        select_topk<<<1, 1024>>>(score, dpos, selg, nsel);
+        select_topk2<<<1, 1024>>>(score, dpos, selg, nsel);
         attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
         attn_combine<<<NH, 256>>>(pm, pl, pacc, S, gate, out + (size_t)p * NH * HD);
         if (ng > BUDGET_G && p % 25 == 0) {
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     CK(hipEventRecord(a));
     for (int it = 0; it < 100; ++it) {
         if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, dpos, score);
-        select_topk<<<1, 1024>>>(score, dpos, selg, nsel);
+        select_topk2<<<1, 1024>>>(score, dpos, selg, nsel);
         attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
         attn_combine<<<NH, 256>>>(pm, pl, pacc, S, gate, out);
     }
