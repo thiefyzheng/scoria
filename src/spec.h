@@ -119,9 +119,32 @@ public:
         }
         int k = std::min(kmax_, k_);
         std::vector<int> d(kmax_), toks(kmax_ + 1), out(kmax_ + 1), nxt(kmax_ + 1);
+        // sampling: draft i is drawn from the draft head's distribution q_i (same temperature / top-k / top-p),
+        // kept with probability min(1, p(d) / q(d)), else replaced by a draw from max(0, p - q) (exact)
+        std::vector<float> qp((size_t)(kmax_ + 1) * 64);
+        std::vector<int> qid((size_t)(kmax_ + 1) * 64);
+        auto draft = [&](int i, bool from_main, int row0, const int* tk, int n, int pos) {
+            // default: greedy drafts (q = one-hot). SCORIA_SAMPLED_DRAFT=1 draws drafts from q (measured: no better on
+            // code or prose at temperature 1, and it costs a top-k per draft)
+            static const bool greedy_drafts = getenv("SCORIA_SAMPLED_DRAFT") == nullptr;
+            const int g = m_.mtp_draft(from_main, row0, tk, n, pos, !S.greedy() && !greedy_drafts);
+            if (S.greedy()) return g;
+            if (greedy_drafts) {   // q = one-hot at the head's argmax (accept with p(d), residual = p without d)
+                std::fill(&qp[(size_t)i * 64], &qp[(size_t)i * 64] + 64, 0.f);
+                std::fill(&qid[(size_t)i * 64], &qid[(size_t)i * 64] + 64, -1);
+                qp[(size_t)i * 64] = 1.f; qid[(size_t)i * 64] = g;
+                return g;
+            }
+            const float* v; const int* id;
+            m_.mtp_topk(&v, &id);
+            float* q = &qp[(size_t)i * 64];
+            std::copy(id, id + 64, &qid[(size_t)i * 64]);
+            const int nq = S.dist(v, q);
+            return S.draw(q, id, nq);
+        };
         int Q = m_.pos();
-        d[0] = m_.mtp_draft(true, last_row_, &y, 1, Q);   // pair (h_{Q-1}, y) at Q -> draft for Q+1
-        for (int i = 1; i < k; ++i) d[i] = m_.mtp_draft(false, 0, &d[i - 1], 1, Q + i);
+        d[0] = draft(0, true, last_row_, &y, 1, Q);   // pair (h_{Q-1}, y) at Q -> draft for Q+1
+        for (int i = 1; i < k; ++i) d[i] = draft(i, false, 0, &d[i - 1], 1, Q + i);
         while (Q + k + 1 < max_ctx) {
             const int M = k + 1;
             toks[0] = y;
@@ -144,12 +167,17 @@ public:
                     const float* va = v + 64 * a;
                     const int* ia = id + 64 * a;
                     const int n = S.dist(va, p);
+                    const float* q = &qp[(size_t)a * 64];
+                    const int* iq = &qid[(size_t)a * 64];
+                    auto qof = [&](int tok) { for (int i = 0; i < 64; ++i) if (iq[i] == tok) return q[i]; return 0.f; };
                     float pd = 0.f;
-                    int at = -1;
-                    for (int i = 0; i < n; ++i) if (ia[i] == d[a]) { pd = p[i]; at = i; break; }
-                    if (S.uniform() < pd) continue;            // draft kept
-                    if (at >= 0) p[at] = 0.f;                   // residual: p without d, renormalised in draw
-                    z = S.draw(p, ia, n);
+                    for (int i = 0; i < n; ++i) if (ia[i] == d[a]) { pd = p[i]; break; }
+                    const float qd = qof(d[a]);   // > 0: d was drawn from q
+                    if (S.uniform() * qd < pd) continue;        // kept with probability min(1, p(d) / q(d))
+                    float r[64];
+                    double rs = 0;
+                    for (int i = 0; i < n; ++i) { r[i] = std::max(0.f, p[i] - qof(ia[i])); rs += r[i]; }
+                    z = rs > 0 ? S.draw(r, ia, n) : S.draw(p, ia, n);
                     break;
                 }
                 if (z < 0) z = S.sample(v + 64 * k, id + 64 * k);
@@ -162,7 +190,7 @@ public:
             nxt[a] = z;
             if (!put(nxt.data(), a + 1)) break;
             // MTP catch-up on the committed rows with the main model's states
-            d[0] = m_.mtp_draft(true, 0, nxt.data(), a + 1, Q + 1);
+            d[0] = draft(0, true, 0, nxt.data(), a + 1, Q + 1);
             auto c4 = std::chrono::steady_clock::now();
             auto ms = [](auto u, auto v) { return std::chrono::duration<double, std::milli>(v - u).count(); };
             // adapt the draft length to recent acceptance and measured costs
@@ -170,7 +198,7 @@ public:
             note_round(k, ms(c0, c4));
             k = pick_k();
             Q = m_.pos();
-            for (int i = 1; i < k; ++i) d[i] = m_.mtp_draft(false, 0, &d[i - 1], 1, Q + i);   // chain
+            for (int i = 1; i < k; ++i) d[i] = draft(i, false, 0, &d[i - 1], 1, Q + i);   // chain
             auto c5 = std::chrono::steady_clock::now();
             if (k > 1) chain_ms_ = 0.9 * chain_ms_ + 0.1 * ms(c4, c5) / (k - 1);
             st.vms[M] += ms(c0, c1); st.vn[M]++;

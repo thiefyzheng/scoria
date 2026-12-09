@@ -1165,7 +1165,7 @@ __global__ void mtp_join(const float* __restrict__ ye, const float* __restrict__
     (void)t;
 }
 
-void Model::enqueue_mtp(int M) {
+void Model::enqueue_mtp(int M, bool topk) {
     const int NB = hc_nb();
     Batch& B = mb_;
     auto* A = static_cast<hc::Acc*>(B.acc);
@@ -1188,6 +1188,14 @@ void Model::enqueue_mtp(int M) {
     gemv_m(dhead_, B.mixed, hc::NE, B.logits, dhead_.N, M);
     gemv::argmax_m<<<M, 1024, 0, st_>>>(B.logits, (size_t)dhead_.N, dhead_.N, B.argmax);
     HIPCHECK(hipMemcpyAsync(B.out_pin, B.argmax, M * 4, hipMemcpyDeviceToHost, st_));
+    if (topk) {   // the last pair's top 64 over the draft head
+        using namespace sample;
+        const float* x = B.logits + (size_t)(M - 1) * dhead_.N;
+        topk_part<<<dim3(TK_PARTS, 1), 1024, 0, st_>>>(x, (size_t)dhead_.N, dhead_.N, mtk_pv_, mtk_pi_);
+        topk_merge<<<1, 1024, 0, st_>>>(mtk_pv_, mtk_pi_, mtk_ov_, mtk_oi_);
+        HIPCHECK(hipMemcpyAsync(mtk_hv_, mtk_ov_, TK * 4, hipMemcpyDeviceToHost, st_));
+        HIPCHECK(hipMemcpyAsync(mtk_hi_, mtk_oi_, TK * 4, hipMemcpyDeviceToHost, st_));
+    }
 }
 
 void Model::warmup() {
@@ -1197,7 +1205,7 @@ void Model::warmup() {
             reset();
             if (par) step(11, 0);
             step_batch(t.data(), M, par, out.data());
-            if (mtp_) mtp_draft(true, 0, t.data(), M, par + 1);
+            if (mtp_) { mtp_draft(true, 0, t.data(), M, par + 1); mtp_draft(true, 0, t.data(), M, par + 1, true); }
             if (M <= spec_m_ && M > 1) {
                 step_verify(t.data(), M, par + M, out.data());
                 commit(0);
@@ -1206,16 +1214,27 @@ void Model::warmup() {
     reset();
 }
 
-int Model::mtp_draft(bool from_main, int row0, const int* tokens, int M, int pos0) {
+int Model::mtp_draft(bool from_main, int row0, const int* tokens, int M, int pos0, bool want_topk) {
     if (!mtp_) throw std::runtime_error("mtp_draft: model loaded without MTP");
+    if (want_topk && !mtk_pv_) {
+        using namespace sample;
+        mtk_pv_ = dalloc<float>(TK_PARTS * TK);
+        mtk_pi_ = dalloc<int>(TK_PARTS * TK);
+        mtk_ov_ = dalloc<float>(TK);
+        mtk_oi_ = dalloc<int>(TK);
+        HIPCHECK(hipHostMalloc(&mtk_hv_, TK * 4));
+        HIPCHECK(hipHostMalloc(&mtk_hi_, TK * 4));
+        mtk_id_.resize(TK);
+    }
     if (M < 1 || M > MMAX || pos0 + M > opt_.max_ctx) throw std::runtime_error("mtp_draft: bad window");
     const float* src = from_main ? b_.res + (size_t)row0 * hc::HD : mb_.res + (size_t)mtp_last_ * hc::HD;
     HIPCHECK(hipMemcpyAsync(mtp_hin_, src, (size_t)M * hc::HD * 4, hipMemcpyDeviceToDevice, st_));
     stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, M, mb_.emb_pin);
     for (int t = 0; t < M; ++t) mb_.pos_pin[t] = pos0 + t;
-    run_graph(mgraph_, M, [&] { enqueue_mtp(M); });
+    run_graph(mgraph_, M + (want_topk ? 100 : 0), [&] { enqueue_mtp(M, want_topk); });
     HIPCHECK(hipStreamSynchronize(st_));
     mtp_last_ = M - 1;
+    if (want_topk) for (int i = 0; i < sample::TK; ++i) mtk_id_[i] = dvocab_[mtk_hi_[i]];
     return dvocab_[mb_.out_pin[M - 1]];
 }
 

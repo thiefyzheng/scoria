@@ -305,13 +305,16 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
 // Distinct experts of the M tokens' top-8 lists, in order of first appearance (t-major): uq[0..*nu). Threads
 // [0, 8M) of the block take part; call from every thread (contains __syncthreads).
 template <int M>
-__device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* uq, int* nu, int* flag) {
+__device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* uq, int* nu, int* flag, int* sid) {
+    // ids staged in LDS first (sid[8M]): the first-appearance scan then reads LDS, not global memory
     const int i = threadIdx.x;
+    if (i < 8 * M) sid[i] = ids[i];
+    __syncthreads();
     int e = -1;
     if (i < 8 * M) {
-        e = ids[i];
+        e = sid[i];
         int first = 1;
-        for (int j = 0; j < i; ++j) if (ids[j] == e) { first = 0; break; }
+        for (int j = 0; j < i; ++j) if (sid[j] == e) { first = 0; break; }
         flag[i] = first;
     }
     __syncthreads();
@@ -340,8 +343,8 @@ __global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restr
         gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
         return;
     }
-    __shared__ int uq[8 * M], flag[8 * M], nu;
-    expert_union<M>(ids, uq, &nu, flag);
+    __shared__ int uq[8 * M], flag[8 * M], sid[8 * M], nu;
+    expert_union<M>(ids, uq, &nu, flag, sid);
     const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
     if (u >= nu) return;
     const int lane = threadIdx.x & 31, e = uq[u], row0 = (bx * 4 + (threadIdx.x >> 5)) * R;
@@ -373,7 +376,7 @@ __global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restr
     for (int t = 0; t < M; ++t) {
         int slot = -1;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) if (ids[8 * t + k] == e) slot = k;
+        for (int k = 0; k < 8; ++k) if (sid[8 * t + k] == e) slot = k;
         if (slot < 0) continue;   // uniform over the block
         __syncthreads();          // the previous token's pairs are no longer read
         {
