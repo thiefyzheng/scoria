@@ -1,0 +1,239 @@
+"""Reader/writer helpers and encodings for the .scoria pack (see FORMAT.md)."""
+import json, mmap, re, struct
+import numpy as np
+import torch
+
+MAGIC = b"SCORIA\x00\x01"
+PREFIX = struct.Struct("<8sQQ")  # magic, header length, data start
+ALIGN = 256          # every part starts on a 256-byte boundary (relative to data start)
+DATA_ALIGN = 4096    # data start
+
+
+def align(n, a=ALIGN):
+    return (n + a - 1) // a * a
+
+
+# ---------------------------------------------------------------- encodings: sizes (from shape only)
+
+def part_sizes(enc, shape):
+    numel = int(np.prod(shape)) if shape else 1
+    if enc in ("bf16", "f16"):
+        return {"data": numel * 2}
+    if enc in ("f32",):
+        return {"data": numel * 4}
+    if enc == "i64":
+        return {"data": numel * 8}
+    if enc == "bytes":
+        return {"data": numel}
+    if enc == "i8row":
+        n, k = shape
+        return {"codes": n * k, "scales": n * 4}
+    if enc == "i8row_t":
+        n, k = shape
+        np_ = align(n, 16)
+        return {"codes": k * np_, "scales": np_ * 4}
+    m = re.fullmatch(r"i8g(\d+)(_t)?", enc)
+    if m:
+        g, tr = int(m.group(1)), bool(m.group(2))
+        n, k = shape
+        assert k % g == 0
+        if tr:
+            np_ = align(n, 16)
+            return {"codes": k * np_, "scales": (k // g) * np_ * 2}
+        return {"codes": n * k, "scales": n * (k // g) * 2}
+    if enc == "q4g32":
+        *lead, n, k = shape
+        rows = int(np.prod(lead)) * n if lead else n
+        assert k % 32 == 0
+        return {"codes": rows * k // 2, "scales": rows * (k // 32) * 2}
+    if enc == "q8_0":
+        r, k = shape
+        assert k % 32 == 0
+        return {"data": r * (k // 32) * 34}
+    raise ValueError(enc)
+
+
+# ---------------------------------------------------------------- encodings: quantize (torch, fp32 in)
+
+def enc_i8row(w):
+    w = w.float()
+    s = w.abs().amax(dim=1).clamp_min(1e-30) / 127.0
+    q = torch.round(w / s[:, None]).clamp(-127, 127).to(torch.int8)
+    return {"codes": q.contiguous(), "scales": s.float().contiguous()}
+
+
+def dec_i8row(p, shape):
+    n, k = shape
+    q = p["codes"].reshape(n, k).float()
+    return q * p["scales"][:n, None]
+
+
+def enc_i8row_t(w):
+    n, k = w.shape
+    np_ = align(n, 16)
+    p = enc_i8row(w)
+    codes = torch.zeros(k, np_, dtype=torch.int8)
+    codes[:, :n] = p["codes"].T
+    scales = torch.zeros(np_, dtype=torch.float32)
+    scales[:n] = p["scales"]
+    return {"codes": codes.contiguous(), "scales": scales}
+
+
+def dec_i8row_t(p, shape):
+    n, k = shape
+    np_ = align(n, 16)
+    codes = p["codes"].reshape(k, np_)[:, :n].T.float()
+    return codes * p["scales"][:n, None]
+
+
+def enc_i8g(w, g):
+    """int8, f16 scale per group of g along K: w[n,k] = codes[n,k] * scales[n, k//g]"""
+    n, k = w.shape
+    x = w.float().reshape(n, k // g, g)
+    s = (x.abs().amax(-1, keepdim=True) / 127.0).to(torch.float16)
+    inv = torch.where(s.float() != 0, 1.0 / s.float(), torch.zeros_like(s, dtype=torch.float32))
+    q = torch.round(x * inv).clamp(-127, 127).to(torch.int8).reshape(n, k)
+    return {"codes": q.contiguous(), "scales": s.reshape(n, k // g).contiguous()}
+
+
+def dec_i8g(p, shape, g):
+    n, k = shape
+    q = p["codes"].reshape(n, k // g, g).float()
+    return (q * p["scales"].reshape(n, k // g, 1).float()).reshape(n, k)
+
+
+def enc_i8g_t(w, g):
+    """transposed: codes [K][Np], scales f16 [K/g][Np] (rows padded to Np = multiple of 16 with zeros)"""
+    n, k = w.shape
+    np_ = align(n, 16)
+    p = enc_i8g(w, g)
+    codes = torch.zeros(k, np_, dtype=torch.int8)
+    codes[:, :n] = p["codes"].T
+    scales = torch.zeros(k // g, np_, dtype=torch.float16)
+    scales[:, :n] = p["scales"].T
+    return {"codes": codes.contiguous(), "scales": scales.contiguous()}
+
+
+def dec_i8g_t(p, shape, g):
+    n, k = shape
+    np_ = align(n, 16)
+    codes = p["codes"].reshape(k, np_)[:, :n].T.contiguous()
+    scales = p["scales"].reshape(k // g, np_)[:, :n].T.contiguous()
+    return dec_i8g({"codes": codes, "scales": scales}, shape, g)
+
+
+def enc_q4g32(w):
+    """signed int4 per group of 32 along the last dim; scale = m/-8 with m the signed value of largest |.|
+    (as GGUF Q4_0); stored nibble u = q + 8, low nibble first."""
+    shp = w.shape
+    k = shp[-1]
+    g = w.float().reshape(-1, k // 32, 32)
+    idx = g.abs().argmax(dim=-1, keepdim=True)
+    m = torch.gather(g, -1, idx)
+    d = (m / -8.0)
+    d16 = d.to(torch.float16)
+    inv = torch.where(d16.float() != 0, 1.0 / d16.float(), torch.zeros_like(d))
+    u = torch.round(g * inv + 8.0).clamp(0, 15).to(torch.uint8)
+    u = u.reshape(-1, k)
+    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+    return {"codes": packed, "scales": d16.reshape(-1, k // 32).contiguous()}
+
+
+def dec_q4g32(p, shape):
+    k = shape[-1]
+    c = p["codes"].reshape(-1, k // 2)
+    u = torch.stack([c & 15, c >> 4], dim=-1).reshape(-1, k // 32, 32).float() - 8.0
+    s = p["scales"].reshape(-1, k // 32, 1).float()
+    return (u * s).reshape(shape)
+
+
+def enc_q8_0(w):
+    r, k = w.shape
+    g = w.float().reshape(r, k // 32, 32)
+    d = (g.abs().amax(dim=-1, keepdim=True) / 127.0).to(torch.float16)
+    inv = torch.where(d.float() != 0, 1.0 / d.float(), torch.zeros_like(d, dtype=torch.float32))
+    q = torch.round(g * inv).clamp(-127, 127).to(torch.int8)
+    blk = torch.cat([d.view(torch.uint8).reshape(r, k // 32, 2), q.view(torch.uint8)], dim=-1)
+    return {"data": blk.reshape(-1).contiguous()}
+
+
+def dec_q8_0(p, shape):
+    r, k = shape
+    b = p["data"].reshape(r, k // 32, 34)
+    d = b[..., :2].contiguous().view(torch.float16).float()
+    q = b[..., 2:].contiguous().view(torch.int8).float()
+    return (q * d).reshape(r, k)
+
+
+def enc_raw(w, enc):
+    dt = {"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32, "i64": torch.int64,
+          "bytes": torch.uint8}[enc]
+    return {"data": w.to(dt).contiguous()}
+
+
+ENCODERS = {"i8row": enc_i8row, "i8row_t": enc_i8row_t, "q4g32": enc_q4g32, "q8_0": enc_q8_0}
+DECODERS = {"i8row": dec_i8row, "i8row_t": dec_i8row_t, "q4g32": dec_q4g32, "q8_0": dec_q8_0}
+
+
+def _i8g(enc):
+    m = re.fullmatch(r"i8g(\d+)(_t)?", enc)
+    return (int(m.group(1)), bool(m.group(2))) if m else None
+
+
+def encode(w, enc):
+    if (gt := _i8g(enc)):
+        return (enc_i8g_t if gt[1] else enc_i8g)(w, gt[0])
+    return ENCODERS[enc](w) if enc in ENCODERS else enc_raw(w, enc)
+
+
+def decode(p, enc, shape):
+    if (gt := _i8g(enc)):
+        return (dec_i8g_t if gt[1] else dec_i8g)(p, shape, gt[0])
+    return DECODERS[enc](p, shape)
+
+
+def is_quant(enc):
+    return enc in DECODERS or _i8g(enc) is not None
+
+
+def as_bytes(t):
+    return t.contiguous().view(torch.uint8).numpy() if t.dtype != torch.uint8 else t.contiguous().numpy()
+
+
+# ---------------------------------------------------------------- reader
+
+class Pack:
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        magic, hlen, self.data_start = PREFIX.unpack_from(self.mm, 0)
+        if magic != MAGIC:
+            raise ValueError("not a .scoria pack")
+        self.header = json.loads(bytes(self.mm[PREFIX.size:PREFIX.size + hlen]))
+        self.tensors = {t["name"]: t for t in self.header["tensors"]}
+
+    def part(self, name, part, dtype):
+        off, n = self.tensors[name]["parts"][part]
+        a = np.frombuffer(self.mm, dtype=np.uint8, count=n, offset=self.data_start + off)
+        return torch.from_numpy(a.copy()).view(dtype)
+
+    def parts(self, name):
+        t = self.tensors[name]
+        enc = t["enc"]
+        if _i8g(enc):
+            dts = {"codes": torch.int8, "scales": torch.float16}
+            return {p: self.part(name, p, dt) for p, dt in dts.items()}
+        dts = {"i8row": {"codes": torch.int8, "scales": torch.float32},
+               "i8row_t": {"codes": torch.int8, "scales": torch.float32},
+               "q4g32": {"codes": torch.uint8, "scales": torch.float16},
+               "q8_0": {"data": torch.uint8},
+               "bf16": {"data": torch.bfloat16}, "f16": {"data": torch.float16}, "f32": {"data": torch.float32},
+               "i64": {"data": torch.int64}, "bytes": {"data": torch.uint8}}[enc]
+        return {p: self.part(name, p, dt) for p, dt in dts.items()}
+
+    def dequant(self, name):
+        t = self.tensors[name]
+        p = self.parts(name)
+        if is_quant(t["enc"]):
+            return decode(p, t["enc"], t["shape"])
+        return p["data"].reshape(t["shape"])
