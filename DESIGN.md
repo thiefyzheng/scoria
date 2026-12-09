@@ -156,9 +156,13 @@ hc_up + gated mix 4.2 µs (naive 9.9); hc_down as split-K partials with per-stre
 
 ## Vision (later milestone)
 
-Vision tower: 27-layer ViT (hidden 1152, ~450 M params), 0.89 GB BF16. Plan: run it on the laptop's RTX 5060M
-(Blackwell, bf16/FP8 tensor cores, ~6.5 GB free while driving the panel) as a small PyTorch/CUDA worker using the
-checkpoint's own vision module; image embeddings (≤ 16K tokens × 2048 × fp16 ≈ 64 MB, ~10 ms over the XTX's
-PCIe 4.0 ×4) go to scoria via shared memory and are prefilled on the XTX. Frees 0.9 GB of XTX VRAM (~60K tokens
-of context, or ~+0.2 bpw on experts at 256K) and encodes concurrently with decode. Fallback without the 5060:
-weights in pinned host RAM, uploaded to the XTX only while encoding (~0.13 s/image).
+Vision tower: 27-layer ViT (hidden 1152, ~450 M params), 0.89 GB BF16. It runs outside the XTX as a small
+PyTorch worker using the checkpoint's own vision module; image embeddings (≤ 16K tokens × 2048 × fp16 ≈ 64 MB,
+~10 ms over the XTX's PCIe 4.0 ×4) reach scoria via shared memory and are prefilled on the XTX. Zero XTX VRAM.
+
+1. **CPU first** (simplest): ~5–6 TFLOP for a ~1 MP image (~4K patches) → very roughly 5–15 s/image on the
+   Ultra 7 255H; the 16K-token maximum takes minutes.
+2. **Then the RTX 5060M** (Blackwell, bf16/FP8 tensor cores, ~6.5 GB free while driving the panel): same worker,
+   `device="cuda"`; well under a second per image, encodes concurrently with XTX decode.
+
+Freeing 0.9 GB of XTX VRAM is worth ~60K tokens of context or ~+0.2 bpw on experts at 256K.
