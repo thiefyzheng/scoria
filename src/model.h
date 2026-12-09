@@ -26,6 +26,7 @@ public:
     double upload_seconds() const { return upload_s_; }
     int vocab() const { return vocab_; }
     void reset();
+    void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
 
 private:
     struct Mat { const int8_t* codes; const __half* scales; int N, K; };
@@ -70,6 +71,15 @@ private:
     bool use_graph_ = true;
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;
+    // profiling
+    bool prof_ = false;
+    std::vector<hipEvent_t> pev_;
+    std::vector<int> pcat_;
+    int pn_ = 0, psteps_ = 0;
+    double psum_[16] = {};
+    void mark(int cat);
+    volatile int* pflag_ = nullptr;   // host-released gate so each profiled layer runs without launch gaps
+    int pgate_ = 0;
     std::vector<float> logits_h_;
     bool logits_valid_ = false;
 };

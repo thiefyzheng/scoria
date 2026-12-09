@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     Pack pk(argv[1]);
     const std::vector<std::string> names = {"lm_head.weight", "layers.3.self_attn.q_proj.weight",
                                             "layers.0.linear_attn.in_proj_qkv.weight", "layers.0.linear_attn.out_proj.weight",
-                                            "layers.0.mlp.shared_expert.down_proj.weight",
+                                            "layers.0.mlp.shared_expert.down_proj.weight", "layers.0.mlp.shared_expert.gate_proj.weight", "layers.3.self_attn.o_proj.weight",
                                             "layers.0.attn_hyper_connection.input_mix_weight_up.weight"};
     pk.upload([&](const Tensor& t) { for (auto& n : names) if (t.name == n) return true; return false; });
     bool ok = true;
@@ -44,10 +44,20 @@ int main(int argc, char** argv) {
         float *dx, *dy;
         CK(hipMalloc(&dx, K * 4)); CK(hipMalloc(&dy, N * 4));
         CK(hipMemcpy(dx, x.data(), K * 4, hipMemcpyHostToDevice));
-        constexpr int RPW = 2;
+        const int8_t* C = (const int8_t*)t.part("codes").dev;
+        const __half* Sd = (const __half*)t.part("scales").dev;
+        for (int variant = 0; variant < 5; ++variant) {
+        const char* vn[] = {"i8g RPW2", "i8k RPW2", "i8k RPW4", "i8k RPW1", "i8k RPW1 WPB4"};
         auto run = [&] {
-            gemv::i8g<64, RPW, true><<<(N + 8 * RPW - 1) / (8 * RPW), 256>>>((const int8_t*)t.part("codes").dev,
-                                                                          (const __half*)t.part("scales").dev, dx, dy, N, K);
+            constexpr int RPW = 2;
+            if (variant == 0) { gemv::i8g<64, RPW, true><<<(N + 8 * RPW - 1) / (8 * RPW), 256>>>(C, Sd, dx, dy, N, K); return; }
+#define DISP(KK) if (K == KK) { \
+            if (variant == 1) gemv::i8k<KK, 2><<<(N + 15) / 16, 256>>>(C, Sd, dx, dy, N); \
+            if (variant == 2) gemv::i8k<KK, 4><<<(N + 31) / 32, 256>>>(C, Sd, dx, dy, N); \
+            if (variant == 3) gemv::i8k<KK, 1><<<(N + 7) / 8, 256>>>(C, Sd, dx, dy, N); \
+            if (variant == 4) gemv::i8k<KK, 1, 4><<<(N + 3) / 4, 128>>>(C, Sd, dx, dy, N); return; }
+            DISP(256) DISP(512) DISP(2048) DISP(4096) DISP(8192)
+            printf("no i8k for K=%d\n", K);
         };
         run();
         CK(hipDeviceSynchronize());
@@ -62,8 +72,9 @@ int main(int argc, char** argv) {
         CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
         float ms; CK(hipEventElapsedTime(&ms, a, b));
         const double us = ms * 1000 / 50, bytes = (double)N * K + (double)N * (K / 64) * 2;
-        printf("%-58s %6d x %5d rel %.1e  %7.1f us  %5.0f GB/s\n", n.c_str(), N, K, rel, us, bytes / us / 1e3);
+        printf("%-50s %-13s %6d x %5d rel %.1e  %7.1f us  %5.0f GB/s\n", n.c_str(), vn[variant], N, K, rel, us, bytes / us / 1e3);
         ok &= rel < 1e-5;
+        }
         CK(hipFree(dx)); CK(hipFree(dy));
     }
     printf("%s\n", ok ? "PASS" : "FAIL");

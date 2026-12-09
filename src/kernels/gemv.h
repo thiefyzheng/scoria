@@ -51,6 +51,51 @@ __global__ void __launch_bounds__(256) i8g(const int8_t* __restrict__ W, const _
     }
 }
 
+// i8g64 GEMV with compile-time K (multiple of 512): each wave owns RPW rows and walks K in 512-element chunks,
+// lane l taking bytes [16l, 16l+16) of each chunk. The chunk loop is fully unrolled so every weight load of the wave
+// is in flight at once (K/512 * RPW 16-byte loads per lane); x comes straight from global (L1/L2-resident) into
+// registers and is reused across the RPW rows. grid ceil(N / (WPB*RPW)), block 32*WPB.
+template <int K, int RPW, int WPB = 8, bool NT = true>
+__global__ void __launch_bounds__(32 * WPB) i8k(const int8_t* __restrict__ W, const __half* __restrict__ S,
+                                                const float* __restrict__ x, float* __restrict__ y, int N) {
+    static_assert(K % 512 == 0 || K == 256, "K must be a multiple of 512 (or 256)");
+    constexpr int NC = (K + 511) / 512, G = 64, NG = K / G;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= N) return;
+    float acc[RPW] = {};
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const bool live = K % 512 == 0 || lane < 16;   // K == 256: half the wave idles
+        const int k0 = c * 512 + (K % 512 == 0 ? lane : (lane & 15)) * 16;
+        v4i_t w[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = min(row0 + r, N - 1);
+            w[r] = live ? ld<NT>(reinterpret_cast<const v4i_t*>(W + (size_t)row * K + k0)) : v4i_t{0, 0, 0, 0};
+        }
+        float xv[16];
+        const float4* xp = reinterpret_cast<const float4*>(x + k0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float4 t = xp[j]; xv[4*j] = t.x; xv[4*j+1] = t.y; xv[4*j+2] = t.z; xv[4*j+3] = t.w; }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = min(row0 + r, N - 1);
+            const int8_t* b = reinterpret_cast<const int8_t*>(&w[r]);
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) a += (float)b[j] * xv[j];
+            acc[r] += a * __half2float(S[(size_t)row * NG + k0 / G]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float a = acc[r];
+        for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+        if (lane == 0 && row0 + r < N) y[row0 + r] = a;
+    }
+}
+
 // Small bf16 GEMV: y[n] = W[n] . x, wave per row, K % 256 == 0. grid ceil(N/8), block 256.
 __global__ void __launch_bounds__(256) bf16(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                             float* __restrict__ y, int N, int K) {

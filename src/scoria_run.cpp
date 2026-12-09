@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
         printf("generated:");
         for (int t : out) printf(" %d", t);
         printf("\n%d tokens in %.3f s = %.1f tok/s (unfused baseline)\n", gen, s, gen / s);
+        m.print_profile();
     }
     return 0;
 }
