@@ -104,13 +104,47 @@ __device__ __forceinline__ float dot32h(const v4i_t c, const h2_t* x2) {
     return acc;
 }
 
+// q5 variant of dot32h: 32 codes = 16 bytes of low nibbles + 32 high bits (bit e = element e); u = q + 16.
+__device__ __forceinline__ float dot32h5(const v4i_t c, uint32_t hb, const h2_t* x2) {
+    float acc = 0.f;
+    const h2_t off = {(_Float16)1040.f, (_Float16)1040.f};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t u = (uint32_t)c[w], h8 = hb >> (8 * w);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t b = ((u >> (4 * k)) & 0x000f000fu) | ((h8 >> k) & 1u) << 4 | ((h8 >> (k + 4)) & 1u) << 20 | 0x64006400u;
+            h2_t q;
+            __builtin_memcpy(&q, &b, 4);
+            acc = __builtin_amdgcn_fdot2(q - off, x2[4 * w + k], acc, false);
+        }
+    }
+    return acc;
+}
+
+// q5 dot against 32 f32 activations (LDS)
+__device__ __forceinline__ float dot32f5(const v4i_t c, uint32_t hb, const float* x) {
+    float a = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t u = (uint32_t)c[w];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            a += (float)((int)(((u >> (4 * j)) & 15u) | ((hb >> (8 * w + j)) & 1u) << 4) - 16) * x[w * 8 + j];
+    }
+    return a;
+}
+
+// Expert weight views. q4g32: codes [rows][H/2], scales [rows][H/32]; q5g64: + hbits [rows][K/8], scales [rows][K/64].
+// `stride` = rows per expert (2F for the merged gate|up tensor, F when gate and up are separate tensors).
+struct EW { const uint8_t* c; const uint8_t* hb; const __half* s; int stride; };
+
 // grid GU_BLOCKS + SH_BLOCKS, block 128 (4 waves).
 //   blocks [0, 256): routed, (F / 16) x 8 slots, RPW 4 rows of gate and up per wave (as moe::gateup)
 //   blocks [256, 256 + 128): shared gate|up (1024 rows of i8g64, K = 2048), 2 rows per wave
 constexpr int GU_RPW = 1, GU_BLOCKS = (F / (4 * GU_RPW)) * 8, SH_RPW = 2, SH_BLOCKS = 2 * F / (4 * SH_RPW);
-template <int RPW = GU_RPW>
-__global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
-                                              const int* __restrict__ ids, const float* __restrict__ x,
+template <int RPW = GU_RPW, bool UP5 = false>
+__global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
                                               __half* __restrict__ h, const int8_t* __restrict__ shc,
                                               const __half* __restrict__ shs, float* __restrict__ sgu) {
     constexpr int GB = (F / (4 * RPW)) * 8;
@@ -124,19 +158,27 @@ __global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes,
     const int row0 = (bx * 4 + (threadIdx.x >> 5)) * RPW;
     v4i_t cg[RPW][2], cu[RPW][2];
     __half2 sg[RPW], su[RPW];
+    uint32_t hu[RPW][2];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
-        const size_t rg = (size_t)e * 2 * F + row0 + r, ru = rg + F;
-        // lane owns scale groups lane and lane + 32 (16 bytes each), so each load instruction reads 512
-        // contiguous bytes of the row
-        const uint8_t* pg = codes + rg * (H / 2) + lane * 16;
-        const uint8_t* pu = codes + ru * (H / 2) + lane * 16;
+        const size_t rg = (size_t)e * gw.stride + row0 + r, ru = (size_t)e * uw.stride + row0 + r;
+        // lane owns 32-element chunks lane and lane + 32 (16 bytes of nibbles each), so each load instruction
+        // reads 512 contiguous bytes of the row
+        const uint8_t* pg = gw.c + rg * (H / 2) + lane * 16;
+        const uint8_t* pu = uw.c + ru * (H / 2) + lane * 16;
         cg[r][0] = ld_nt(pg); cg[r][1] = ld_nt(pg + 512);
         cu[r][0] = ld_nt(pu); cu[r][1] = ld_nt(pu + 512);
-        const __half* sgp = scales + rg * (H / G);
-        const __half* sup = scales + ru * (H / G);
+        const __half* sgp = gw.s + rg * (H / G);
         sg[r] = __halves2half2(sgp[lane], sgp[lane + 32]);
-        su[r] = __halves2half2(sup[lane], sup[lane + 32]);
+        if constexpr (UP5) {
+            const __half* sup = uw.s + ru * (H / 64);
+            su[r] = __halves2half2(sup[lane >> 1], sup[16 + (lane >> 1)]);
+            const uint32_t* hp = reinterpret_cast<const uint32_t*>(uw.hb + ru * (H / 8));
+            hu[r][0] = hp[lane]; hu[r][1] = hp[32 + lane];
+        } else {
+            const __half* sup = uw.s + ru * (H / G);
+            su[r] = __halves2half2(sup[lane], sup[lane + 32]);
+        }
     }
     h2_t x2[32];   // the lane's 2 x 32 activations as fp16 pairs in nibble-pair order (see dot32h)
     {
@@ -156,7 +198,9 @@ __global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes,
     for (int r = 0; r < RPW; ++r) {
         float2 fg = __half22float2(sg[r]), fu = __half22float2(su[r]);
         float g = dot32h(cg[r][0], x2) * fg.x + dot32h(cg[r][1], x2 + 16) * fg.y;
-        float u = dot32h(cu[r][0], x2) * fu.x + dot32h(cu[r][1], x2 + 16) * fu.y;
+        float u;
+        if constexpr (UP5) u = dot32h5(cu[r][0], hu[r][0], x2) * fu.x + dot32h5(cu[r][1], hu[r][1], x2 + 16) * fu.y;
+        else u = dot32h(cu[r][0], x2) * fu.x + dot32h(cu[r][1], x2 + 16) * fu.y;
 #pragma unroll
         for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); u += __shfl_xor(u, o, 32); }
         if (lane == 0) h[slot * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * u);
@@ -167,9 +211,8 @@ __global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes,
 // Per row and lane: routed (slot, group) pairs l, l+32, l+64, l+96 (slot = p / 16, group of 32 = p % 16) and
 // the shared row's 16-byte slice l (i8g64: group l / 4).
 constexpr int DN_RPW = 2;
-template <int RPW = DN_RPW, int WPB = 8>
-__global__ void __launch_bounds__(32 * WPB) down(const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
-                                            const int* __restrict__ ids, const float* __restrict__ wts,
+template <int RPW = DN_RPW, int WPB = 8, bool DN5 = false>
+__global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ ids, const float* __restrict__ wts,
                                             const __half* __restrict__ h, const int8_t* __restrict__ shc,
                                             const __half* __restrict__ shs, const float* __restrict__ sgu,
                                             const float* __restrict__ sgate, float* __restrict__ out) {
@@ -185,6 +228,7 @@ __global__ void __launch_bounds__(32 * WPB) down(const uint8_t* __restrict__ cod
     for (int q = 0; q < 4; ++q) e[q] = ids[(lane + 32 * q) >> 4];
     v4i_t c[RPW][4], cs[RPW];
     __half s[RPW][4], ss[RPW];
+    uint32_t hb[RPW][4];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         const int n = row0 + r;
@@ -192,8 +236,13 @@ __global__ void __launch_bounds__(32 * WPB) down(const uint8_t* __restrict__ cod
         for (int q = 0; q < 4; ++q) {
             const int g = (lane + 32 * q) & 15;
             const size_t row = (size_t)e[q] * H + n;
-            c[r][q] = ld_nt(codes + row * (F / 2) + g * 16);
-            s[r][q] = scales[row * (F / G) + g];
+            c[r][q] = ld_nt(dw.c + row * (F / 2) + g * 16);
+            if constexpr (DN5) {
+                s[r][q] = dw.s[row * (F / 64) + (g >> 1)];
+                hb[r][q] = reinterpret_cast<const uint32_t*>(dw.hb + row * (F / 8))[g];
+            } else {
+                s[r][q] = dw.s[row * (F / G) + g];
+            }
         }
         cs[r] = ld_nt(shc + (size_t)n * F + lane * 16);
         ss[r] = shs[(size_t)n * (F / 64) + lane / 4];
@@ -222,7 +271,9 @@ __global__ void __launch_bounds__(32 * WPB) down(const uint8_t* __restrict__ cod
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int p = lane + 32 * q, slot = p >> 4, g = p & 15;
-            a += wl[q] * __half2float(s[r][q]) * dot32(c[r][q], hs + (slot * 16 + g) * RP);
+            const float* xp = hs + (slot * 16 + g) * RP;
+            if constexpr (DN5) a += wl[q] * __half2float(s[r][q]) * dot32f5(c[r][q], hb[r][q], xp);
+            else a += wl[q] * __half2float(s[r][q]) * dot32(c[r][q], xp);
         }
         {
             const int8_t* b = reinterpret_cast<const int8_t*>(&cs[r]);

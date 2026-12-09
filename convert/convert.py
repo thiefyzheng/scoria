@@ -90,8 +90,17 @@ def plan(ck, a):
             enc, res = "bf16", "host"
         elif k == "lm_head.weight":
             enc, res = a.dense, "gpu"
-        elif k.endswith("experts.gate_up_proj") or k.endswith("experts.down_proj"):
-            enc, res = a.experts, "gpu"
+        elif k.endswith("experts.gate_up_proj") and a.expert_gate != a.expert_up:
+            # different formats for gate and up: two tensors, rows [0, F) and [F, 2F) of each expert
+            f = shp[1] // 2
+            for part, enc_p, lo in (("gate_proj", a.expert_gate, 0), ("up_proj", a.expert_up, f)):
+                out.append(dict(name=short.replace("gate_up_proj", part), enc=enc_p, shape=[shp[0], f, shp[2]],
+                                res="gpu", src=[k], how="rows1", lo=lo, hi=lo + f))
+            continue
+        elif k.endswith("experts.gate_up_proj"):
+            enc, res = a.expert_gate, "gpu"
+        elif k.endswith("experts.down_proj"):
+            enc, res = a.expert_down, "gpu"
         elif k.endswith("hyper_connection_mixer.input_mix_weight_down.weight"):
             enc, res = a.dense_t, "gpu"
         elif I8.search(k):
@@ -113,6 +122,8 @@ def load(ck, e):
         return ck.get(e["src"][0])
     if e["how"] == "cat0":
         return torch.cat([ck.get(s) for s in e["src"]], dim=0)
+    if e["how"] == "rows1":   # slice along dim 1 (experts' gate / up halves)
+        return ck.get(e["src"][0])[:, e["lo"]:e["hi"]].contiguous()
     raise ValueError(e["how"])
 
 
@@ -133,7 +144,10 @@ def main():
     ap.add_argument("--model", default="/home/weizhenghuang/qwen4/Qwen4-35B-A3B")
     ap.add_argument("--out", required=True)
     ap.add_argument("--layers", type=int, default=None, help="only the first N decoder layers (test packs)")
-    ap.add_argument("--experts", default="q4g32")
+    ap.add_argument("--experts", default="q4g32", help="default for --expert-gate/--expert-up/--expert-down")
+    ap.add_argument("--expert-gate", default=None, help="q4g32 | q5g64")
+    ap.add_argument("--expert-up", default=None)
+    ap.add_argument("--expert-down", default=None)
     ap.add_argument("--dense", default="i8g64", help="i8g{32,64,128} or i8row")
     ap.add_argument("--no-ple", dest="ple", action="store_false")
     ap.add_argument("--no-vision", dest="vision", action="store_false")
@@ -142,6 +156,9 @@ def main():
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     a.dense_t = a.dense + "_t"
+    a.expert_gate = a.expert_gate or a.experts
+    a.expert_up = a.expert_up or a.experts
+    a.expert_down = a.expert_down or a.experts
     t0 = time.time()
     ck = Ckpt(a.model)
     entries = plan(ck, a)
@@ -163,9 +180,10 @@ def main():
 
     def header_bytes(es):
         h = {"version": 1, "config": cfg,
-             "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "dense": a.dense,
+             "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "expert_gate": a.expert_gate, "expert_up": a.expert_up,
+                           "expert_down": a.expert_down, "dense": a.dense,
                            "ple": "q8_0" if a.ple else None, "rounding": "rtn", "layers": a.layers},
-             "tensors": [{k: v for k, v in e.items() if k not in ("src", "how")} for e in es]}
+             "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi")} for e in es]}
         return json.dumps(h, separators=(",", ":")).encode()
 
     # rel_err values are filled in after writing, so reserve header room generously
@@ -210,7 +228,7 @@ def main():
                 if r is not None:
                     e["rel_err"] = round(r, 6)
             dt = time.time() - t1
-            if dt > 1 or e["enc"] in ("q4g32", "q8_0") or i % 50 == 0:
+            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q8_0") or i % 50 == 0:
                 print(f"[{i + 1}/{len(entries)}] {e['name']} {e['enc']} {e['shape']} "
                       f"err={e.get('rel_err')} {dt:.1f}s (t={time.time() - t0:.0f}s)", flush=True)
         hb = header_bytes(entries)

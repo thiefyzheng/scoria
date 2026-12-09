@@ -50,24 +50,25 @@ int main(int argc, char** argv) {
             for (int l = 0; l < L; ++l) {
                 const auto& w = lw[l];
                 const int* id = ids + (it * L + l) * 8;
-                if (mode & 1) moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128>>>(w.gc, w.gs, id, x, h, w.sgc, w.sgs, sgu);
+                const moe2::EW gw{w.gc, nullptr, w.gs, 1024}, uw{w.gc + 512 * 1024, nullptr, w.gs + 512 * 64, 1024}, dw{w.dc, nullptr, w.ds, 2048};
+                if (mode & 1) moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128>>>(gw, uw, id, x, h, w.sgc, w.sgs, sgu);
                 if (mode & 4) {
-                    if (dv == 0) moe2::gateup<4><<<(512 / 16) * 8, 128>>>(w.gc, w.gs, id, x, h, w.sgc, w.sgs, sgu);
-                    if (dv == 1) moe2::gateup<1><<<(512 / 4) * 8, 128>>>(w.gc, w.gs, id, x, h, w.sgc, w.sgs, sgu);
-                    if (dv == 2) moe2::gateup<2><<<(512 / 8) * 8, 128>>>(w.gc, w.gs, id, x, h, w.sgc, w.sgs, sgu);
-                    if (dv == 3) moe2::gateup<8><<<(512 / 32) * 8, 128>>>(w.gc, w.gs, id, x, h, w.sgc, w.sgs, sgu);
+                    if (dv == 0) moe2::gateup<4><<<(512 / 16) * 8, 128>>>(gw, uw, id, x, h, w.sgc, w.sgs, sgu);
+                    if (dv == 1) moe2::gateup<1><<<(512 / 4) * 8, 128>>>(gw, uw, id, x, h, w.sgc, w.sgs, sgu);
+                    if (dv == 2) moe2::gateup<2><<<(512 / 8) * 8, 128>>>(gw, uw, id, x, h, w.sgc, w.sgs, sgu);
+                    if (dv == 3) moe2::gateup<8><<<(512 / 32) * 8, 128>>>(gw, uw, id, x, h, w.sgc, w.sgs, sgu);
                 }
                 if (mode & 2) {
-                    if (dv == 0) moe2::down<1, 8><<<2048 / 8, 256>>>(w.dc, w.ds, id, wts, h, w.sdc, w.sds, sgu, sg, out);
-                    if (dv == 1) moe2::down<2, 8><<<2048 / 16, 256>>>(w.dc, w.ds, id, wts, h, w.sdc, w.sds, sgu, sg, out);
-                    if (dv == 2) moe2::down<4, 8><<<2048 / 32, 256>>>(w.dc, w.ds, id, wts, h, w.sdc, w.sds, sgu, sg, out);
-                    if (dv == 3) moe2::down<2, 4><<<2048 / 8, 128>>>(w.dc, w.ds, id, wts, h, w.sdc, w.sds, sgu, sg, out);
-                    if (dv == 4) moe2::down<4, 4><<<2048 / 16, 128>>>(w.dc, w.ds, id, wts, h, w.sdc, w.sds, sgu, sg, out);
+                    if (dv == 0) moe2::down<1, 8><<<2048 / 8, 256>>>(dw, id, wts, h, w.sdc, w.sds, sgu, sg, out);
+                    if (dv == 1) moe2::down<2, 8><<<2048 / 16, 256>>>(dw, id, wts, h, w.sdc, w.sds, sgu, sg, out);
+                    if (dv == 2) moe2::down<4, 8><<<2048 / 32, 256>>>(dw, id, wts, h, w.sdc, w.sds, sgu, sg, out);
+                    if (dv == 3) moe2::down<2, 4><<<2048 / 8, 128>>>(dw, id, wts, h, w.sdc, w.sds, sgu, sg, out);
+                    if (dv == 4) moe2::down<4, 4><<<2048 / 16, 128>>>(dw, id, wts, h, w.sdc, w.sds, sgu, sg, out);
                 }
             }
     };
     const double gu_bytes = 8.0 * 1024 * 1024 * 1.0625 + 1024.0 * 2048 * 1.03, dn_bytes = 8.0 * 2048 * 256 * 1.125 + 2048.0 * 512 * 1.03;
-    for (int m6 : {4, 14, 24, 34}) {
+    for (int m6 : {1, 14, 2, 3}) {
         const int mode = m6 % 10; dv = m6 / 10;
         run(mode); CK(hipDeviceSynchronize());
         CK(hipEventRecord(a)); run(mode); CK(hipEventRecord(b)); CK(hipEventSynchronize(b));

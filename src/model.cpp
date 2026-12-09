@@ -61,8 +61,10 @@ struct Model::LayerW {
     qsa::Cache qc;
     // moe
     const uint16_t *router, *sgate;
-    const uint8_t *gu_c, *dn_c;
+    const uint8_t *gu_c, *dn_c;     // legacy merged q4 pointers (SCORIA_MOE_OLD path only)
     const __half *gu_s, *dn_s;
+    moe2::EW ew_g, ew_u, ew_d;      // expert weight views for the fused kernels
+    bool up5 = false, dn5 = false;
     Mat sh_g, sh_u, sh_d, sh_gu;
     // ple
     Mat pk, pv;
@@ -180,9 +182,33 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         const std::string Mo = P + "mlp.";
         w->router = (const uint16_t*)raw(Mo + "gate.weight");
         w->sgate = (const uint16_t*)raw(Mo + "shared_expert_gate.weight");
-        const Tensor &gu = pack_.t(Mo + "experts.gate_up_proj"), &dn = pack_.t(Mo + "experts.down_proj");
-        w->gu_c = (const uint8_t*)gu.part("codes").dev; w->gu_s = (const __half*)gu.part("scales").dev;
+        // routed experts: gate|up merged (q4g32) or gate and up as separate tensors (gate q4g32, up q4g32|q5g64);
+        // down q4g32|q5g64
+        auto ew = [&](const Tensor& t, int stride, size_t row_off) {
+            const bool q5 = t.enc == "q5g64";
+            if (!q5 && t.enc != "q4g32") throw std::runtime_error(t.name + ": unsupported expert encoding " + t.enc);
+            const int K = (int)t.shape.back();
+            return moe2::EW{(const uint8_t*)t.part("codes").dev + row_off * (K / 2),
+                            q5 ? (const uint8_t*)t.part("hbits").dev + row_off * (K / 8) : nullptr,
+                            (const __half*)t.part("scales").dev + row_off * (K / (q5 ? 64 : 32)), stride};
+        };
+        if (pack_.has(Mo + "experts.gate_up_proj")) {
+            const Tensor& gu = pack_.t(Mo + "experts.gate_up_proj");
+            w->gu_c = (const uint8_t*)gu.part("codes").dev; w->gu_s = (const __half*)gu.part("scales").dev;
+            w->ew_g = ew(gu, 2 * moe::F, 0);
+            w->ew_u = ew(gu, 2 * moe::F, moe::F);
+        } else {
+            const Tensor &g = pack_.t(Mo + "experts.gate_proj"), &u = pack_.t(Mo + "experts.up_proj");
+            if (g.enc != "q4g32") throw std::runtime_error("expert gate must be q4g32");
+            w->ew_g = ew(g, moe::F, 0);
+            w->ew_u = ew(u, moe::F, 0);
+            w->up5 = u.enc == "q5g64";
+            w->gu_c = nullptr;
+        }
+        const Tensor& dn = pack_.t(Mo + "experts.down_proj");
         w->dn_c = (const uint8_t*)dn.part("codes").dev; w->dn_s = (const __half*)dn.part("scales").dev;
+        w->ew_d = ew(dn, moe::H, 0);
+        w->dn5 = dn.enc == "q5g64";
         w->sh_g = mat(Mo + "shared_expert.gate_proj.weight");
         w->sh_u = mat(Mo + "shared_expert.up_proj.weight");
         w->sh_gu = fmat({Mo + "shared_expert.gate_proj.weight", Mo + "shared_expert.up_proj.weight"});
@@ -535,26 +561,18 @@ void Model::enqueue(int parity) {
                                              rlogits_, route_cnt_, ids_, w_, sgate_);
             mark("moe2 route");
             float* sgu = tmp_;
-            if (!skip("gateup")) moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(w->gu_c, w->gu_s, ids_, mixed_, eh_,
-                                                                           w->sh_gu.codes, w->sh_gu.scales, sgu);
+            if (w->up5) moe2::gateup<moe2::GU_RPW, true><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
+                w->ew_g, w->ew_u, ids_, mixed_, eh_, w->sh_gu.codes, w->sh_gu.scales, sgu);
+            else moe2::gateup<moe2::GU_RPW, false><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
+                w->ew_g, w->ew_u, ids_, mixed_, eh_, w->sh_gu.codes, w->sh_gu.scales, sgu);
             mark("moe2 gateup");
-            {
-                static const int dv = getenv("SCORIA_DN") ? atoi(getenv("SCORIA_DN")) : 0;   // tuning knob
-#define DNL(R, W) moe2::down<R, W><<<moe::H / ((R) * (W)), 32 * (W), 0, st_>>>(w->dn_c, w->dn_s, ids_, w_, eh_, \
-                      w->sh_d.codes, w->sh_d.scales, sgu, sgate_, blk_)
-                if (!skip("down")) switch (dv) {
-                case 1: DNL(1, 4); break;
-                case 2: DNL(2, 4); break;
-                case 3: DNL(4, 8); break;
-                case 4: DNL(4, 4); break;
-                case 5: DNL(1, 8); break;
-                case 6: DNL(2, 8); break;
-                default: DNL(1, 8);
-                }
-#undef DNL
-            }
+            if (w->dn5) moe2::down<1, 8, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids_, w_, eh_, w->sh_d.codes,
+                                                                           w->sh_d.scales, sgu, sgate_, blk_);
+            else moe2::down<1, 8, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids_, w_, eh_, w->sh_d.codes,
+                                                                     w->sh_d.scales, sgu, sgate_, blk_);
             mark("moe2 down");
         } else {
+            if (!w->gu_c || w->dn5) throw std::runtime_error("SCORIA_MOE_OLD needs merged q4g32 experts");
             moe::router_logits<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate,
                                                      mixed_, rlogits_);
                                                      mark("moe router_logits");
