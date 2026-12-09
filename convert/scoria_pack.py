@@ -179,6 +179,37 @@ def enc_q4g32s(w, cands=(0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10)):
     return {"codes": packed, "scales": best_d.reshape(-1, k // 32).contiguous()}
 
 
+def enc_q4g32w(w, imp, cands=None):
+    """q4g32 storage; per-group scale chosen from m/-8 * f to minimise sum_k imp[k] * err_k^2.
+    w [..., N, K], imp broadcastable to w's leading dims with K last: [E, K] for [E, N, K] (expert input stats)."""
+    if cands is None:
+        cands = [0.70 + 0.025 * i for i in range(21)]  # 0.70 .. 1.20
+    shp = w.shape
+    k = shp[-1]
+    g = w.float().reshape(*shp[:-1], k // 32, 32)
+    wt = imp.float().clamp_min(1e-12)
+    wt = wt.reshape(*wt.shape[:-1], 1, k // 32, 32) if wt.dim() == len(shp) - 1 else wt.reshape(k // 32, 32)
+    idx = g.abs().argmax(dim=-1, keepdim=True)
+    m = torch.gather(g, -1, idx)
+    best_err = best_u = best_d = None
+    for f in cands:
+        d16 = (m / -8.0 * f).to(torch.float16)
+        df = d16.float()
+        inv = torch.where(df != 0, 1.0 / df, torch.zeros_like(df))
+        u = torch.round(g * inv + 8.0).clamp(0, 15)
+        err = (((u - 8.0) * df - g).pow(2) * wt).sum(-1, keepdim=True)
+        if best_err is None:
+            best_err, best_u, best_d = err, u, d16
+        else:
+            b = err < best_err
+            best_err = torch.where(b, err, best_err)
+            best_u = torch.where(b, u, best_u)
+            best_d = torch.where(b, d16, best_d)
+    u = best_u.to(torch.uint8).reshape(-1, k)
+    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+    return {"codes": packed, "scales": best_d.reshape(-1, k // 32).contiguous()}
+
+
 def fq_qbits(w, bits, g, asym=False):
     """Fake-quant only (no packed layout yet): symmetric or asymmetric b-bit, f16 scale (and f16 min) per group."""
     x = _groups(w, g)

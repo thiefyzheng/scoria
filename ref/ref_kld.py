@@ -77,13 +77,36 @@ def fq(w, enc):
     return SP.decode(SP.encode(w, enc), enc, shape)
 
 
-def fake_quant_layer(layer, spec):
+IMATRIX = "/home/weizhenghuang/qwen4/gguf/imatrix-calv3.gguf"
+_imat = None
+
+
+def imat(layer_idx, which):
+    """mean squared expert input [256, K] from llama.cpp's imatrix (which: gate|down)"""
+    global _imat
+    if _imat is None:
+        sys.path.insert(0, "/home/weizhenghuang/qwen4/llama.cpp/gguf-py")
+        from gguf import GGUFReader
+        r = GGUFReader(IMATRIX)
+        _imat = {t.name: np.array(t.data) for t in r.tensors if "_exps" in t.name}
+    s2 = _imat[f"blk.{layer_idx}.ffn_{which}_exps.weight.in_sum2"]
+    c = _imat[f"blk.{layer_idx}.ffn_{which}_exps.weight.counts"].reshape(-1, 1)
+    return torch.from_numpy(s2 / np.maximum(c, 1)).float()
+
+
+def fq_expert(w, enc, layer_idx, which):
+    if enc == "q4g32w":
+        return SP.dec_q4g32(SP.enc_q4g32w(w, imat(layer_idx, which)), list(w.shape))
+    return fq(w, enc)
+
+
+def fake_quant_layer(layer, spec, layer_idx=None):
     with torch.no_grad():
         for n, p in layer.named_parameters():
             if n.endswith("experts.gate_up_proj"):
-                p.copy_(fq(p.data, spec["egu"]))
+                p.copy_(fq_expert(p.data, spec["egu"], layer_idx, "gate"))
             elif n.endswith("experts.down_proj"):
-                p.copy_(fq(p.data, spec["edn"]))
+                p.copy_(fq_expert(p.data, spec["edn"], layer_idx, "down"))
             elif DENSE.search(n):
                 p.copy_(fq(p.data, spec[dense_class(n)]))
 
@@ -161,7 +184,7 @@ def main():
                 if j > 0:
                     for n, p in layer.named_parameters():
                         p.data.copy_(orig[n])
-                fake_quant_layer(layer, sp)
+                fake_quant_layer(layer, sp, i)
                 if lazy is not None:
                     layer.ple.ple_embedding.ngram_embedding = FQNgram(lazy, sp["ple"])
                 hs[j + 1] = layer(hs[j + 1], **kw)
