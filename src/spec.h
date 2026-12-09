@@ -189,20 +189,31 @@ public:
             for (int i = 0; i < a; ++i) nxt[i] = d[i];
             nxt[a] = z;
             if (!put(nxt.data(), a + 1)) break;
-            // MTP catch-up on the committed rows with the main model's states
-            d[0] = draft(0, true, 0, nxt.data(), a + 1, Q + 1);
-            auto c4 = std::chrono::steady_clock::now();
             auto ms = [](auto u, auto v) { return std::chrono::duration<double, std::milli>(v - u).count(); };
             // adapt the draft length to recent acceptance and measured costs
             acc_ = 0.85 * acc_ + 0.15 * ((double)a / k);
-            note_round(k, ms(c0, c4));
+            note_round(k, ms(c0, c3));
             k = pick_k();
             Q = m_.pos();
-            for (int i = 1; i < k; ++i) d[i] = draft(i, false, 0, &d[i - 1], 1, Q + i);   // chain
+            auto c4 = std::chrono::steady_clock::now();
+            if (fused_chain_) {   // catch-up + chained drafts in one graph
+                m_.mtp_chain(nxt.data(), a + 1, Q - a, k, d.data());
+                if (!S.greedy())   // greedy drafts: q = one-hot at each
+                    for (int i = 0; i < k; ++i) {
+                        std::fill(&qp[(size_t)i * 64], &qp[(size_t)i * 64] + 64, 0.f);
+                        std::fill(&qid[(size_t)i * 64], &qid[(size_t)i * 64] + 64, -1);
+                        qp[(size_t)i * 64] = 1.f; qid[(size_t)i * 64] = d[i];
+                    }
+                note_draft(k, ms(c4, std::chrono::steady_clock::now()));
+            } else {
+                // MTP catch-up on the committed rows with the main model's states
+                d[0] = draft(0, true, 0, nxt.data(), a + 1, Q - a);
+                for (int i = 1; i < k; ++i) d[i] = draft(i, false, 0, &d[i - 1], 1, Q + i);   // chain
+                note_draft(k, ms(c4, std::chrono::steady_clock::now()));
+            }
             auto c5 = std::chrono::steady_clock::now();
-            if (k > 1) chain_ms_ = 0.9 * chain_ms_ + 0.1 * ms(c4, c5) / (k - 1);
             st.vms[M] += ms(c0, c1); st.vn[M]++;
-            st.t_verify += ms(c0, c1); st.t_commit += ms(c2, c3); st.t_catch += ms(c3, c4); st.t_chain += ms(c4, c5);
+            st.t_verify += ms(c0, c1); st.t_commit += ms(c2, c3); st.t_chain += ms(c4, c5);
             y = z;
         }
         finish(st, t0);
@@ -227,11 +238,17 @@ private:
         }
         return best;
     }
-    // verify + commit + catch-up for k drafts, plus k - 1 chained drafts
+    // verify + commit for k drafts, plus drafting k (catch-up and k - 1 chained), each an EMA per k
     double round_ms(int k) const {
-        return (k < (int)rms_.size() && rms_[k] > 0 ? rms_[k] : 6.6 + 1.9 * k) + (k - 1) * chain_ms_;
+        return (k < (int)rms_.size() && rms_[k] > 0 ? rms_[k] : 6.1 + 1.9 * k) +
+               (k < (int)dms_.size() && dms_[k] > 0 ? dms_[k] : 0.5 + 0.3 * (k - 1));
     }
-    double chain_ms_ = 0.35;
+    void note_draft(int k, double ms) {
+        if ((int)dms_.size() <= k) dms_.resize(k + 1, 0.0);
+        dms_[k] = dms_[k] > 0 ? 0.9 * dms_[k] + 0.1 * ms : ms;
+    }
+    std::vector<double> dms_;
+    const bool fused_chain_ = getenv("SCORIA_CHAIN_LOOP") == nullptr && getenv("SCORIA_SAMPLED_DRAFT") == nullptr;
     void note_round(int k, double ms) {
         if ((int)rms_.size() <= k) rms_.resize(k + 1, 0.0);
         rms_[k] = rms_[k] > 0 ? 0.9 * rms_[k] + 0.1 * ms : ms;

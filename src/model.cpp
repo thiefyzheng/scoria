@@ -322,6 +322,17 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         HIPCHECK(hipMemcpy(dc, c.data(), c.size(), hipMemcpyHostToDevice));
         HIPCHECK(hipMemcpy(ds, sc.data(), sc.size() * 2, hipMemcpyHostToDevice));
         dhead_ = Mat{dc, ds, Nd, K};
+        {   // draft-vocab embeddings on the device, for chained drafts without a host round trip
+            const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
+            std::vector<uint16_t> e((size_t)Nd * hc::NE);
+            for (int i = 0; i < Nd; ++i) std::memcpy(&e[(size_t)i * hc::NE], E + (size_t)dvocab_[i] * hc::NE, hc::NE * 2);
+            dvemb_ = dalloc<uint16_t>(e.size());
+            HIPCHECK(hipMemcpy(dvemb_, e.data(), e.size() * 2, hipMemcpyHostToDevice));
+            chain_pos_ = dalloc<int>(MMAX);
+            chain_out_ = dalloc<int>(MMAX);
+            HIPCHECK(hipHostMalloc(&chain_pos_pin_, MMAX * 4));
+            HIPCHECK(hipHostMalloc(&chain_out_pin_, MMAX * 4));
+        }
         mtp_hin_ = dalloc<float>((size_t)MMAX * hc::HD);
         mtp_en_ = dalloc<float>((size_t)MMAX * hc::NE);
         mtp_hn_ = dalloc<float>((size_t)MMAX * hc::HD);
@@ -1165,7 +1176,43 @@ __global__ void mtp_join(const float* __restrict__ ye, const float* __restrict__
     (void)t;
 }
 
-void Model::enqueue_mtp(int M, bool topk) {
+// chained draft i: the embedding of the previous draft (draft-vocab index *am), its position, and the draft recorded
+__global__ void __launch_bounds__(256) chain_prep(const uint16_t* __restrict__ E, const int* __restrict__ am,
+                                                  const int* __restrict__ cpos, int i, float* __restrict__ emb,
+                                                  int* __restrict__ pos, int* __restrict__ out) {
+    const int a = *am;
+    const uint16_t* e = E + (size_t)a * hc::NE;
+    for (int j = threadIdx.x; j < hc::NE; j += 256) emb[j] = __uint_as_float((uint32_t)e[j] << 16);
+    if (threadIdx.x == 0) { pos[0] = cpos[i]; out[i - 1] = a; }
+}
+__global__ void copy_int(const int* __restrict__ s, int* __restrict__ d) { *d = *s; }
+
+void Model::mtp_chain(const int* tokens, int M, int pos0, int k, int* drafts) {
+    if (!mtp_) throw std::runtime_error("mtp_chain: model loaded without MTP");
+    if (M < 1 || M > MMAX || k < 1 || k > MMAX || pos0 + M + k > opt_.max_ctx) throw std::runtime_error("mtp_chain: bad window");
+    stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, M, mb_.emb_pin);
+    for (int t = 0; t < M; ++t) mb_.pos_pin[t] = pos0 + t;
+    for (int i = 1; i < k; ++i) chain_pos_pin_[i] = pos0 + M - 1 + i;
+    Batch& B = mb_;
+    run_graph(mgraph_, 1000 + M * 16 + k, [&] {
+        HIPCHECK(hipMemcpyAsync(chain_pos_, chain_pos_pin_, MMAX * 4, hipMemcpyHostToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(mtp_hin_, b_.res, (size_t)M * hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+        enqueue_mtp(M, false);
+        for (int i = 1; i < k; ++i) {
+            const int last = i == 1 ? M - 1 : 0;
+            HIPCHECK(hipMemcpyAsync(mtp_hin_, B.res + (size_t)last * hc::HD, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+            chain_prep<<<1, 256, 0, st_>>>(dvemb_, B.argmax + last, chain_pos_, i, B.emb, B.pos, chain_out_);
+            enqueue_mtp(1, false, false);
+        }
+        copy_int<<<1, 1, 0, st_>>>(B.argmax + (k == 1 ? M - 1 : 0), chain_out_ + k - 1);
+        HIPCHECK(hipMemcpyAsync(chain_out_pin_, chain_out_, k * 4, hipMemcpyDeviceToHost, st_));
+    });
+    HIPCHECK(hipStreamSynchronize(st_));
+    mtp_last_ = k == 1 ? M - 1 : 0;
+    for (int i = 0; i < k; ++i) drafts[i] = dvocab_[chain_out_pin_[i]];
+}
+
+void Model::enqueue_mtp(int M, bool topk, bool staged) {
     const int NB = hc_nb();
     Batch& B = mb_;
     auto* A = static_cast<hc::Acc*>(B.acc);
@@ -1173,8 +1220,10 @@ void Model::enqueue_mtp(int M, bool topk) {
     int mix_i = 0;
     bool pending = false;
     auto acc_of = [&](int t, int m) { hc::Acc* a = A + 4 * t; return m == n_mix ? a + 2 : m == n_mix + 1 ? a : a + (m & 1); };
-    HIPCHECK(hipMemcpyAsync(B.pos, B.pos_pin, M * 4, hipMemcpyHostToDevice, st_));
-    HIPCHECK(hipMemcpyAsync(B.emb, B.emb_pin, (size_t)M * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    if (staged) {
+        HIPCHECK(hipMemcpyAsync(B.pos, B.pos_pin, M * 4, hipMemcpyHostToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(B.emb, B.emb_pin, (size_t)M * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    }
     mtp_norm<<<M, 1024, 0, st_>>>(B.emb, mtp_hin_, mtp_we_, mtp_wh_, mtp_en_, mtp_hn_);
     gemv_m(mtp_fe_, mtp_en_, hc::NE, mtp_ye_, hc::NE, M);
     for (int r = 0; r < 4 * M; r += MMAX)   // fc_hidden on every hc stream: 4M rows of 2048
@@ -1205,7 +1254,11 @@ void Model::warmup() {
             reset();
             if (par) step(11, 0);
             step_batch(t.data(), M, par, out.data());
-            if (mtp_) { mtp_draft(true, 0, t.data(), M, par + 1); mtp_draft(true, 0, t.data(), M, par + 1, true); }
+            if (mtp_) {
+                mtp_draft(true, 0, t.data(), M, par + 1);
+                mtp_draft(true, 0, t.data(), M, par + 1, true);
+                for (int k = 1; k < spec_m_ && par == 0; ++k) mtp_chain(t.data(), M, 1, k, out.data());
+            }
             if (M <= spec_m_ && M > 1) {
                 step_verify(t.data(), M, par + M, out.data());
                 commit(0);

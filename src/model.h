@@ -62,6 +62,9 @@ public:
     // at p+1). Hidden rows: from_main = rows row0.. of the last step_batch / step_verify, else the last MTP output
     // row (chaining). Returns the draft token for the position after the last pair.
     int mtp_draft(bool from_main, int row0, const int* tokens, int M, int pos0, bool want_topk = false);
+    // greedy drafts for a verify round in one graph: the catch-up over M committed tokens (pairs with the main
+    // model's rows 0..M-1, positions pos0..) and then k - 1 chained drafts fed on the device. drafts[0..k-1].
+    void mtp_chain(const int* tokens, int M, int pos0, int k, int* drafts);
     // after mtp_draft(..., want_topk = true): the draft head's top 64 (values desc, vocabulary ids) for the last pair
     void mtp_topk(const float** vals, const int** ids) const { *vals = mtk_hv_; *ids = mtk_id_.data(); }
     bool has_mtp() const { return mtp_ != nullptr; }
@@ -81,7 +84,7 @@ private:
     struct Batch;
     void alloc_batch(Batch& B);
     void enqueue_batch(int M, int parity0, bool keep);   // M-token step on st_ (graph-capturable)
-    void enqueue_mtp(int M, bool topk);
+    void enqueue_mtp(int M, bool topk, bool staged = true);
     void hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
                   const Mat& up, const float* g);
     void layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi);
@@ -171,6 +174,8 @@ private:
     float *mtk_pv_ = nullptr, *mtk_ov_ = nullptr, *mtk_hv_ = nullptr;
     int *mtk_pi_ = nullptr, *mtk_oi_ = nullptr, *mtk_hi_ = nullptr;
     std::vector<int> mtk_id_;
+    uint16_t* dvemb_ = nullptr;          // bf16 input embeddings of the draft vocabulary (device)
+    int *chain_pos_ = nullptr, *chain_pos_pin_ = nullptr, *chain_out_ = nullptr, *chain_out_pin_ = nullptr;
     float *tk_pv_ = nullptr, *tk_ov_ = nullptr, *tk_hv_ = nullptr;
     int *tk_pi_ = nullptr, *tk_oi_ = nullptr, *tk_hi_ = nullptr;
     struct Snap { int pos = -1; std::vector<float*> bufs; };
