@@ -90,6 +90,21 @@ def plan(ck, a):
             enc, res = "bf16", "host"
         elif k == "lm_head.weight":
             enc, res = a.dense, "gpu"
+        elif a.experts_gguf and k.endswith(("experts.gate_up_proj", "experts.down_proj")):
+            # routed experts from a llama.cpp GGUF's K-quant blocks (repacked, values unchanged)
+            m = re.match(re.escape(LM) + r"layers\.(\d+)\.", k)
+            bid = int(m.group(1)) if m else ck_layers(a)   # the MTP layer is blk.<n_layers> in the GGUF
+            parts = (("gate_proj", "gate"), ("up_proj", "up")) if k.endswith("gate_up_proj") else (("down_proj", "down"),)
+            for part, gn in parts:
+                gname = f"blk.{bid}.ffn_{gn}_exps.weight"
+                gt = a.gguf_t[gname]
+                enc = {"Q4_K": "q4k", "Q5_K": "q5k", "Q6_K": "q6k"}.get(gt.tensor_type.name)
+                if enc is None:
+                    raise RuntimeError(f"{gname}: {gt.tensor_type.name} experts are not supported (Q4_K / Q5_K / Q6_K)")
+                n_rows, kk = (shp[1] // 2, shp[2]) if gn != "down" else (shp[1], shp[2])
+                out.append(dict(name=short.replace("gate_up_proj", part) if gn != "down" else short, enc=enc,
+                                shape=[shp[0], n_rows, kk], res="gpu", src=[gname], how="gguf"))
+            continue
         elif k.endswith("experts.gate_up_proj") and a.expert_gate != a.expert_up:
             # different formats for gate and up: two tensors, rows [0, F) and [F, 2F) of each expert
             f = shp[1] // 2
@@ -115,6 +130,10 @@ def plan(ck, a):
             enc, res = "f32", "gpu"
         out.append(dict(name=short, enc=enc, shape=shp, res=res, src=[k], how="one"))
     return out
+
+
+def ck_layers(a):
+    return a.n_layers
 
 
 def load(ck, e):
@@ -148,6 +167,8 @@ def main():
     ap.add_argument("--expert-gate", default=None, help="q4g32 | q5g64")
     ap.add_argument("--expert-up", default=None)
     ap.add_argument("--expert-down", default=None)
+    ap.add_argument("--experts-gguf", default=None,
+                    help="take the routed experts (Q4_K/Q5_K/Q6_K) from this llama.cpp GGUF (first shard)")
     ap.add_argument("--dense", default="i8g64", help="i8g{32,64,128} or i8row")
     ap.add_argument("--no-ple", dest="ple", action="store_false")
     ap.add_argument("--no-vision", dest="vision", action="store_false")
@@ -161,6 +182,19 @@ def main():
     a.expert_down = a.expert_down or a.experts
     t0 = time.time()
     ck = Ckpt(a.model)
+    a.n_layers = json.load(open(f"{a.model}/config.json"))["text_config"]["num_hidden_layers"]
+    a.gguf_t = {}
+    if a.experts_gguf:
+        sys.path.insert(0, "/home/weizhenghuang/qwen4/llama.cpp/gguf-py")
+        from gguf import GGUFReader
+        paths = [a.experts_gguf]
+        if "-00001-of-" in a.experts_gguf:
+            nsh = int(a.experts_gguf.split("-of-")[1][:5])
+            paths = [a.experts_gguf.replace("-00001-of-", f"-{i:05d}-of-") for i in range(1, nsh + 1)]
+        for pth in paths:
+            for t in GGUFReader(pth).tensors:
+                if "_exps" in t.name:
+                    a.gguf_t[t.name] = t
     entries = plan(ck, a)
 
     off = 0
@@ -182,6 +216,7 @@ def main():
         h = {"version": 1, "config": cfg,
              "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "expert_gate": a.expert_gate, "expert_up": a.expert_up,
                            "expert_down": a.expert_down, "dense": a.dense,
+                           "experts_gguf": os.path.abspath(a.experts_gguf) if a.experts_gguf else None,
                            "ple": "q8_0" if a.ple else None, "rounding": "rtn", "layers": a.layers},
              "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi")} for e in es]}
         return json.dumps(h, separators=(",", ":")).encode()
@@ -216,6 +251,19 @@ def main():
                         errs.append(rel_err(w, "q8_0", p, list(w.shape)))
                 assert pos == e["parts"]["data"][1], (pos, e["parts"]["data"][1])
                 e["rel_err"] = float(np.mean(errs))
+            elif e["how"] == "gguf":
+                gt = a.gguf_t[e["src"][0]]
+                raw = np.asarray(gt.data).reshape(-1, gt.data.shape[-1])
+                p = SP.kq_repack(raw, e["enc"])
+                for pn, (po, pnb) in e["parts"].items():
+                    assert p[pn].nbytes == pnb, (e["name"], pn, p[pn].nbytes, pnb)
+                    f.seek(data_start + po); f.write(p[pn].tobytes())
+                if i % 8 == 0:   # spot check: the repack decodes to the GGUF's values exactly
+                    from gguf.quants import dequantize
+                    ref = dequantize(np.asarray(gt.data[:1]), gt.tensor_type).reshape(-1, e["shape"][-1])
+                    sub = {pn: v[:ref.shape[0]] for pn, v in p.items()}
+                    assert np.array_equal(SP.dec_kq(sub, e["enc"], e["shape"][-1]), ref), e["name"]
+                e["rel_err"] = None
             else:
                 w = load(ck, e)
                 assert list(w.shape) == e["shape"], (e["name"], w.shape, e["shape"])
@@ -228,7 +276,7 @@ def main():
                 if r is not None:
                     e["rel_err"] = round(r, 6)
             dt = time.time() - t1
-            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q8_0") or i % 50 == 0:
+            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q8_0", "q4k", "q5k", "q6k") or i % 50 == 0:
                 print(f"[{i + 1}/{len(entries)}] {e['name']} {e['enc']} {e['shape']} "
                       f"err={e.get('rel_err')} {dt:.1f}s (t={time.time() - t0:.0f}s)", flush=True)
         hb = header_bytes(entries)

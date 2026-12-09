@@ -44,7 +44,8 @@ def dense_class(n):
 
 def parse_spec(s):
     d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None,
-         "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None, "eg": None, "eu": None}
+         "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None, "eg": None, "eu": None,
+         "gguf": None, "gguf_experts": None}
     for kv in s.split(","):
         k, v = kv.split("=")
         d[k] = v
@@ -69,6 +70,11 @@ def fq(w, enc):
         eps = float(enc[5:])
         gen = torch.Generator().manual_seed(int(w.numel()) % 2**31)
         return w * (1 + eps * torch.randn(w.shape, generator=gen))
+    if enc == "nvfp4":   # approximation of Basalt's experts: E2M1 codes, E4M3 scale per 16, FP32 scale per matrix, RTN
+        return fq_nvfp4(w)
+    if enc == "fp8row":  # E4M3 codes, one scale per row (amax / 448)
+        sc = w.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448.0
+        return (w / sc).to(torch.float8_e4m3fn).float() * sc
     if enc == "q4g32s":
         return SP.dec_q4g32(SP.enc_q4g32s(w), list(w.shape))
     m = re.fullmatch(r"q(\d)g(\d+)(a?)", enc)
@@ -78,6 +84,21 @@ def fq(w, enc):
     if enc == "q4g32" and len(shape) == 3:
         return SP.decode(SP.encode(w, enc), enc, shape)
     return SP.decode(SP.encode(w, enc), enc, shape)
+
+
+E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+
+
+def fq_nvfp4(w):
+    if w.dim() == 3:   # experts: one FP32 scale per expert matrix
+        return torch.stack([fq_nvfp4(w[e]) for e in range(w.shape[0])])
+    shp = w.shape
+    x = w.float().reshape(-1, 16)
+    gs = x.abs().max().clamp_min(1e-30) / (6.0 * 448.0)
+    bs = (x.abs().amax(-1, keepdim=True) / 6.0 / gs).to(torch.float8_e4m3fn).float() * gs
+    q = x / bs.clamp_min(1e-30)
+    mag = E2M1[(q.abs()[..., None] - E2M1).abs().argmin(-1)]
+    return (torch.sign(q) * mag * bs).reshape(shp)
 
 
 IMATRIX = "/home/weizhenghuang/qwen4/gguf/imatrix-calv3.gguf"
@@ -103,9 +124,33 @@ def fq_expert(w, enc, layer_idx, which):
     return fq(w, enc)
 
 
+_gguf = {}
+
+
+def gguf_src(path):
+    """gguf=PATH spec: every weight the GGUF holds quantized, dequantized (gguf_src.py)"""
+    if path not in _gguf:
+        from gguf_src import GGUFSource
+        _gguf[path] = GGUFSource(path)
+    return _gguf[path]
+
+
 def fake_quant_layer(layer, spec, layer_idx=None):
+    if spec["gguf"]:
+        src = gguf_src(spec["gguf"])
+        with torch.no_grad():
+            for n, p in layer.named_parameters():
+                v = src.layer_param(layer_idx, n, p.data) if layer_idx is not None else src.mixer_param(n, p.data)
+                if v is not None:
+                    p.copy_(v)
+        return
     with torch.no_grad():
         for n, p in layer.named_parameters():
+            if spec["gguf_experts"] and layer_idx is not None and n.endswith(("experts.gate_up_proj", "experts.down_proj")):
+                v = gguf_src(spec["gguf_experts"]).layer_param(layer_idx, n, p.data)   # this GGUF's routed experts only
+                if v is not None:
+                    p.copy_(v)
+                continue
             if n.endswith("experts.gate_up_proj"):
                 if spec["eg"] == spec["eu"]:
                     p.copy_(fq_expert(p.data, spec["eg"], layer_idx, "gate"))
@@ -118,6 +163,18 @@ def fake_quant_layer(layer, spec, layer_idx=None):
                 p.copy_(fq_expert(p.data, spec["edn"], layer_idx, "down"))
             elif DENSE.search(n):
                 p.copy_(fq(p.data, spec[dense_class(n)]))
+
+
+class GGUFNgram(nn.Module):
+    """the GGUF's own n-gram table rows (same global row order as the checkpoint's shards)"""
+    def __init__(self, src):
+        super().__init__()
+        self.src = src
+        self.register_buffer("weight", torch.zeros(1), persistent=False)
+
+    def forward(self, ids):
+        flat = ids.reshape(-1).tolist()
+        return self.src.rows("per_layer_token_embd.weight", flat).reshape(*ids.shape, -1)
 
 
 class FQNgram(nn.Module):
@@ -175,6 +232,13 @@ def main():
     pos_emb = rotary(emb, position_ids)
     h0 = emb.repeat(1, 1, cfg.hc_count)
     hs = [h0.clone() for _ in range(1 + len(specs))]  # 0 = bf16
+    for j, sp in enumerate(specs):   # a GGUF's own token embedding
+        if sp["gguf"]:
+            src = gguf_src(sp["gguf"])
+            e = torch.stack([src.rows("token_embd.weight", c) for c in chunks])
+            print(f"spec {j}: token embedding from the GGUF ({src.qtype('token_embd.weight').name}), "
+                  f"rel diff {((e - emb).norm() / emb.norm()).item():.4f}", flush=True)
+            hs[j + 1] = e.repeat(1, 1, cfg.hc_count)
 
     with torch.no_grad():
         for i in range(cfg.num_hidden_layers):
@@ -195,7 +259,8 @@ def main():
                         p.data.copy_(orig[n])
                 fake_quant_layer(layer, sp, i)
                 if lazy is not None:
-                    layer.ple.ple_embedding.ngram_embedding = FQNgram(lazy, sp["ple"])
+                    layer.ple.ple_embedding.ngram_embedding = (GGUFNgram(gguf_src(sp["gguf"])) if sp["gguf"]
+                                                               else FQNgram(lazy, sp["ple"]))
                 hs[j + 1] = layer(hs[j + 1], **kw)
                 if lazy is not None:
                     layer.ple.ple_embedding.ngram_embedding = lazy
@@ -217,9 +282,14 @@ def main():
             mx = model.hyper_connection_mixer
             saved = {n: p.data.clone() for n, p in mx.named_parameters()}
             fake_quant_layer(mx, sp)
-            if sp["head"] not in Wcache:
-                Wcache[sp["head"]] = fq(W, sp["head"])
-            lp = torch.log_softmax(mx(hs[j + 1])[:, half] @ Wcache[sp["head"]].T, dim=-1)
+            hk = "gguf:" + sp["gguf"] if sp["gguf"] else sp["head"]
+            if hk not in Wcache:
+                if sp["gguf"]:
+                    hw = gguf_src(sp["gguf"]).head(W)
+                    Wcache[hk] = W if hw is None else hw
+                else:
+                    Wcache[hk] = fq(W, sp["head"])
+            lp = torch.log_softmax(mx(hs[j + 1])[:, half] @ Wcache[hk].T, dim=-1)
             for n, p in mx.named_parameters():
                 p.data.copy_(saved[n])
             kl = (ref_lp.exp() * (ref_lp - lp)).sum(-1).flatten()
@@ -229,6 +299,11 @@ def main():
             results.append(r)
             print(f"{r['spec']:50s} KLD {r['kld_mean']:.5f}  p99 {r['kld_p99']:.4f}  top1 {r['top1']:.2f}%  "
                   f"PPL ratio {r['ppl_ratio']:.4f}", flush=True)
+        for path, src in _gguf.items():
+            worst = sorted(src.log, key=lambda x: -x[2])[:3]
+            tags = sorted({t for _, t, _ in src.log})
+            print(f"gguf {path.rsplit('/', 1)[-1]}: {len(src.log)} tensors mapped ({', '.join(tags)}); "
+                  f"largest rel err {', '.join(f'{l} {r:.3f}' for l, _, r in worst)}")
         print(f"bf16 PPL (second halves) {ppl_ref:.3f}; {B}x{T} tokens; {time.time() - t0:.0f}s")
         if a.out:
             json.dump({"text": a.text, "chunks": B, "ctx": T, "ppl_bf16": ppl_ref, "results": results},

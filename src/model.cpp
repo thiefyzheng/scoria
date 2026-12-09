@@ -16,6 +16,7 @@
 #include "kernels/hc.h"
 #include "kernels/moe.h"
 #include "kernels/moe2.h"
+#include "kernels/mixroute.h"
 #include "kernels/ple.h"
 #include "kernels/qsa.h"
 #include "kernels/sample.h"
@@ -23,6 +24,9 @@
 
 namespace scoria {
 static int hc_nb() { static const int v = getenv("SCORIA_HC_NB") ? atoi(getenv("SCORIA_HC_NB")) : 96; return v; }
+// SCORIA_HC_OLD=1: the hc mix as two launches (down_partial, up_mix) instead of the fused hc::mix
+static int hc_nu(int dflt) { static const int v = getenv("SCORIA_HC_NU") ? atoi(getenv("SCORIA_HC_NU")) : 0; return v ? v : dflt; }
+static bool hc_old() { static const bool v = getenv("SCORIA_HC_OLD") && getenv("SCORIA_HC_OLD")[0] == '1'; return v; }
 
 #define HIPCHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) \
     throw std::runtime_error(std::string(#x) + ": " + hipGetErrorString(e_)); } while (0)
@@ -70,7 +74,7 @@ struct Model::LayerW {
     const uint8_t *gu_c, *dn_c;     // legacy merged q4 pointers (SCORIA_MOE_OLD path only)
     const __half *gu_s, *dn_s;
     moe2::EW ew_g, ew_u, ew_d;      // expert weight views for the fused kernels
-    bool up5 = false, dn5 = false;
+    int gf = moe2::FQ4, uf = moe2::FQ4, df = moe2::FQ4;   // expert formats (moe2::FQ4 ... FK6)
     Mat sh_g, sh_u, sh_d, sh_gu;
     // ple
     Mat pk, pv;
@@ -142,10 +146,15 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (opt_.kv_bits == 0) {   // auto: fp16 K/V if it fits next to the weights (0.6 GiB kept for scratch), else int8
         size_t vfree = 0, vtot = 0;
         HIPCHECK(hipMemGetInfo(&vfree, &vtot));
-        int n_qsa = 0;
-        for (auto& lt : layer_types_) n_qsa += lt != "linear_attention";
+        int n_qsa = 0, n_gdn = 0;
+        for (auto& lt : layer_types_) (lt != "linear_attention" ? n_qsa : n_gdn) += 1;
+        if (opt_.mtp) n_qsa += 1;   // the MTP layer has its own K/V
         const size_t kv16 = (size_t)n_qsa * T * qsa::NKV * qsa::HD * 2 * 2;
-        kv8_ = kv16 + (600ull << 20) > vfree;
+        // Allocated after this decision, so budget them here: one recurrent-state copy for the server's prompt
+        // snapshot (allocated lazily on the first request) and one per verify position for rollback.
+        const size_t state = ((size_t)n_gdn * (gdn::NV * gdn::D * gdn::D + gdn::CONV * 3) + (size_t)hc::HD * ple::ST) * 4;
+        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX));
+        kv8_ = kv16 + later + (600ull << 20) > vfree;
     } else {
         kv8_ = opt_.kv_bits == 8;
     }
@@ -206,13 +215,25 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         w->sgate = (const uint16_t*)raw(Mo + "shared_expert_gate.weight");
         // routed experts: gate|up merged (q4g32) or gate and up as separate tensors (gate q4g32, up q4g32|q5g64);
         // down q4g32|q5g64
+        auto fmt = [](const Tensor& t) {
+            if (t.enc == "q4g32") return (int)moe2::FQ4;
+            if (t.enc == "q5g64") return (int)moe2::FQ5;
+            if (t.enc == "q4k") return (int)moe2::FK4;
+            if (t.enc == "q5k") return (int)moe2::FK5;
+            if (t.enc == "q6k") return (int)moe2::FK6;
+            throw std::runtime_error(t.name + ": unsupported expert encoding " + t.enc);
+        };
         auto ew = [&](const Tensor& t, int stride, size_t row_off) {
-            const bool q5 = t.enc == "q5g64";
-            if (!q5 && t.enc != "q4g32") throw std::runtime_error(t.name + ": unsupported expert encoding " + t.enc);
+            const int f = fmt(t);
             const int K = (int)t.shape.back();
-            return moe2::EW{(const uint8_t*)t.part("codes").dev + row_off * (K / 2),
-                            q5 ? (const uint8_t*)t.part("hbits").dev + row_off * (K / 8) : nullptr,
-                            (const __half*)t.part("scales").dev + row_off * (K / (q5 ? 64 : 32)), stride};
+            moe2::EW v{(const uint8_t*)t.part("codes").dev + row_off * (K / 2), nullptr, nullptr, stride};
+            if (f == moe2::FQ5) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
+            if (f == moe2::FK5) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
+            if (f == moe2::FK6) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 4);
+            if (f == moe2::FQ4 || f == moe2::FQ5) v.s = (const __half*)t.part("scales").dev + row_off * (K / (f == moe2::FQ5 ? 64 : 32));
+            else v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 256) * 16;
+            if (f == moe2::FK6) v.d = (const __half*)t.part("d").dev + row_off * (K / 256);
+            return v;
         };
         if (pack_.has(Mo + "experts.gate_up_proj")) {
             const Tensor& gu = pack_.t(Mo + "experts.gate_up_proj");
@@ -221,16 +242,16 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             w->ew_u = ew(gu, 2 * moe::F, moe::F);
         } else {
             const Tensor &g = pack_.t(Mo + "experts.gate_proj"), &u = pack_.t(Mo + "experts.up_proj");
-            if (g.enc != "q4g32") throw std::runtime_error("expert gate must be q4g32");
             w->ew_g = ew(g, moe::F, 0);
             w->ew_u = ew(u, moe::F, 0);
-            w->up5 = u.enc == "q5g64";
+            w->gf = fmt(g); w->uf = fmt(u);
             w->gu_c = nullptr;
         }
         const Tensor& dn = pack_.t(Mo + "experts.down_proj");
-        w->dn_c = (const uint8_t*)dn.part("codes").dev; w->dn_s = (const __half*)dn.part("scales").dev;
+        w->df = fmt(dn);
+        w->dn_c = (const uint8_t*)dn.part("codes").dev;
+        w->dn_s = dn.parts.count("scales") ? (const __half*)dn.part("scales").dev : nullptr;
         w->ew_d = ew(dn, moe::H, 0);
-        w->dn5 = dn.enc == "q5g64";
         w->sh_g = mat(Mo + "shared_expert.gate_proj.weight");
         w->sh_u = mat(Mo + "shared_expert.up_proj.weight");
         w->sh_gu = fmat({Mo + "shared_expert.gate_proj.weight", Mo + "shared_expert.up_proj.weight"});
@@ -705,10 +726,16 @@ void Model::enqueue(int parity) {
     bool pending = false;
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
         hc::Acc* a = acc_of(mix_i);
-        hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
-        mark("hc down_partial");
-        hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1), NB);
-        mark("hc up_mix");
+        if (hc_old()) {
+            hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
+            mark("hc down_partial");
+            hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1), NB);
+            mark("hc up_mix");
+        } else {
+            hc::mix<<<NB + hc_nu(NBU), 272, 0, st_>>>(dc, ds, up.codes, up.scales, res_, g, a, pending ? blk_ : nullptr, inject_,
+                                               mixed_, inject_, acc_of(mix_i + 1), NB);
+            mark("hc mix");
+        }
         ++mix_i;
         pending = false;
     };
@@ -770,27 +797,39 @@ void Model::enqueue(int parity) {
             mark("qsa o gemv");
         }
         combine();
-        hc_mix(w->md_c, w->md_s, w->m_up, w->m_gam);
+        const bool fuse_route = !hc_old() && !moe_old_ && !skip("route");
+        if (fuse_route) {   // MLP-side hc mix + router in one launch (kernels/mixroute.h)
+            hc::Acc* a = acc_of(mix_i);
+            mixroute::mix_route<<<NB + hc_nu(NBU) + moe2::ROUTE_BLOCKS, 272, 0, st_>>>(
+                w->md_c, w->md_s, w->m_up.codes, w->m_up.scales, res_, w->m_gam, a, pending ? blk_ : nullptr, inject_,
+                mixed_, inject_, acc_of(mix_i + 1), NB, hc_nu(NBU), (const __hip_bfloat16*)w->router,
+                (const __hip_bfloat16*)w->sgate, rlogits_, route_cnt_, ids_, w_, sgate_);
+            mark("hc mix + route");
+            ++mix_i;
+            pending = false;
+        } else {
+            hc_mix(w->md_c, w->md_s, w->m_up, w->m_gam);
+        }
         if (!moe_old_) {   // MoE, fused: route | gate-up (+ shared gate|up) | down over all 9 experts + combine
-            if (!skip("route")) moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, mixed_,
+            if (!fuse_route && !skip("route")) moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, mixed_,
                                              rlogits_, route_cnt_, ids_, w_, sgate_);
             mark("moe2 route");
             if (ids_dump_) {   // debug (SCORIA_DUMP_IDS, non-graph): routed expert ids per layer
                 HIPCHECK(hipMemcpyAsync(ids_pin_ + 8 * l, ids_, 32, hipMemcpyDeviceToHost, st_));
             }
             float* sgu = tmp_;
-            if (w->up5) moe2::gateup<moe2::GU_RPW, true><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
-                w->ew_g, w->ew_u, ids_, mixed_, eh_, w->sh_gu.codes, w->sh_gu.scales, sgu);
-            else moe2::gateup<moe2::GU_RPW, false><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
-                w->ew_g, w->ew_u, ids_, mixed_, eh_, w->sh_gu.codes, w->sh_gu.scales, sgu);
+            moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) {
+                moe2::gateup<moe2::GU_RPW, decltype(U)::value, decltype(G)::value><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
+                    w->ew_g, w->ew_u, ids_, mixed_, eh_, w->sh_gu.codes, w->sh_gu.scales, sgu);
+            });
             mark("moe2 gateup");
-            if (w->dn5) moe2::down<1, 8, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids_, w_, eh_, w->sh_d.codes,
-                                                                           w->sh_d.scales, sgu, sgate_, blk_);
-            else moe2::down<1, 8, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids_, w_, eh_, w->sh_d.codes,
-                                                                     w->sh_d.scales, sgu, sgate_, blk_);
+            moe2::dn_fmt(w->df, [&](auto D) {
+                moe2::down<1, 8, decltype(D)::value><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids_, w_, eh_, w->sh_d.codes,
+                                                                              w->sh_d.scales, sgu, sgate_, blk_);
+            });
             mark("moe2 down");
         } else {
-            if (!w->gu_c || w->dn5) throw std::runtime_error("SCORIA_MOE_OLD needs merged q4g32 experts");
+            if (!w->gu_c || w->df != moe2::FQ4) throw std::runtime_error("SCORIA_MOE_OLD needs merged q4g32 experts");
             moe::router_logits<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate,
                                                      mixed_, rlogits_);
                                                      mark("moe router_logits");
@@ -818,13 +857,19 @@ void Model::enqueue(int parity) {
     gate_close();
     {   // final hyper-connection mixer (no inject) + head
         if (mix_i != n_mix) throw std::runtime_error("hc mix count");
-        hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
-                                               pending ? blk_ : nullptr, inject_);
-        mark("final hc down");
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
-        hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
-                                        acc_of(n_mix + 1), NB);
-        mark("final hc up");
+        if (hc_old()) {
+            hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
+                                                   pending ? blk_ : nullptr, inject_);
+            mark("final hc down");
+            hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
+                                            acc_of(n_mix + 1), NB);
+            mark("final hc up");
+        } else {
+            hc::mix<<<NB + NBU, 272, 0, st_>>>(fin_codes_, fin_scales_, up.codes, up.scales, res_, gam_all_, acc_of(n_mix),
+                                               pending ? blk_ : nullptr, inject_, mixed_, inject_, acc_of(n_mix + 1), NB);
+            mark("final hc mix");
+        }
         if (!skip("head")) gemv(mat("lm_head.weight"), mixed_, logits_d_);
         mark("lm_head gemv");
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
@@ -987,12 +1032,18 @@ void Model::hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, cons
     const int NB = hc_nb();
     auto* A = static_cast<hc::Acc*>(B.acc);
     auto acc_of = [&](int m) { return m == n_mix ? A + 2 : m == n_mix + 1 ? A : A + (m & 1); };   // token 0's; stride 3
-    if (!skip("hcdown")) hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(dc, ds, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr, B.inject);
-    mark("hc down");
     // up_mix blocks per token: any count gives the same result; 384 blocks in all runs ~2.5x slow on gfx1100
     const int NBU = M <= 3 ? 64 : M <= 7 ? 48 : 40;
-    if (!skip("hcup")) hc::up_mix<<<dim3(NBU, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(mix_i), B.res, g, B.mixed, B.inject,
-                                             acc_of(mix_i + 1), NB);
+    if (hc_old() || M > 1) {   // fused mix measured no faster at M = 4 (blocks waiting crowd the down phase)
+        if (!skip("hcdown")) hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(dc, ds, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr, B.inject);
+        mark("hc down");
+        if (!skip("hcup")) hc::up_mix<<<dim3(NBU, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(mix_i), B.res, g, B.mixed, B.inject,
+                                                 acc_of(mix_i + 1), NB);
+    } else {
+        hc::mix<<<dim3(NB + NBU, M), 272, 0, st_>>>(dc, ds, up.codes, up.scales, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr,
+                                                    B.inject, B.mixed, B.inject, acc_of(mix_i + 1), NB);
+        mark("hc mix");
+    }
     ++mix_i;
     pending = false;
 }
@@ -1086,14 +1137,14 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             int* ids = B.ids + 8 * t;
             float *wt = B.w + 8 * t, *sg = B.sgate + t, *sgu = TMP(t);
             __half* eh = B.eh + (size_t)t * 8 * moe::F;
-            if (w->up5) moe2::gateup<moe2::GU_RPW, true><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
-                w->ew_g, w->ew_u, ids, MX(t), eh, w->sh_gu.codes, w->sh_gu.scales, sgu);
-            else moe2::gateup<moe2::GU_RPW, false><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
-                w->ew_g, w->ew_u, ids, MX(t), eh, w->sh_gu.codes, w->sh_gu.scales, sgu);
-            if (w->dn5) moe2::down<1, 8, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids, wt, eh, w->sh_d.codes,
-                                                                           w->sh_d.scales, sgu, sg, BLK(t));
-            else moe2::down<1, 8, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids, wt, eh, w->sh_d.codes,
-                                                                     w->sh_d.scales, sgu, sg, BLK(t));
+            moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) {
+                moe2::gateup<moe2::GU_RPW, decltype(U)::value, decltype(G)::value><<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(
+                    w->ew_g, w->ew_u, ids, MX(t), eh, w->sh_gu.codes, w->sh_gu.scales, sgu);
+            });
+            moe2::dn_fmt(w->df, [&](auto D) {
+                moe2::down<1, 8, decltype(D)::value><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, ids, wt, eh, w->sh_d.codes,
+                                                                              w->sh_d.scales, sgu, sg, BLK(t));
+            });
         }
     } else {
 
@@ -1109,20 +1160,15 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         case MM: \
             if (SPLIT(MM)) moe2::shared_gateup_m<MM><<<moe2::SH_BLOCKS, 128, 0, st_>>>(MX(0), hc::NE, w->sh_gu.codes, \
                 w->sh_gu.scales, TMP(0), TS); \
-            if (skip("moegu")) {} else if (w->up5) moe2::gateup_m<MM, true, GUR(MM), SPLIT(MM), GUW(MM)><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
-                w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
-            else moe2::gateup_m<MM, false, GUR(MM), SPLIT(MM), GUW(MM)><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
-                w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
+            if (!skip("moegu")) moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) { \
+                moe2::gateup_m<MM, decltype(U)::value, GUR(MM), SPLIT(MM), GUW(MM), decltype(G)::value><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
+                    w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }); \
             mark("moe gateup"); \
-            if (skip("moedn")) {} else if (DNY(MM)) { \
-                if (w->dn5) moe2::down<1, 8, true><<<dim3(moe::H / 8, MM), 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
-                    w->sh_d.codes, w->sh_d.scales, TMP(0), B.sgate, BLK(0), TS, hc::NE); \
-                else moe2::down<1, 8, false><<<dim3(moe::H / 8, MM), 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
-                    w->sh_d.codes, w->sh_d.scales, TMP(0), B.sgate, BLK(0), TS, hc::NE); \
-            } else if (w->dn5) moe2::down_m<MM, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
-                w->sh_d.codes, w->sh_d.scales, TMP(0), TS, B.sgate, BLK(0), hc::NE); \
-            else moe2::down_m<MM, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
-                w->sh_d.codes, w->sh_d.scales, TMP(0), TS, B.sgate, BLK(0), hc::NE); \
+            if (!skip("moedn")) moe2::dn_fmt(w->df, [&](auto D) { \
+                if (DNY(MM)) moe2::down<1, 8, decltype(D)::value><<<dim3(moe::H / 8, MM), 256, 0, st_>>>(w->ew_d, B.ids, \
+                    B.w, B.eh, w->sh_d.codes, w->sh_d.scales, TMP(0), B.sgate, BLK(0), TS, hc::NE); \
+                else moe2::down_m<MM, decltype(D)::value><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
+                    w->sh_d.codes, w->sh_d.scales, TMP(0), TS, B.sgate, BLK(0), hc::NE); }); \
             break;
         switch (M) { SC_MOE(1) SC_MOE(2) SC_MOE(3) SC_MOE(4) SC_MOE(5) SC_MOE(6) SC_MOE(7) SC_MOE(8) }
 #undef SC_MOE
@@ -1150,10 +1196,15 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     for (int l = 0; l < n_layers_; ++l) layer_b(L_[l], B, M, parity0, n_mix, mix_i, pending, keep, gdn_index_[l]);
     if (mix_i != n_mix) throw std::runtime_error("hc mix count");
     const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
-    hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
-                                                    pending ? B.blk : nullptr, B.inject);
-    hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(0, n_mix), B.res, gam_all_, B.mixed, B.inject,
-                                             acc_of(0, n_mix + 1), NB);
+    if (hc_old() || M > 1) {
+        hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
+                                                        pending ? B.blk : nullptr, B.inject);
+        hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(0, n_mix), B.res, gam_all_, B.mixed, B.inject,
+                                                 acc_of(0, n_mix + 1), NB);
+    } else {
+        hc::mix<<<dim3(NB + (M <= 3 ? 64 : M <= 7 ? 48 : 40), M), 272, 0, st_>>>(fin_codes_, fin_scales_, up.codes, up.scales, B.res,
+            gam_all_, acc_of(0, n_mix), pending ? B.blk : nullptr, B.inject, B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
+    }
     mark("final hc");
     gemv_m(mat("lm_head.weight"), B.mixed, hc::NE, B.logits, vocab_, M);
     mark("lm_head");
@@ -1243,10 +1294,16 @@ void Model::enqueue_mtp(int M, bool topk, bool staged) {
         gemv_m(mtp_fh_, mtp_hn_ + (size_t)r * hc::NE, hc::NE, mtp_yh_ + (size_t)r * hc::NE, hc::NE, std::min((int)MMAX, 4 * M - r));
     mtp_join<<<M * hc::HD / 256, 256, 0, st_>>>(mtp_ye_, mtp_yh_, B.res);
     layer_b(mtp_, B, M, 0, n_mix, mix_i, pending, false, -1);
-    hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(mtp_hc_codes_, mtp_hc_scales_, B.res, mtp_hc_gam_, acc_of(0, n_mix),
-                                                    pending ? B.blk : nullptr, B.inject);
-    hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(mtp_hc_up_.codes, mtp_hc_up_.scales, acc_of(0, n_mix), B.res, mtp_hc_gam_,
-                                             B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
+    if (hc_old() || M > 1) {
+        hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(mtp_hc_codes_, mtp_hc_scales_, B.res, mtp_hc_gam_, acc_of(0, n_mix),
+                                                        pending ? B.blk : nullptr, B.inject);
+        hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(mtp_hc_up_.codes, mtp_hc_up_.scales, acc_of(0, n_mix), B.res, mtp_hc_gam_,
+                                                 B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
+    } else {
+        hc::mix<<<dim3(NB + (M <= 3 ? 64 : M <= 7 ? 48 : 40), M), 272, 0, st_>>>(mtp_hc_codes_, mtp_hc_scales_, mtp_hc_up_.codes,
+            mtp_hc_up_.scales, B.res, mtp_hc_gam_, acc_of(0, n_mix), pending ? B.blk : nullptr, B.inject, B.mixed, B.inject,
+            acc_of(0, n_mix + 1), NB);
+    }
     gemv_m(dhead_, B.mixed, hc::NE, B.logits, dhead_.N, M);
     gemv::argmax_m<<<M, 1024, 0, st_>>>(B.logits, (size_t)dhead_.N, dhead_.N, B.argmax);
     HIPCHECK(hipMemcpyAsync(B.out_pin, B.argmax, M * 4, hipMemcpyDeviceToHost, st_));

@@ -49,7 +49,7 @@ Pack::Pack(const std::string& path) {
         t.enc = jt.at("enc");
         t.res = jt.at("res");
         t.shape = jt.at("shape").get<std::vector<int64_t>>();
-        if (jt.contains("rel_err")) t.rel_err = jt["rel_err"].get<double>();
+        if (jt.contains("rel_err") && jt["rel_err"].is_number()) t.rel_err = jt["rel_err"].get<double>();
         for (auto& [pn, pv] : jt.at("parts").items()) {
             Part p;
             p.off = pv.at(0).get<uint64_t>();

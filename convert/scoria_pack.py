@@ -51,6 +51,17 @@ def part_sizes(enc, shape):
         rows = int(np.prod(lead)) * n if lead else n
         assert k % 64 == 0
         return {"codes": rows * k // 2, "hbits": rows * k // 8, "scales": rows * (k // 64) * 2}
+    if enc in ("q4k", "q5k", "q6k"):   # llama.cpp K-quant blocks of 256, repacked (kq_repack)
+        *lead, n, k = shape
+        rows = int(np.prod(lead)) * n if lead else n
+        assert k % 256 == 0
+        out = {"codes": rows * k // 2, "hdr": rows * (k // 256) * 16}
+        if enc == "q5k":
+            out["hbits"] = rows * k // 8
+        if enc == "q6k":
+            out["hbits"] = rows * k // 4
+            out["d"] = rows * (k // 256) * 2
+        return out
     if enc == "q8_0":
         r, k = shape
         assert k % 32 == 0
@@ -322,6 +333,88 @@ def as_bytes(t):
     return t.contiguous().view(torch.uint8).numpy() if t.dtype != torch.uint8 else t.contiguous().numpy()
 
 
+# ---------------------------------------------------------------- llama.cpp K-quant blocks, repacked for the GPU
+#
+# A row of K weights is K/256 superblocks. Every 32-element chunk g of a row decodes as
+#   q4k / q5k: w = d * sc[j] * u - dmin * m[j], j = g % 8, u in [0, 16) / [0, 32)
+#   q6k:       w = d * sc[2j + (e >= 16)] * (u - 32), u in [0, 64)
+# Parts (per row): "codes" K/2 bytes, the low 4 bits of u in q4g32's nibble order (byte b = elements 2b, 2b+1);
+# "hdr" 16 bytes per superblock: q4k/q5k the GGUF block's own first 16 bytes (f16 d, f16 dmin, 12 bytes of packed
+# 6-bit sc / m), q6k its 16 int8 scales; "hbits" q5k bit 4 of u as in q5g64 (bit e of u32 word g = element 32g+e),
+# q6k two such u32 planes per chunk (word 2g: bit 4, word 2g+1: bit 5); "d" q6k: f16 d per superblock.
+# Bytes per weight are the GGUF's: 4.5 / 5.5 / 6.5625 bits.
+
+KQ_BLOCK = {"q4k": 144, "q5k": 176, "q6k": 210}
+
+
+def _bitplane(bit):
+    """[rows, K] 0/1 -> [rows, K/8] bytes, bit j of byte b = element 8b + j"""
+    b = bit.reshape(bit.shape[0], -1, 8).astype(np.uint8)
+    return (b << np.arange(8, dtype=np.uint8)).sum(-1, dtype=np.uint8)
+
+
+def kq_unpack(raw, enc):
+    """GGUF blocks [rows, nb * block] (uint8) -> u [rows, nb*256] uint8, hdr [rows, nb, 16], d [rows, nb] f16 | None"""
+    rows = raw.shape[0]
+    bl = raw.reshape(rows, -1, KQ_BLOCK[enc])
+    nb = bl.shape[1]
+    if enc in ("q4k", "q5k"):
+        hdr = bl[..., :16]
+        qs = bl[..., -128:].reshape(rows, nb, 4, 1, 32)
+        u = np.concatenate([qs & 15, qs >> 4], axis=3).reshape(rows, nb, 256)
+        if enc == "q5k":
+            qh = bl[..., 16:48].reshape(rows, nb, 1, 32)
+            u = u | (((qh >> np.arange(8, dtype=np.uint8).reshape(8, 1)) & 1) << 4).reshape(rows, nb, 256)
+        return u.reshape(rows, nb * 256), np.ascontiguousarray(hdr), None
+    ql = bl[..., :128].reshape(rows, nb, 2, 1, 64)
+    ql = np.concatenate([ql & 15, ql >> 4], axis=3).reshape(rows, nb, 2, 128)
+    qh = bl[..., 128:192].reshape(rows, nb, 2, 1, 32)
+    qh = ((qh >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape(4, 1)) & 3).reshape(rows, nb, 2, 128)
+    u = (ql | (qh << 4)).reshape(rows, nb * 256)
+    return u, np.ascontiguousarray(bl[..., 192:208]), np.ascontiguousarray(bl[..., 208:210]).view(np.float16)[..., 0]
+
+
+def kq_repack(raw, enc):
+    u, hdr, d = kq_unpack(raw, enc)
+    rows, k = u.shape
+    lo = u & 15
+    p = {"codes": np.ascontiguousarray(lo[:, 0::2] | (lo[:, 1::2] << 4)), "hdr": hdr.reshape(rows, -1)}
+    if enc == "q5k":
+        p["hbits"] = _bitplane((u >> 4) & 1)
+    if enc == "q6k":
+        b4 = _bitplane((u >> 4) & 1).reshape(rows, k // 32, 1, 4)
+        b5 = _bitplane((u >> 5) & 1).reshape(rows, k // 32, 1, 4)
+        p["hbits"] = np.concatenate([b4, b5], axis=2).reshape(rows, -1)
+        p["d"] = np.ascontiguousarray(d)
+    return p
+
+
+def dec_kq(p, enc, k):
+    """repacked parts -> float32 [rows, k] (inverse of kq_repack, for verification)"""
+    c = p["codes"]
+    rows = c.shape[0]
+    u = np.stack([c & 15, c >> 4], axis=-1).reshape(rows, k).astype(np.int32)
+    unbits = lambda b: ((b.reshape(rows, -1, 1) >> np.arange(8, dtype=np.uint8)) & 1).reshape(rows, -1).astype(np.int32)
+    nb = k // 256
+    if enc == "q6k":
+        hb = p["hbits"].reshape(rows, k // 32, 2, 4)
+        u |= unbits(hb[:, :, 0].copy()) << 4
+        u |= unbits(hb[:, :, 1].copy()) << 5
+        sc = p["hdr"].reshape(rows, nb, 16).view(np.int8).astype(np.float32)
+        d = p["d"].reshape(rows, nb).astype(np.float32)
+        return ((u - 32).reshape(rows, nb, 16, 16) * (d[..., None] * sc)[..., None]).reshape(rows, k)
+    if enc == "q5k":
+        u |= unbits(p["hbits"]) << 4
+    h = p["hdr"].reshape(rows, nb, 16)
+    d = h[..., 0:2].copy().view(np.float16)[..., 0].astype(np.float32)
+    dmin = h[..., 2:4].copy().view(np.float16)[..., 0].astype(np.float32)
+    q = h[..., 4:16].astype(np.int32)
+    sc = np.concatenate([q[..., 0:4] & 63, (q[..., 8:12] & 15) | ((q[..., 0:4] >> 6) << 4)], axis=-1)
+    m = np.concatenate([q[..., 4:8] & 63, (q[..., 8:12] >> 4) | ((q[..., 4:8] >> 6) << 4)], axis=-1)
+    w = u.reshape(rows, nb, 8, 32) * (d[..., None] * sc)[..., None] - (dmin[..., None] * m)[..., None]
+    return w.reshape(rows, k).astype(np.float32)
+
+
 # ---------------------------------------------------------------- reader
 
 class Pack:
@@ -349,6 +442,9 @@ class Pack:
                "i8row_t": {"codes": torch.int8, "scales": torch.float32},
                "q4g32": {"codes": torch.uint8, "scales": torch.float16},
                "q5g64": {"codes": torch.uint8, "hbits": torch.uint8, "scales": torch.float16},
+               "q4k": {"codes": torch.uint8, "hdr": torch.uint8},
+               "q5k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8},
+               "q6k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8, "d": torch.float16},
                "q8_0": {"data": torch.uint8},
                "bf16": {"data": torch.bfloat16}, "f16": {"data": torch.float16}, "f32": {"data": torch.float32},
                "i64": {"data": torch.int64}, "bytes": {"data": torch.uint8}}[enc]

@@ -5,6 +5,9 @@
 //   down    : a wave per output row over all 8 routed experts + the shared expert (activation applied on load),
 //             weighted by the router / sigmoid gate: out[n] = sum_s w_s * down_s[n].h_s + sgate * shdown[n].silu(g)*u
 #pragma once
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 #include "moe.h"
 #include "gemv.h"
 #include "gemv_m.h"
@@ -48,21 +51,25 @@ __device__ __forceinline__ void topk8_wave(const float* __restrict__ logits, int
     }
 }
 
-// grid 33, block 256 (a wave per row; rows 0-255 router, row 256 shared_expert_gate). cnt: zero-initialised int,
-// left at zero again by the last block.
-__global__ void __launch_bounds__(256) route(const __hip_bfloat16* __restrict__ Wr, const __hip_bfloat16* __restrict__ Wsg,
-                                             const float* __restrict__ x, float* __restrict__ logits, int* __restrict__ cnt,
-                                             int* __restrict__ ids, float* __restrict__ w, float* __restrict__ sgate) {
-    {   // token blockIdx.y (batched): x + y*H, logits + y*264, cnt + y, ids/w + y*8, sgate + y
-        const int y = blockIdx.y;
-        x += (size_t)y * H; logits += 264 * y; cnt += y; ids += 8 * y; w += 8 * y; sgate += y;
-    }
-    const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (row <= 256) {
+// Router block bx of nb (block 256: a wave per row; rows 0-255 router, row 256 shared_expert_gate). cnt:
+// zero-initialised int, left at zero again by the last block, which runs top-8 + softmax + sigmoid gate.
+// WAIT: the block loads its weight rows, then calls wait() before it reads x (the fused hc mix + route kernel).
+constexpr int ROUTE_BLOCKS = 33;
+template <bool WAIT, class Wait>
+__device__ __forceinline__ void route_body(int bx, int nb, const __hip_bfloat16* __restrict__ Wr,
+                                           const __hip_bfloat16* __restrict__ Wsg, const float* __restrict__ x,
+                                           float* __restrict__ logits, int* __restrict__ cnt, int* __restrict__ ids,
+                                           float* __restrict__ w, float* __restrict__ sgate, Wait wait) {
+    const int lane = threadIdx.x & 31, row = bx * 8 + (threadIdx.x >> 5);
+    const bool act = threadIdx.x < 256 && row <= 256;
+    uint4 v[H / 256];
+    if (act) {
         const __hip_bfloat16* wr = row < 256 ? Wr + (size_t)row * H : Wsg;
-        uint4 v[H / 256];
 #pragma unroll
         for (int i = 0; i < H / 256; ++i) v[i] = *reinterpret_cast<const uint4*>(wr + i * 256 + lane * 8);
+    }
+    if (WAIT) wait();
+    if (act) {
         float a = 0.f;
 #pragma unroll
         for (int i = 0; i < H / 256; ++i) {
@@ -80,12 +87,24 @@ __global__ void __launch_bounds__(256) route(const __hip_bfloat16* __restrict__ 
     __shared__ int last;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(cnt, 1) == (int)gridDim.x - 1;
+    if (threadIdx.x == 0) last = atomicAdd(cnt, 1) == nb - 1;
     __syncthreads();
     if (!last) return;
     __threadfence();
     if (threadIdx.x < 32) topk8_wave(logits, ids, w, sgate);
     if (threadIdx.x == 0) *cnt = 0;
+}
+
+struct NoWaitR { __device__ void operator()() const {} };
+
+// grid 33 (x tokens on y), block 256.
+__global__ void __launch_bounds__(256) route(const __hip_bfloat16* __restrict__ Wr, const __hip_bfloat16* __restrict__ Wsg,
+                                             const float* __restrict__ x, float* __restrict__ logits, int* __restrict__ cnt,
+                                             int* __restrict__ ids, float* __restrict__ w, float* __restrict__ sgate) {
+    // token blockIdx.y (batched): x + y*H, logits + y*264, cnt + y, ids/w + y*8, sgate + y
+    const int y = blockIdx.y;
+    x += (size_t)y * H; logits += 264 * y; cnt += y; ids += 8 * y; w += 8 * y; sgate += y;
+    route_body<false>(blockIdx.x, gridDim.x, Wr, Wsg, x, logits, cnt, ids, w, sgate, NoWaitR{});
 }
 
 typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
@@ -142,13 +161,122 @@ __device__ __forceinline__ float dot32f5(const v4i_t c, uint32_t hb, const float
 
 // Expert weight views. q4g32: codes [rows][H/2], scales [rows][H/32]; q5g64: + hbits [rows][K/8], scales [rows][K/64].
 // `stride` = rows per expert (2F for the merged gate|up tensor, F when gate and up are separate tensors).
-struct EW { const uint8_t* c; const uint8_t* hb; const __half* s; int stride; };
+// K-quants (llama.cpp Q4_K / Q5_K / Q6_K, repacked; see scoria_pack.py): codes as q4g32, hd = 16-byte superblock
+// headers, hb = high bit plane(s), d = q6k's f16 superblock scale.
+struct EW { const uint8_t* c; const uint8_t* hb; const __half* s; int stride; const uint8_t* hd = nullptr;
+            const __half* d = nullptr; };
+
+// Expert weight formats. The kernels below are templated on one per tensor; a chunk is 32 consecutive weights of a row.
+enum : int { FQ4 = 0, FQ5 = 1, FK4 = 2, FK5 = 3, FK6 = 4 };
+
+// K-quant dot helpers: word w of codes (8 low nibbles) with up to two high-bit planes (8 bits each, already shifted to
+// the word) against 4 activation pairs; u = 1024 + code via the exponent trick, minus OFF.
+template <int OFF, int NH>
+__device__ __forceinline__ float dotw(uint32_t u, uint32_t h0, uint32_t h1, const h2_t* x4, float acc) {
+    const h2_t off = {(_Float16)(float)OFF, (_Float16)(float)OFF};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint32_t b = ((u >> (4 * k)) & 0x000f000fu) | 0x64006400u;
+        if constexpr (NH >= 1) b |= ((h0 >> k) & 1u) << 4 | ((h0 >> (k + 4)) & 1u) << 20;
+        if constexpr (NH >= 2) b |= ((h1 >> k) & 1u) << 5 | ((h1 >> (k + 4)) & 1u) << 21;
+        h2_t q;
+        __builtin_memcpy(&q, &b, 4);
+        acc = __builtin_amdgcn_fdot2(q - off, x4[k], acc, false);
+    }
+    return acc;
+}
+
+// sum of a chunk's 32 activations (16 pairs), for the K-quants' min term
+__device__ __forceinline__ float xsum32(const h2_t* x2) {
+    const h2_t one = {(_Float16)1.f, (_Float16)1.f};
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) a = __builtin_amdgcn_fdot2(x2[i], one, a, false);
+    return a;
+}
+
+// One chunk of a row: load(w, row, g) reads chunk g of row `row` (K weights per row); dot(x2, xs) is its dot with the
+// chunk's 32 activations (16 pairs, xs = their sum), scales applied; dotp(pre, ...) = pre * scale * dot in the order
+// the q4g32 / q5g64 kernels always used (bit-identical to them).
+template <int FMT, int K> struct Ck;
+template <int K> struct Ck<FQ4, K> {
+    static constexpr bool XS = false;
+    v4i_t c; __half s;
+    __device__ __forceinline__ void load(const EW& w, size_t row, int g) {
+        c = ld_nt(w.c + row * (K / 2) + g * 16); s = w.s[row * (K / 32) + g];
+    }
+    __device__ __forceinline__ float dot(const h2_t* x, float) const { return dot32h(c, x) * __half2float(s); }
+    __device__ __forceinline__ float dotp(float p, const h2_t* x, float) const { return p * __half2float(s) * dot32h(c, x); }
+};
+template <int K> struct Ck<FQ5, K> {
+    static constexpr bool XS = false;
+    v4i_t c; uint32_t h; __half s;
+    __device__ __forceinline__ void load(const EW& w, size_t row, int g) {
+        c = ld_nt(w.c + row * (K / 2) + g * 16); s = w.s[row * (K / 64) + (g >> 1)];
+        h = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+    }
+    __device__ __forceinline__ float dot(const h2_t* x, float) const { return dot32h5(c, h, x) * __half2float(s); }
+    __device__ __forceinline__ float dotp(float p, const h2_t* x, float) const { return p * __half2float(s) * dot32h5(c, h, x); }
+};
+// q4k / q5k: w = d*sc[j]*u - dmin*m[j], j = g % 8; header = f16 d, f16 dmin, 12 bytes of packed 6-bit sc / m
+template <int FMT, int K> struct CkK {
+    static constexpr bool XS = true;
+    v4i_t c; uint32_t h; float a, m;
+    __device__ __forceinline__ void load(const EW& w, size_t row, int g) {
+        c = ld_nt(w.c + row * (K / 2) + g * 16);
+        if constexpr (FMT == FK5) h = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        const uint4 hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+        const int j = g & 7;
+        // bytes q[0..11] = hd.y, hd.z, hd.w; for j < 4: sc = q[j] & 63, m = q[j+4] & 63;
+        // j >= 4: sc = (q[j+4] & 15) | (q[j-4] >> 6) << 4, m = (q[j+4] >> 4) | (q[j] >> 6) << 4
+        const int sh = 8 * (j & 3);
+        const uint32_t b0 = (hd.y >> sh) & 255u, b1 = (hd.z >> sh) & 255u, b2 = (hd.w >> sh) & 255u;
+        uint32_t sc, mn;
+        if (j < 4) { sc = b0 & 63u; mn = b1 & 63u; }
+        else { sc = (b2 & 15u) | (b0 >> 6) << 4; mn = (b2 >> 4) | (b1 >> 6) << 4; }
+        __half dh, dm;
+        const uint16_t xd = hd.x & 0xffffu, xm = hd.x >> 16;
+        __builtin_memcpy(&dh, &xd, 2); __builtin_memcpy(&dm, &xm, 2);
+        a = __half2float(dh) * (float)sc; m = __half2float(dm) * (float)mn;
+    }
+    __device__ __forceinline__ float dot(const h2_t* x, float xs) const {
+        float acc = 0.f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) acc = dotw<1024, FMT == FK5 ? 1 : 0>((uint32_t)c[w], h >> (8 * w), 0, x + 4 * w, acc);
+        return a * acc - m * xs;
+    }
+    __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
+};
+template <int K> struct Ck<FK4, K> : CkK<FK4, K> {};
+template <int K> struct Ck<FK5, K> : CkK<FK5, K> {};
+// q6k: w = d * sc[2j + (e >= 16)] * (u - 32), u 6 bits (low nibble + two high-bit planes); 16 int8 scales per header
+template <int K> struct Ck<FK6, K> {
+    static constexpr bool XS = false;
+    v4i_t c; uint32_t h0, h1; float a0, a1;
+    __device__ __forceinline__ void load(const EW& w, size_t row, int g) {
+        c = ld_nt(w.c + row * (K / 2) + g * 16);
+        const uint2 hb = reinterpret_cast<const uint2*>(w.hb + row * (K / 4))[g];
+        h0 = hb.x; h1 = hb.y;
+        const size_t sb = row * (K / 256) + (g >> 3);
+        const uint16_t sc = *reinterpret_cast<const uint16_t*>(w.hd + sb * 16 + 2 * (g & 7));
+        const float d = __half2float(w.d[sb]);
+        a0 = d * (float)(int8_t)(sc & 255u); a1 = d * (float)(int8_t)(sc >> 8);
+    }
+    __device__ __forceinline__ float dot(const h2_t* x, float) const {
+        float lo = dotw<1056, 2>((uint32_t)c[0], h0, h1, x, 0.f);
+        lo = dotw<1056, 2>((uint32_t)c[1], h0 >> 8, h1 >> 8, x + 4, lo);
+        float hi = dotw<1056, 2>((uint32_t)c[2], h0 >> 16, h1 >> 16, x + 8, 0.f);
+        hi = dotw<1056, 2>((uint32_t)c[3], h0 >> 24, h1 >> 24, x + 12, hi);
+        return a0 * lo + a1 * hi;
+    }
+    __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
+};
 
 // grid GU_BLOCKS + SH_BLOCKS, block 128 (4 waves).
 //   blocks [0, 256): routed, (F / 16) x 8 slots, RPW 4 rows of gate and up per wave (as moe::gateup)
 //   blocks [256, 256 + 128): shared gate|up (1024 rows of i8g64, K = 2048), 2 rows per wave
 constexpr int GU_RPW = 1, GU_BLOCKS = (F / (4 * GU_RPW)) * 8, SH_RPW = 2, SH_BLOCKS = 2 * F / (4 * SH_RPW);
-template <int RPW = GU_RPW, bool UP5 = false>
+template <int RPW = GU_RPW, int UF = FQ4, int GF = FQ4>
 __global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
                                               __half* __restrict__ h, const int8_t* __restrict__ shc,
                                               const __half* __restrict__ shs, float* __restrict__ sgu) {
@@ -161,29 +289,15 @@ __global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restric
     const int lane = threadIdx.x & 31;
     const int slot = blockIdx.x / (F / (4 * RPW)), bx = blockIdx.x % (F / (4 * RPW)), e = ids[slot];
     const int row0 = (bx * 4 + (threadIdx.x >> 5)) * RPW;
-    v4i_t cg[RPW][2], cu[RPW][2];
-    __half2 sg[RPW], su[RPW];
-    uint32_t hu[RPW][2];
+    // lane owns 32-element chunks lane and lane + 32 (16 bytes of nibbles each), so each load instruction reads
+    // 512 contiguous bytes of the row
+    Ck<GF, H> cg[RPW][2];
+    Ck<UF, H> cu[RPW][2];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         const size_t rg = (size_t)e * gw.stride + row0 + r, ru = (size_t)e * uw.stride + row0 + r;
-        // lane owns 32-element chunks lane and lane + 32 (16 bytes of nibbles each), so each load instruction
-        // reads 512 contiguous bytes of the row
-        const uint8_t* pg = gw.c + rg * (H / 2) + lane * 16;
-        const uint8_t* pu = uw.c + ru * (H / 2) + lane * 16;
-        cg[r][0] = ld_nt(pg); cg[r][1] = ld_nt(pg + 512);
-        cu[r][0] = ld_nt(pu); cu[r][1] = ld_nt(pu + 512);
-        const __half* sgp = gw.s + rg * (H / G);
-        sg[r] = __halves2half2(sgp[lane], sgp[lane + 32]);
-        if constexpr (UP5) {
-            const __half* sup = uw.s + ru * (H / 64);
-            su[r] = __halves2half2(sup[lane >> 1], sup[16 + (lane >> 1)]);
-            const uint32_t* hp = reinterpret_cast<const uint32_t*>(uw.hb + ru * (H / 8));
-            hu[r][0] = hp[lane]; hu[r][1] = hp[32 + lane];
-        } else {
-            const __half* sup = uw.s + ru * (H / G);
-            su[r] = __halves2half2(sup[lane], sup[lane + 32]);
-        }
+        cg[r][0].load(gw, rg, lane); cg[r][1].load(gw, rg, lane + 32);
+        cu[r][0].load(uw, ru, lane); cu[r][1].load(uw, ru, lane + 32);
     }
     h2_t x2[32];   // the lane's 2 x 32 activations as fp16 pairs in nibble-pair order (see dot32h)
     {
@@ -199,13 +313,12 @@ __global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restric
             }
         }
     }
+    float xs0 = 0.f, xs1 = 0.f;
+    if constexpr (Ck<GF, H>::XS || Ck<UF, H>::XS) { xs0 = xsum32(x2); xs1 = xsum32(x2 + 16); }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
-        float2 fg = __half22float2(sg[r]), fu = __half22float2(su[r]);
-        float g = dot32h(cg[r][0], x2) * fg.x + dot32h(cg[r][1], x2 + 16) * fg.y;
-        float u;
-        if constexpr (UP5) u = dot32h5(cu[r][0], hu[r][0], x2) * fu.x + dot32h5(cu[r][1], hu[r][1], x2 + 16) * fu.y;
-        else u = dot32h(cu[r][0], x2) * fu.x + dot32h(cu[r][1], x2 + 16) * fu.y;
+        float g = cg[r][0].dot(x2, xs0) + cg[r][1].dot(x2 + 16, xs1);
+        float u = cu[r][0].dot(x2, xs0) + cu[r][1].dot(x2 + 16, xs1);
 #pragma unroll
         for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); u += __shfl_xor(u, o, 32); }
         if (lane == 0) h[slot * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * u);
@@ -216,7 +329,7 @@ __global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restric
 // Per row and lane: routed (slot, group) pairs l, l+32, l+64, l+96 (slot = p / 16, group of 32 = p % 16) and
 // the shared row's 16-byte slice l (i8g64: group l / 4).
 constexpr int DN_RPW = 2;
-template <int RPW = DN_RPW, int WPB = 8, bool DN5 = false>
+template <int RPW = DN_RPW, int WPB = 8, int DF = FQ4>
 __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ ids, const float* __restrict__ wts,
                                             const __half* __restrict__ h, const int8_t* __restrict__ shc,
                                             const __half* __restrict__ shs, const float* __restrict__ sgu,
@@ -238,24 +351,14 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
     int e[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) e[q] = ids[(lane + 32 * q) >> 4];
-    v4i_t c[RPW][4], cs[RPW];
-    __half s[RPW][4], ss[RPW];
-    uint32_t hb[RPW][4];
+    Ck<DF, F> c[RPW][4];
+    v4i_t cs[RPW];
+    __half ss[RPW];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         const int n = row0 + r;
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int g = (lane + 32 * q) & 15;
-            const size_t row = (size_t)e[q] * H + n;
-            c[r][q] = ld_nt(dw.c + row * (F / 2) + g * 16);
-            if constexpr (DN5) {
-                s[r][q] = dw.s[row * (F / 64) + (g >> 1)];
-                hb[r][q] = reinterpret_cast<const uint32_t*>(dw.hb + row * (F / 8))[g];
-            } else {
-                s[r][q] = dw.s[row * (F / G) + g];
-            }
-        }
+        for (int q = 0; q < 4; ++q) c[r][q].load(dw, (size_t)e[q] * H + n, (lane + 32 * q) & 15);
         cs[r] = ld_nt(shc + (size_t)n * F + lane * 16);
         ss[r] = shs[(size_t)n * (F / 64) + lane / 4];
     }
@@ -276,6 +379,11 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
     for (int q = 0; q < 4; ++q) wl[q] = wts[(lane + 32 * q) >> 4];
     const float sg = *sgate;
     __syncthreads();
+    float xs[4] = {0.f, 0.f, 0.f, 0.f};
+    if constexpr (Ck<DF, F>::XS) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) xs[q] = xsum32(hr + (lane + 32 * q) * RP);
+    }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         float a = 0.f;
@@ -283,8 +391,7 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
         for (int q = 0; q < 4; ++q) {
             const int p = lane + 32 * q, slot = p >> 4, g = p & 15;
             const h2_t* xp = hr + (slot * 16 + g) * RP;
-            if constexpr (DN5) a += wl[q] * __half2float(s[r][q]) * dot32h5(c[r][q], hb[r][q], xp);
-            else a += wl[q] * __half2float(s[r][q]) * dot32h(c[r][q], xp);
+            a += c[r][q].dotp(wl[q], xp, xs[q]);
         }
         {
             const int8_t* b = reinterpret_cast<const int8_t*>(&cs[r]);
@@ -330,7 +437,7 @@ __device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* u
 // grid 8M * (F/4) + SH_BLOCKS, block 128. Block (u, bx) streams expert uq[u]'s gate and up rows bx*4 + wave once and
 // applies them to every token that routed to it (h[t][slot]). Blocks past the union exit. The shared-expert blocks
 // run the M-token i8 GEMV (sgu + t * ss).
-template <int M, bool UP5 = false, int R = 1, bool SPLIT_SH = false, int WPB = 4>
+template <int M, int UF = FQ4, int R = 1, bool SPLIT_SH = false, int WPB = 4, int GF = FQ4>
 __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
                                                 int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
                                                 const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
@@ -349,27 +456,13 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
     const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
     if (u >= nu) return;
     const int lane = threadIdx.x & 31, e = uq[u], row0 = (bx * WPB + (threadIdx.x >> 5)) * R;
-    v4i_t cg[R][2], cu[R][2];
-    __half2 sg[R], su[R];
-    uint32_t hu[R][2];
+    Ck<GF, H> cg[R][2];
+    Ck<UF, H> cu[R][2];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const size_t rg = (size_t)e * gw.stride + row0 + r, ru = (size_t)e * uw.stride + row0 + r;
-        const uint8_t* pg = gw.c + rg * (H / 2) + lane * 16;
-        const uint8_t* pu = uw.c + ru * (H / 2) + lane * 16;
-        cg[r][0] = ld_nt(pg); cg[r][1] = ld_nt(pg + 512);
-        cu[r][0] = ld_nt(pu); cu[r][1] = ld_nt(pu + 512);
-        const __half* sgp = gw.s + rg * (H / G);
-        sg[r] = __halves2half2(sgp[lane], sgp[lane + 32]);
-        if constexpr (UP5) {
-            const __half* sup = uw.s + ru * (H / 64);
-            su[r] = __halves2half2(sup[lane >> 1], sup[16 + (lane >> 1)]);
-            const uint32_t* hp = reinterpret_cast<const uint32_t*>(uw.hb + ru * (H / 8));
-            hu[r][0] = hp[lane]; hu[r][1] = hp[32 + lane];
-        } else {
-            const __half* sup = uw.s + ru * (H / G);
-            su[r] = __halves2half2(sup[lane], sup[lane + 32]);
-        }
+        cg[r][0].load(gw, rg, lane); cg[r][1].load(gw, rg, lane + 32);
+        cu[r][0].load(uw, ru, lane); cu[r][1].load(uw, ru, lane + 32);
     }
     // the token's activations as fp16 pairs, converted once per block into LDS: lane l's pairs at xl[l * 33 ..]
     __shared__ h2_t xl[32 * 33];
@@ -396,13 +489,12 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
         h2_t x2[32];
 #pragma unroll
         for (int j = 0; j < 32; ++j) x2[j] = xl[lane * 33 + j];
+        float xs0 = 0.f, xs1 = 0.f;
+        if constexpr (Ck<GF, H>::XS || Ck<UF, H>::XS) { xs0 = xsum32(x2); xs1 = xsum32(x2 + 16); }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const float2 fg = __half22float2(sg[r]), fu = __half22float2(su[r]);
-            float g = dot32h(cg[r][0], x2) * fg.x + dot32h(cg[r][1], x2 + 16) * fg.y;
-            float uu;
-            if constexpr (UP5) uu = dot32h5(cu[r][0], hu[r][0], x2) * fu.x + dot32h5(cu[r][1], hu[r][1], x2 + 16) * fu.y;
-            else uu = dot32h(cu[r][0], x2) * fu.x + dot32h(cu[r][1], x2 + 16) * fu.y;
+            float g = cg[r][0].dot(x2, xs0) + cg[r][1].dot(x2 + 16, xs1);
+            float uu = cu[r][0].dot(x2, xs0) + cu[r][1].dot(x2 + 16, xs1);
 #pragma unroll
             for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); uu += __shfl_xor(uu, o, 32); }
             if (lane == 0) h[(size_t)t * 8 * F + slot * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * uu);
@@ -419,7 +511,7 @@ __global__ void __launch_bounds__(128) shared_gateup_m(const float* __restrict__
 
 // grid H / 8, block 256 (a wave per output row). Tokens in order; the shared expert's row is loaded once, and a
 // routed expert row repeated across tokens is re-read moments later by the same wave (L2). out + t * os.
-template <int M, bool DN5 = false>
+template <int M, int DF = FQ4>
 __global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids, const float* __restrict__ wts,
                                               const __half* __restrict__ h, const int8_t* __restrict__ shc,
                                               const __half* __restrict__ shs, const float* __restrict__ sgu, int ss,
@@ -434,21 +526,9 @@ __global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids
 #pragma unroll 1
     for (int t = 0; t < M; ++t) {
         const int* it = ids + 8 * t;
-        v4i_t c[4];
-        __half s[4];
-        uint32_t hb[4];
+        Ck<DF, F> c[4];
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int g = (lane + 32 * q) & 15;
-            const size_t row = (size_t)it[(lane + 32 * q) >> 4] * H + n;
-            c[q] = ld_nt(dw.c + row * (F / 2) + g * 16);
-            if constexpr (DN5) {
-                s[q] = dw.s[row * (F / 64) + (g >> 1)];
-                hb[q] = reinterpret_cast<const uint32_t*>(dw.hb + row * (F / 8))[g];
-            } else {
-                s[q] = dw.s[row * (F / G) + g];
-            }
-        }
+        for (int q = 0; q < 4; ++q) c[q].load(dw, (size_t)it[(lane + 32 * q) >> 4] * H + n, (lane + 32 * q) & 15);
         if (t) __syncthreads();   // the previous token's activations are no longer read
         const __half* ht = h + (size_t)t * 8 * F;
         for (int i = threadIdx.x; i < 8 * F / 8; i += 32 * WPB) {
@@ -473,8 +553,7 @@ __global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids
         for (int q = 0; q < 4; ++q) {
             const int p = lane + 32 * q, slot = p >> 4, g = p & 15;
             const h2_t* xp = hr + (slot * 16 + g) * RP;
-            if constexpr (DN5) a += wl[q] * __half2float(s[q]) * dot32h5(c[q], hb[q], xp);
-            else a += wl[q] * __half2float(s[q]) * dot32h(c[q], xp);
+            a += c[q].dotp(wl[q], xp, Ck<DF, F>::XS ? xsum32(xp) : 0.f);
         }
         {
             const int8_t* b = reinterpret_cast<const int8_t*>(&cs);
@@ -486,6 +565,27 @@ __global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids
         }
         for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
         if (lane == 0) out[(size_t)t * os + n] = a;
+    }
+}
+
+// Host side: call fn(IC<GF>, IC<UF>) / fn(IC<DF>) for the expert formats a layer uses (one instantiation per pair).
+template <int V> using IC = std::integral_constant<int, V>;
+template <class Fn> inline void gu_fmt(int gf, int uf, Fn&& fn) {
+    if (gf == FQ4 && uf == FQ4) fn(IC<FQ4>{}, IC<FQ4>{});
+    else if (gf == FQ4 && uf == FQ5) fn(IC<FQ4>{}, IC<FQ5>{});
+    else if (gf == FK4 && uf == FK4) fn(IC<FK4>{}, IC<FK4>{});
+    else if (gf == FK5 && uf == FK5) fn(IC<FK5>{}, IC<FK5>{});
+    else if (gf == FK6 && uf == FK6) fn(IC<FK6>{}, IC<FK6>{});
+    else throw std::runtime_error("unsupported expert gate/up format pair " + std::to_string(gf) + "/" + std::to_string(uf));
+}
+template <class Fn> inline void dn_fmt(int df, Fn&& fn) {
+    switch (df) {
+        case FQ4: fn(IC<FQ4>{}); break;
+        case FQ5: fn(IC<FQ5>{}); break;
+        case FK4: fn(IC<FK4>{}); break;
+        case FK5: fn(IC<FK5>{}); break;
+        case FK6: fn(IC<FK6>{}); break;
+        default: throw std::runtime_error("unsupported expert down format " + std::to_string(df));
     }
 }
 

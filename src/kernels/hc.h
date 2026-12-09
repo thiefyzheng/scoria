@@ -19,7 +19,10 @@ constexpr float EPS = 1e-6f;
 // Deterministic split-K: P accumulates in 64-bit fixed point (2^24: |P| < 5e11, resolution 6e-8; integer adds
 // commute), and each down block writes its own sum-of-squares partial, summed by up_mix in block order.
 constexpr int NBMAX = 128;
-struct Acc { long long P[HC][NOP]; float ssp[NBMAX][HC]; };   // P zeroed before down_partial; ssp overwritten
+// P and done zeroed before the mix (by the previous mix's up phase); ssp overwritten.
+// done / done_up count finished down / up blocks for the fused mix kernels.
+struct Acc { long long P[HC][NOP]; unsigned int done; unsigned int done_up; float ssp[NBMAX][HC]; };
+constexpr int ACC_ZERO_INTS = HC * NOP * 2 + 2;   // P and done, as ints
 constexpr float PSC = 16777216.f;
 __device__ __forceinline__ void fx_add(long long* p, float v, float sc) {
     atomicAdd(reinterpret_cast<unsigned long long*>(p), (unsigned long long)__float2ll_rn(v * sc));
@@ -28,19 +31,12 @@ __device__ __forceinline__ void fx_add(long long* p, float v, float sc) {
 // grid NB (e.g. 96), block 272 = 4 groups of 68; a thread owns outputs 4t..4t+3.
 // blk/inject (optional): first apply the pending residual combine res_s[i] += blk[i] * inject_s on this block's rows
 // (rows are partitioned by block, so no other block touches them in this kernel).
-__global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
-                                                    float* __restrict__ res, const float* __restrict__ gam,
-                                                    Acc* acc, const float* __restrict__ blk = nullptr,
-                                                    const float* __restrict__ inject = nullptr, int accs = 4) {
-    // token blockIdx.y (batched): res + y*HD, acc + y*accs, blk + y*NE, inject + y*8
-    {
-        const int y = blockIdx.y;
-        res += (size_t)y * HD; acc += (size_t)y * accs;
-        if (blk) { blk += (size_t)y * NE; inject += 8 * y; }
-    }
+// The down phase for block b of nb (blockDim 272; res/acc/blk/inject already offset to the token).
+__device__ __forceinline__ void down_body(int b, int nb, const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+                                          float* __restrict__ res, const float* __restrict__ gam, Acc* acc,
+                                          const float* __restrict__ blk, const float* __restrict__ inject) {
     __shared__ float red[2][HC][NOP];
     __shared__ float ssr[4][HC];
-    const int nb = gridDim.x, b = blockIdx.x;
     const int r0 = (int)((long)NE * b / nb), r1 = (int)((long)NE * (b + 1) / nb);
     if (blk) {
         for (int j = threadIdx.x; j < HC * (r1 - r0); j += blockDim.x) {
@@ -101,23 +97,52 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
     }
 }
 
-// grid NB, block 256. Prologue (every block) finishes lo from the accumulators. One wave per index i:
-// half-wave h computes the gate rows of streams h and h+2 (16 lanes x 16 codes = 256 = LR).
-// inject (block 0) = 2 * sigmoid(v), ready for the combine.
-__global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
-                                              const Acc* __restrict__ acc, const float* __restrict__ res,
-                                              const float* __restrict__ gam, float* __restrict__ mixed,
-                                              float* __restrict__ inject, Acc* zero_next = nullptr, int nbd = 96,
-                                              int accs = 4) {
-    {   // token blockIdx.y (batched): acc/zero_next + y*accs, res + y*HD, mixed + y*NE, inject + y*8
-        const int y = blockIdx.y;
-        acc += (size_t)y * accs; res += (size_t)y * HD; mixed += (size_t)y * NE; inject += 8 * y;
-        if (zero_next) zero_next += (size_t)y * accs;
-    }
+__global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+                                                    float* __restrict__ res, const float* __restrict__ gam,
+                                                    Acc* acc, const float* __restrict__ blk = nullptr,
+                                                    const float* __restrict__ inject = nullptr, int accs = 4) {
+    // token blockIdx.y (batched): res + y*HD, acc + y*accs, blk + y*NE, inject + y*8
+    const int y = blockIdx.y;
+    res += (size_t)y * HD; acc += (size_t)y * accs;
+    if (blk) { blk += (size_t)y * NE; inject += 8 * y; }
+    down_body(blockIdx.x, gridDim.x, Wt, St, res, gam, acc, blk, inject);
+}
+
+// The up phase for block ub of nu (uses threads 0..255; every thread of the block must call it). Prologue: finish lo
+// from the accumulators (nbd down blocks). One wave per index i: half-wave h computes the gate rows of streams h and
+// h+2 (16 lanes x 16 codes = 256 = LR). inject (block 0) = 2 * sigmoid(v), ready for the combine.
+// WAIT: before the prologue, load this wave's first PF rows of weights, then call wait() (fused kernel: until every
+// down block is done). The arithmetic is the same with and without the prefetch.
+constexpr int PF = 3;
+template <bool WAIT, class Wait>
+__device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
+                                        const Acc* __restrict__ acc, const float* __restrict__ res,
+                                        const float* __restrict__ gam, float* __restrict__ mixed,
+                                        float* __restrict__ inject, Acc* zero_next, int nbd, Wait wait) {
     __shared__ float lo[LR];
     __shared__ float rinv[HC];
+    const bool act = threadIdx.x < 256;
+    const int lane = threadIdx.x & 31, h = lane >> 4, g = lane & 15;
+    const int nw = nu * 8, i0 = ub * 8 + (threadIdx.x >> 5);
+    int4 pw[PF][2];
+    float psc[PF][2];
+    if (WAIT && act) {
+#pragma unroll
+        for (int it = 0; it < PF; ++it) {
+            const int i = i0 + it * nw;
+            if (i < NE)
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int row = (h + 2 * q) * NE + i;
+                    pw[it][q] = *reinterpret_cast<const int4*>(Wu + (size_t)row * LR + 16 * g);
+                    psc[it][q] = __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
+                }
+        }
+        wait();
+    } else if (WAIT) {
+        wait();
+    }
     if (threadIdx.x < 32) {   // wave 0: lane-strided partial sums, then a fixed xor tree (deterministic)
-        const int lane = threadIdx.x;
 #pragma unroll
         for (int st = 0; st < HC; ++st) {
             float ss = 0.f;
@@ -126,36 +151,45 @@ __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, con
             if (lane == 0) rinv[st] = rsqrtf(ss / NE + EPS);
         }
     }
-    if (zero_next && blockIdx.x == gridDim.x - 1)   // the next mix's accumulator (not read by anyone now)
-        for (int i = threadIdx.x; i < HC * NOP * 2; i += blockDim.x) reinterpret_cast<int*>(zero_next->P)[i] = 0;
+    if (zero_next && ub == nu - 1)   // the next mix's accumulator (not read by anyone now)
+        for (int i = threadIdx.x; i < ACC_ZERO_INTS; i += blockDim.x) reinterpret_cast<int*>(zero_next->P)[i] = 0;
     __syncthreads();
-    for (int o = threadIdx.x; o < NO; o += 256) {
+    for (int o = threadIdx.x; o < NO; o += blockDim.x) {
         float v = 0.f;
 #pragma unroll
         for (int s = 0; s < HC; ++s) v += (float)acc->P[s][o] * (1.f / PSC) * rinv[s];
         v *= 1.f / HC;
         if (o < LR) lo[o] = v / (1.f + __expf(-v));
-        else if (blockIdx.x == 0) inject[o - LR] = 2.f / (1.f + __expf(-v));
+        else if (ub == 0) inject[o - LR] = 2.f / (1.f + __expf(-v));
     }
     __syncthreads();
-    const int lane = threadIdx.x & 31, h = lane >> 4, g = lane & 15;
+    if (!act) return;
     float lr[16];
 #pragma unroll
     for (int j = 0; j < 16; ++j) lr[j] = lo[16 * g + j];
-    const int nw = gridDim.x * 8;
-    for (int i = blockIdx.x * 8 + (threadIdx.x >> 5); i < NE; i += nw) {
+    int it = 0;
+    for (int i = i0; i < NE; i += nw, ++it) {
         float m = 0.f;
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
             const int s = h + 2 * q, row = s * NE + i;
-            const int4 w = *reinterpret_cast<const int4*>(Wu + (size_t)row * LR + 16 * g);
+            int4 w;
+            float sc;
+            if (WAIT && it < PF) {
+                // static indexing keeps the prefetch in registers
+                w = it == 0 ? pw[0][q] : it == 1 ? pw[1][q] : pw[2][q];
+                sc = it == 0 ? psc[0][q] : it == 1 ? psc[1][q] : psc[2][q];
+            } else {
+                w = *reinterpret_cast<const int4*>(Wu + (size_t)row * LR + 16 * g);
+                sc = __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
+            }
             const int wv[4] = {w.x, w.y, w.z, w.w};
             float d = 0.f;
 #pragma unroll
             for (int c = 0; c < 4; ++c)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) d += (float)(int8_t)(wv[c] >> (8 * j)) * lr[4 * c + j];
-            d *= __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
+            d *= sc;
 #pragma unroll
             for (int o = 8; o; o >>= 1) d += __shfl_xor(d, o, 32);
             const float xn = res[row] * gam[row] * rinv[s];
@@ -164,6 +198,54 @@ __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, con
         m += __shfl_xor(m, 16, 32);
         if (lane == 0) mixed[i] = m / HC;
     }
+}
+
+struct NoWait { __device__ void operator()() const {} };
+
+__global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
+                                              const Acc* __restrict__ acc, const float* __restrict__ res,
+                                              const float* __restrict__ gam, float* __restrict__ mixed,
+                                              float* __restrict__ inject, Acc* zero_next = nullptr, int nbd = 96,
+                                              int accs = 4) {
+    // token blockIdx.y (batched): acc/zero_next + y*accs, res + y*HD, mixed + y*NE, inject + y*8
+    const int y = blockIdx.y;
+    acc += (size_t)y * accs; res += (size_t)y * HD; mixed += (size_t)y * NE; inject += 8 * y;
+    if (zero_next) zero_next += (size_t)y * accs;
+    up_body<false>(blockIdx.x, gridDim.x, Wu, Su, acc, res, gam, mixed, inject, zero_next, nbd, NoWait{});
+}
+
+// Both phases in one launch: blocks [0, nd) are the down phase, [nd, nd + nu) the up phase. A down block counts
+// itself into acc->done when its partials are in; an up block loads its first weight rows, then waits until done
+// reaches nd. An up block waits only on blocks with lower ids, which the hardware dispatches first, so the wait
+// cannot keep a down block from running. Same arithmetic as down_partial + up_mix: bit-identical.
+__global__ void __launch_bounds__(272) mix(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+                                           const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
+                                           float* __restrict__ res, const float* __restrict__ gam, Acc* acc,
+                                           const float* __restrict__ blk, const float* __restrict__ inject_in,
+                                           float* __restrict__ mixed, float* __restrict__ inject_out,
+                                           Acc* zero_next, int nd, int accs = 4) {
+    const int y = blockIdx.y;
+    res += (size_t)y * HD; acc += (size_t)y * accs; mixed += (size_t)y * NE;
+    if (blk) { blk += (size_t)y * NE; inject_in += 8 * y; }
+    inject_out += 8 * y;
+    if (zero_next) zero_next += (size_t)y * accs;
+    if ((int)blockIdx.x < nd) {
+        down_body(blockIdx.x, nd, Wt, St, res, gam, acc, blk, inject_in);
+        __threadfence();   // every thread's partials and ssp visible device-wide before the count
+        __syncthreads();
+        if (threadIdx.x == 0)
+            __hip_atomic_fetch_add(&acc->done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        return;
+    }
+    unsigned int* done = &acc->done;
+    auto wait = [done, nd]() {
+        if (threadIdx.x == 0)
+            while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned)nd)
+                __builtin_amdgcn_s_sleep(1);
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");   // drop stale cached lines of acc / res in this CU
+    };
+    up_body<true>(blockIdx.x - nd, gridDim.x - nd, Wu, Su, acc, res, gam, mixed, inject_out, zero_next, nd, wait);
 }
 
 // res_s[i] += block_out[i] * inject_s   (the residual combine after attention / MoE). grid HD/256, block 256.
