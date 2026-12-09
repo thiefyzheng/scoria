@@ -31,8 +31,14 @@ __device__ __forceinline__ void fx_add(long long* p, float v, float sc) {
 __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
                                                     float* __restrict__ res, const float* __restrict__ gam,
                                                     Acc* acc, const float* __restrict__ blk = nullptr,
-                                                    const float* __restrict__ inject = nullptr) {
-    __shared__ float red[4][HC][NOP];
+                                                    const float* __restrict__ inject = nullptr, int accs = 4) {
+    // token blockIdx.y (batched): res + y*HD, acc + y*accs, blk + y*NE, inject + y*8
+    {
+        const int y = blockIdx.y;
+        res += (size_t)y * HD; acc += (size_t)y * accs;
+        if (blk) { blk += (size_t)y * NE; inject += 8 * y; }
+    }
+    __shared__ float red[2][HC][NOP];
     __shared__ float ssr[4][HC];
     const int nb = gridDim.x, b = blockIdx.x;
     const int r0 = (int)((long)NE * b / nb), r1 = (int)((long)NE * (b + 1) / nb);
@@ -61,16 +67,33 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
             for (int j = 0; j < 4; ++j) a[s][j] += (float)(int8_t)(w >> (8 * j)) * sc[j] * x;
         }
     }
+    // ((g0 + g1) + g2) + g3 in two LDS buffers (half the LDS of one buffer per group: more blocks resident)
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
+        if (grp < 2) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) red[grp][s][4 * t + j] = a[s][j];
+            for (int j = 0; j < 4; ++j) red[grp][s][4 * t + j] = a[s][j];
+        }
         if (t == 0) ssr[grp][s] = ss[s];
+    }
+    __syncthreads();
+    if (grp == 2) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) red[0][s][4 * t + j] = red[0][s][4 * t + j] + red[1][s][4 * t + j] + a[s][j];
+    }
+    __syncthreads();
+    if (grp == 3) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) red[1][s][4 * t + j] = red[0][s][4 * t + j] + a[s][j];
     }
     __syncthreads();
     for (int idx = threadIdx.x; idx < HC * NOP; idx += 272) {
         const int s = idx / NOP, o = idx % NOP;
-        if (o < NO) fx_add(&acc->P[s][o], red[0][s][o] + red[1][s][o] + red[2][s][o] + red[3][s][o], PSC);
+        if (o < NO) fx_add(&acc->P[s][o], red[1][s][o], PSC);
     }
     if (threadIdx.x < HC) {
         const int s = threadIdx.x;
@@ -84,7 +107,13 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
 __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                               const Acc* __restrict__ acc, const float* __restrict__ res,
                                               const float* __restrict__ gam, float* __restrict__ mixed,
-                                              float* __restrict__ inject, Acc* zero_next = nullptr, int nbd = 96) {
+                                              float* __restrict__ inject, Acc* zero_next = nullptr, int nbd = 96,
+                                              int accs = 4) {
+    {   // token blockIdx.y (batched): acc/zero_next + y*accs, res + y*HD, mixed + y*NE, inject + y*8
+        const int y = blockIdx.y;
+        acc += (size_t)y * accs; res += (size_t)y * HD; mixed += (size_t)y * NE; inject += 8 * y;
+        if (zero_next) zero_next += (size_t)y * accs;
+    }
     __shared__ float lo[LR];
     __shared__ float rinv[HC];
     if (threadIdx.x < 32) {   // wave 0: lane-strided partial sums, then a fixed xor tree (deterministic)
@@ -139,6 +168,7 @@ __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, con
 
 // res_s[i] += block_out[i] * inject_s   (the residual combine after attention / MoE). grid HD/256, block 256.
 __global__ void combine(float* __restrict__ res, const float* __restrict__ block_out, const float* __restrict__ inject) {
+    { const int y = blockIdx.y; res += (size_t)y * HD; block_out += (size_t)y * NE; inject += 8 * y; }
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < HD) res[k] += block_out[k % NE] * inject[k / NE];
 }

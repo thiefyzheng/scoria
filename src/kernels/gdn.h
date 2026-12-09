@@ -28,7 +28,7 @@ __device__ __forceinline__ float conv_step(const float* __restrict__ st, const f
 __global__ void __launch_bounds__(256) gdn_core(const float* __restrict__ qkv, const float* __restrict__ a_in,
                                                 const float* __restrict__ b_in, const float* __restrict__ conv_w,
                                                 const float* __restrict__ conv_in, float* __restrict__ conv_out,
-                                                float* __restrict__ rec, const float* __restrict__ A_log,
+                                                const float* rec_in, float* rec_out, const float* __restrict__ A_log,
                                                 const float* __restrict__ dt_bias, float* __restrict__ o,
                                                 const float* __restrict__ z = nullptr, const float* __restrict__ nw = nullptr,
                                                 float* __restrict__ y = nullptr, float* __restrict__ ssq = nullptr,
@@ -75,10 +75,12 @@ __global__ void __launch_bounds__(256) gdn_core(const float* __restrict__ qkv, c
     const float kn = rsqrtf(red[4] + red[5] + red[6] + red[7] + 1e-6f);
     // state: 32 columns x 8 threads, 16 dk each
     const int col = t >> 3, part = t & 7, dv = qtr * 32 + col;
-    float4* sp = reinterpret_cast<float4*>(rec + ((size_t)(vh * D + dv) * D + part * 16));
+    const size_t so = (size_t)(vh * D + dv) * D + part * 16;   // state in/out may alias (in place) or not (slots)
+    const float4* sp_in = reinterpret_cast<const float4*>(rec_in + so);
+    float4* sp = reinterpret_cast<float4*>(rec_out + so);
     float s[16];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { float4 f = sp[i]; s[4 * i] = f.x; s[4 * i + 1] = f.y; s[4 * i + 2] = f.z; s[4 * i + 3] = f.w; }
+    for (int i = 0; i < 4; ++i) { float4 f = sp_in[i]; s[4 * i] = f.x; s[4 * i + 1] = f.y; s[4 * i + 2] = f.z; s[4 * i + 3] = f.w; }
     const float eg = gb[0], beta = gb[1];
     float kv = 0.f;
 #pragma unroll

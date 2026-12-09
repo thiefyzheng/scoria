@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
     float *dqkv = dev(qkv), *dz = dev(z), *da = dev(a), *db = dev(b), *dcw = dev(convw), *dcin = dev(cb);
     float *dcout = dev(std::vector<float>(CONV * 3, 0.f)), *drec = dev(rbt), *dal = dev(alog), *ddt = dev(dtb);
     float *dnw = dev(nw), *dout = dev(std::vector<float>(VD)), *dy = dev(std::vector<float>(VD));
-    gdn_core<<<NV * 4, 256>>>(dqkv, da, db, dcw, dcin, dcout, drec, dal, ddt, dout);
+    gdn_core<<<NV * 4, 256>>>(dqkv, da, db, dcw, dcin, dcout, drec, drec, dal, ddt, dout);
     gdn_norm_gate<<<NV, 128>>>(dout, dz, dnw, dy);
     CK(hipDeviceSynchronize());
     double e_core = rel(host(dy, VD), core), e_conv = rel(host(dcout, CONV * 3), ca), e_rec = rel(host(drec, NV * D * D), rat);
@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
     hipEvent_t t0, t1; CK(hipEventCreate(&t0)); CK(hipEventCreate(&t1));
     CK(hipEventRecord(t0));
     for (int i = 0; i < 200; ++i) {
-        gdn_core<<<NV * 4, 256>>>(dqkv, da, db, dcw, (i & 1) ? dcout : dcin, (i & 1) ? dcin : dcout, drec, dal, ddt, dout);
+        gdn_core<<<NV * 4, 256>>>(dqkv, da, db, dcw, (i & 1) ? dcout : dcin, (i & 1) ? dcin : dcout, drec, drec, dal, ddt, dout);
         gdn_norm_gate<<<NV, 128>>>(dout, dz, dnw, dy);
     }
     CK(hipEventRecord(t1)); CK(hipEventSynchronize(t1));

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -18,6 +19,11 @@ struct ModelOptions {
     int max_ctx = 8192;
     int kv_bits = 0;   // QSA K/V cache: 16 (fp16), 8 (int8, fp16 scale per 32 dims) or 0 = auto (fp16 when it fits
                        // in free VRAM after the weights, else int8). env SCORIA_KV overrides
+    bool mtp = false;          // load the MTP layer and a draft head (speculative decoding)
+    int spec_max = 0;          // largest verify window (1 + drafts) that keeps per-token states, <= MMAX
+    std::string draft_vocab;   // MTP draft vocabulary file (Basalt format); empty = whole head
+    bool lock_ple = false;     // after upload: page out the gpu-resident parts of the mmap and mlock the PLE table
+                               // (decode looks up 16 random table rows per token; a page fault there costs ms)
 };
 
 class Model {
@@ -31,6 +37,16 @@ public:
     int vocab() const { return vocab_; }
     bool kv_int8() const { return kv8_; }
     void reset();
+    int pos() const { return (int)tokens_.size(); }
+    const std::vector<int>& tokens() const { return tokens_; }
+    // Recurrent-state checkpoint (GDN state + conv, PLE conv state; ~67 MB of device copies). The attention caches
+    // are position-indexed, so restore(slot) rewinds the model to the checkpoint's position exactly.
+    // Top-64 (value desc) of the last step's logits (batch=false) or of the last step_batch's first M rows.
+    // Returns pinned host arrays of M*64 values / ids, valid until the next call.
+    void topk(bool batch, int M, const float** vals, const int** ids);
+    void snapshot(int slot);
+    void restore(int slot);
+    int snapshot_pos(int slot) const { return slot < (int)snaps_.size() ? snaps_[slot].pos : -1; }
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
@@ -38,6 +54,17 @@ public:
     static constexpr int MMAX = 8;
     void step_batch(const int* tokens, int M, int pos0, int* out);
     const std::vector<float>& batch_logits(int m);
+    // Speculative verify: step_batch that also keeps every token's recurrent state (M <= spec_max); commit(a) then
+    // keeps tokens 0..a of the window (state and history), dropping the rest.
+    void step_verify(const int* tokens, int M, int pos0, int* out);
+    void commit(int a);
+    // MTP draft over M (hidden row, next token) pairs at MTP positions pos0 .. pos0+M-1 (a pair (h_p, x_{p+1}) sits
+    // at p+1). Hidden rows: from_main = rows row0.. of the last step_batch / step_verify, else the last MTP output
+    // row (chaining). Returns the draft token for the position after the last pair.
+    int mtp_draft(bool from_main, int row0, const int* tokens, int M, int pos0);
+    bool has_mtp() const { return mtp_ != nullptr; }
+    void warmup();   // capture the batch / verify / MTP graphs now (leaves the model reset)
+    int draft_vocab_size() const { return (int)dvocab_.size(); }
 
 private:
     struct Mat { const int8_t* codes; const __half* scales; int N, K; };
@@ -49,7 +76,15 @@ private:
     const void* raw(const std::string& name) const;
     void ple_embed(int pos);
     void enqueue(int parity);   // the whole decode step on st_ (graph-capturable)
-    void enqueue_batch(int M, int parity0);   // M-token step on st_ (graph-capturable)
+    struct Batch;
+    void alloc_batch(Batch& B);
+    void enqueue_batch(int M, int parity0, bool keep);   // M-token step on st_ (graph-capturable)
+    void enqueue_mtp(int M);
+    void hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
+                  const Mat& up, const float* g);
+    void layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi);
+    void run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::function<void()>& fn);
+    void load_mtp();
     void gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M);
     void ple_embed_to(int pos, float* dst);
 
@@ -108,6 +143,7 @@ private:
     bool logits_valid_ = false;
     // batch step state (per-token slices; token m at base + m * stride)
     struct Batch {
+        bool ok = false;
         float *res, *mixed, *inject, *blk, *tmp, *tmp2, *logits, *emb, *ple_dev, *ple_key, *ple_val, *w, *sgate,
               *rlogits;
         void* acc;          // 3 hc::Acc per token
@@ -115,7 +151,26 @@ private:
         __half* eh;
         float *emb_pin, *ple_pin;
         int *pos_pin, *out_pin;
-    } b_{};
+    } b_{}, mb_{};
+    // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
+    int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
+    std::vector<float*> rslot_, cslot_, pslot_;
+    std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)
+    // MTP
+    LayerW* mtp_ = nullptr;
+    Mat mtp_fe_{}, mtp_fh_{}, mtp_hc_up_{}, dhead_{};
+    float *mtp_we_ = nullptr, *mtp_wh_ = nullptr, *mtp_hc_gam_ = nullptr;
+    int8_t* mtp_hc_codes_ = nullptr;
+    __half* mtp_hc_scales_ = nullptr;
+    std::vector<int> dvocab_;
+    float *mtp_hin_ = nullptr, *mtp_en_ = nullptr, *mtp_hn_ = nullptr, *mtp_ye_ = nullptr, *mtp_yh_ = nullptr;
+    int mtp_last_ = 0;
+    std::map<int, hipGraphExec_t> mgraph_;
+    float *tk_pv_ = nullptr, *tk_ov_ = nullptr, *tk_hv_ = nullptr;
+    int *tk_pi_ = nullptr, *tk_oi_ = nullptr, *tk_hi_ = nullptr;
+    struct Snap { int pos = -1; std::vector<float*> bufs; };
+    std::vector<Snap> snaps_;
+    std::vector<std::pair<float*, size_t>> state_bufs() const;   // every recurrent buffer and its float count
     std::map<int, hipGraphExec_t> bgraph_;   // key M * 2 + parity0
     std::vector<float> blogits_h_;
     int blogits_m_ = -1;

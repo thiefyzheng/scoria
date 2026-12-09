@@ -3,6 +3,7 @@
 // usage: scoria-run PACK --ids 1,2,3 [--gen N] [--dump logits.bin] [--ctx N]
 #include <algorithm>
 #include <chrono>
+#include <unistd.h>
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,9 @@ int main(int argc, char** argv) {
     scoria::ModelOptions opt;
     opt.max_ctx = ctx;
     opt.kv_bits = kvb;
+    const bool keep = getenv("SCORIA_KEEP") != nullptr;   // --batch through step_verify + commit (all kept)
+    if (keep) opt.spec_max = scoria::Model::MMAX;
+    if (getenv("SCORIA_MTP")) { opt.mtp = true; opt.draft_vocab = getenv("SCORIA_MTP"); }
     auto t0 = std::chrono::steady_clock::now();
     scoria::Model m(argv[1], opt);
     size_t vfree = 0, vtot = 0;
@@ -58,8 +62,30 @@ int main(int argc, char** argv) {
         std::vector<int> out(batch);
         size_t nsteps = 0;
         for (size_t i = 0; i < ids.size(); i += batch) {
-            const int M = (int)std::min<size_t>(batch, ids.size() - i);
-            m.step_batch(ids.data() + i, M, pos, out.data());
+            const int Mw = getenv("SCORIA_ALT") ? (nsteps % 2 ? atoi(getenv("SCORIA_ALT")) : batch) : batch;
+            const int M = (int)std::min<size_t>(Mw, ids.size() - i);
+            static double tv = 0, tc = 0;
+            if (keep && M > 1) {
+                if (getenv("SCORIA_GAP")) usleep(atoi(getenv("SCORIA_GAP")));
+                auto a0 = std::chrono::steady_clock::now();
+                m.step_verify(ids.data() + i, M, pos, out.data());
+                auto a1 = std::chrono::steady_clock::now();
+                const char km = getenv("SCORIA_KEEP")[0];
+                const int ca = km == 'r' ? 0 : km == 'x' ? (int)(nsteps * 2654435761u % M) : M - 1;
+                m.commit(ca);
+                if (getenv("SCORIA_DRAFTS") && i + ca + 1 < ids.size()) {
+                    int d = m.mtp_draft(true, 0, ids.data() + i + 1, ca + 1, pos + 1);
+                    for (int j = 1; j < atoi(getenv("SCORIA_DRAFTS")); ++j) d = m.mtp_draft(false, 0, &d, 1, pos + ca + 1 + j);
+                }
+                pos -= M - 1 - ca; i -= M - 1 - ca;
+                auto a2 = std::chrono::steady_clock::now();
+                tv += std::chrono::duration<double, std::milli>(a1 - a0).count();
+                tc += std::chrono::duration<double, std::milli>(a2 - a1).count();
+                static double tvm[9]; static int nm[9];
+                tvm[M] += std::chrono::duration<double, std::milli>(a1 - a0).count(); nm[M]++;
+                if (i + 8 >= ids.size()) for (int q = 2; q < 9; ++q) if (nm[q]) fprintf(stderr, "verify M=%d %d x %.3f\n", q, nm[q], tvm[q] / nm[q]);
+            }
+            else m.step_batch(ids.data() + i, M, pos, out.data());
             pos += M;
             ++nsteps;
             next = out[M - 1];
@@ -69,6 +95,7 @@ int main(int argc, char** argv) {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         printf("fed %zu tokens in %zu batched steps (M=%d) in %.3f s = %.1f tok/s, %.3f ms/step\n", ids.size(), nsteps,
                batch, s, ids.size() / s, 1000 * s / nsteps);
+        m.print_profile();
         return 0;
     }
     for (int id : ids) {

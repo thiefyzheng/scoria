@@ -93,7 +93,12 @@ __device__ __forceinline__ float norm_rope(float x, const float* w, int pos, con
 // grid 20, block 256: blocks 0-15 q heads (norm + rope; gate copied), 16-17 k heads (-> K cache), 18-19 v heads.
 __global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const float* __restrict__ kp,
                                             const float* __restrict__ vp, Params P, Cache C, const int* __restrict__ pos_p,
-                                            float* __restrict__ qf, float* __restrict__ gate) {
+                                            float* __restrict__ qf, float* __restrict__ gate, int xs = 0) {
+    {   // token blockIdx.y (batched): inputs + y*xs, pos_p + y, qf/gate + y*NH*HD
+        const int y = blockIdx.y;
+        qp += (size_t)y * xs; kp += (size_t)y * xs; vp += (size_t)y * xs; pos_p += y;
+        qf += y * NH * HD; gate += y * NH * HD;
+    }
     __shared__ float buf[HD], red[8];
     const int pos = *pos_p;
     const int b = blockIdx.x, t = threadIdx.x;
@@ -114,30 +119,37 @@ __global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const 
 // indexer q heads (blocks 0-3) and the indexer key (block 4: tail append, compress on group completion).
 // grid 5, block 128.
 __global__ void __launch_bounds__(128) prep_index(const float* __restrict__ ip, Params P, Cache C,
-                                                  const int* __restrict__ pos_p, float* __restrict__ iq) {
+                                                  const int* __restrict__ pos_p, float* __restrict__ iq, int xs = 0) {
+    // batched (grid (IH + 1, M)): q heads of token y in block (b, y); the indexer keys of all M tokens in block
+    // (IH, 0), in token order (a group completing at slot 3 reads the tail slots the earlier tokens wrote)
     __shared__ float buf[ID], red[4];
-    const int pos = *pos_p;
-    const int b = blockIdx.x, t = threadIdx.x;
+    const int b = blockIdx.x, t = threadIdx.x, y = blockIdx.y;
     if (b < IH) {
-        iq[b * ID + t] = norm_rope(ip[b * ID + t], P.iq_norm, pos, P.inv_freq, buf, red);
+        const int pos = pos_p[y];
+        iq[y * IH * ID + b * ID + t] = norm_rope(ip[(size_t)y * xs + b * ID + t], P.iq_norm, pos, P.inv_freq, buf, red);
         return;
     }
-    const float raw = ip[IH * ID + t];
-    const int slot = pos & (GS - 1);
-    C.tail[slot * ID + t] = raw;
-    if (slot == GS - 1) {  // group complete: compress
-        float m = 0.f;
+    if (y) return;
+    for (int j = 0; j < (int)gridDim.y; ++j) {
+        const int pos = pos_p[j];
+        const float raw = ip[(size_t)j * xs + IH * ID + t];
+        const int slot = pos & (GS - 1);
+        C.tail[slot * ID + t] = raw;
+        if (slot == GS - 1) {  // group complete: compress
+            float m = 0.f;
 #pragma unroll
-        for (int j = 0; j < GS - 1; ++j) m += C.tail[j * ID + t];
-        m = (m + raw) * (1.f / GS);
-        const float y = norm_rope(m, P.ik_norm, pos - (GS - 1), P.inv_freq, buf, red);
-        C.Ik[(size_t)(pos >> 2) * ID + t] = __float2half(y);
+            for (int i = 0; i < GS - 1; ++i) m += C.tail[i * ID + t];
+            m = (m + raw) * (1.f / GS);
+            const float yv = norm_rope(m, P.ik_norm, pos - (GS - 1), P.inv_freq, buf, red);
+            C.Ik[(size_t)(pos >> 2) * ID + t] = __float2half(yv);
+        }
     }
 }
 
 // score[g] = sum_h relu(iq_h . Ik[g]) / sqrt(128), g < ng. One wave per group, 8 waves per block.
 __global__ void __launch_bounds__(256) index_scores(const float* __restrict__ iq, const __half* __restrict__ Ik,
-                                                    const int* __restrict__ pos_p, float* __restrict__ score) {
+                                                    const int* __restrict__ pos_p, float* __restrict__ score, int ss = 0) {
+    { const int y = blockIdx.y; iq += y * IH * ID; pos_p += y; score += (size_t)y * ss; }
     const int ng = (*pos_p + 1) / GS;   // launch with enough blocks for the max context; extra blocks exit
     const int lane = threadIdx.x & 31;
     const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -220,7 +232,8 @@ __global__ void __launch_bounds__(1024) select_topk(const float* __restrict__ sc
 // bins the exponent byte occupies; the threshold bin is found with a parallel suffix scan.
 template <int KPT = 64>
 __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ score, const int* __restrict__ pos_p,
-                                                     int* __restrict__ sel_groups, int* __restrict__ nsel) {
+                                                     int* __restrict__ sel_groups, int* __restrict__ nsel, int ss = 0) {
+    { const int y = blockIdx.y; score += (size_t)y * ss; pos_p += y; sel_groups += y * BUDGET_G; nsel += y; }
     const int ng = (*pos_p + 1) / GS;
     const int t = threadIdx.x, wv = t >> 5;
     if (ng <= BUDGET_G) {
@@ -315,6 +328,11 @@ __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf
                                                     const int* __restrict__ sel_groups, const int* __restrict__ nsel,
                                                     const int* __restrict__ pos_p, float* __restrict__ pm,
                                                     float* __restrict__ pl, float* __restrict__ pacc) {
+    {   // token blockIdx.z (batched)
+        const int z = blockIdx.z, S = gridDim.y;
+        qf += z * NH * HD; sel_groups += z * BUDGET_G; nsel += z; pos_p += z;
+        pm += z * S * NH; pl += z * S * NH; pacc += (size_t)z * S * NH * HD;
+    }
     const int pos = *pos_p, ng = (pos + 1) / GS;
     constexpr int QH = NH / NKV;  // 8
     __shared__ float sm[8][QH], sl[8][QH];
@@ -401,7 +419,11 @@ __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf
 // out[h*256+d] = (sum_s e^{m_s-M} acc_s) / (sum_s e^{m_s-M} l_s) * sigmoid(gate). grid NH, block 256.
 __global__ void __launch_bounds__(256) attn_combine(const float* __restrict__ pm, const float* __restrict__ pl,
                                                     const float* __restrict__ pacc, int S,
-                                                    const float* __restrict__ gate, float* __restrict__ out) {
+                                                    const float* __restrict__ gate, float* __restrict__ out, int os = 0) {
+    {   // token blockIdx.y (batched)
+        const int y = blockIdx.y;
+        pm += y * S * NH; pl += y * S * NH; pacc += (size_t)y * S * NH * HD; gate += y * NH * HD; out += (size_t)y * os;
+    }
     constexpr int QH = NH / NKV;
     const int h = blockIdx.x, d = threadIdx.x, kvh = h / QH, hh = h % QH;
     float M = -INFINITY;

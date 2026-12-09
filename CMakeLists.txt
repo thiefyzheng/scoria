@@ -60,3 +60,7 @@ target_link_libraries(dense_cold PRIVATE scoria_core)
 add_executable(gemv_m_bench bench/gemv_m_bench.hip)
 set_source_files_properties(bench/gemv_m_bench.hip PROPERTIES LANGUAGE HIP)
 target_link_libraries(gemv_m_bench PRIVATE hip::host)
+
+add_executable(scoria-serve src/scoria_serve.cpp)
+set_source_files_properties(src/scoria_serve.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(scoria-serve PRIVATE scoria_core)
