@@ -83,20 +83,42 @@ __global__ void __launch_bounds__(256) route(const __hip_bfloat16* __restrict__ 
     if (threadIdx.x == 0) *cnt = 0;
 }
 
+typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
+// dot of 32 int4 codes (16 bytes, low nibble first, u = q + 8) against 32 activations given as 16 fp16 pairs in
+// nibble-pair order: x2[4w + k] = (x[8w + k], x[8w + k + 4]). A (code k, code k+4) pair becomes two fp16
+// 1024 + u via the 0x6400 exponent trick, minus 1032 gives q exactly; v_dot2_f32_f16 accumulates in f32.
+__device__ __forceinline__ float dot32h(const v4i_t c, const h2_t* x2) {
+    float acc = 0.f;
+    const h2_t off = {(_Float16)1032.f, (_Float16)1032.f};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t u = (uint32_t)c[w];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t b = ((u >> (4 * k)) & 0x000f000fu) | 0x64006400u;
+            h2_t q;
+            __builtin_memcpy(&q, &b, 4);
+            acc = __builtin_amdgcn_fdot2(q - off, x2[4 * w + k], acc, false);
+        }
+    }
+    return acc;
+}
+
 // grid GU_BLOCKS + SH_BLOCKS, block 128 (4 waves).
 //   blocks [0, 256): routed, (F / 16) x 8 slots, RPW 4 rows of gate and up per wave (as moe::gateup)
 //   blocks [256, 256 + 128): shared gate|up (1024 rows of i8g64, K = 2048), 2 rows per wave
-constexpr int GU_RPW = 4, GU_BLOCKS = (F / (4 * GU_RPW)) * 8, SH_RPW = 2, SH_BLOCKS = 2 * F / (4 * SH_RPW);
+constexpr int GU_RPW = 1, GU_BLOCKS = (F / (4 * GU_RPW)) * 8, SH_RPW = 2, SH_BLOCKS = 2 * F / (4 * SH_RPW);
+template <int RPW = GU_RPW>
 __global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes, const __half* __restrict__ scales,
                                               const int* __restrict__ ids, const float* __restrict__ x,
                                               __half* __restrict__ h, const int8_t* __restrict__ shc,
                                               const __half* __restrict__ shs, float* __restrict__ sgu) {
-    if (blockIdx.x >= GU_BLOCKS) {
-        const int b = blockIdx.x - GU_BLOCKS;
+    constexpr int GB = (F / (4 * RPW)) * 8;
+    if (blockIdx.x >= GB) {
+        const int b = blockIdx.x - GB;
         gemv::i8k_rows<H, SH_RPW>(shc, shs, x, sgu, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
         return;
     }
-    constexpr int RPW = GU_RPW;
     const int lane = threadIdx.x & 31;
     const int slot = blockIdx.x / (F / (4 * RPW)), bx = blockIdx.x % (F / (4 * RPW)), e = ids[slot];
     const int row0 = (bx * 4 + (threadIdx.x >> 5)) * RPW;
@@ -105,24 +127,36 @@ __global__ void __launch_bounds__(128) gateup(const uint8_t* __restrict__ codes,
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         const size_t rg = (size_t)e * 2 * F + row0 + r, ru = rg + F;
-        const uint8_t* pg = codes + rg * (H / 2) + lane * 32;
-        const uint8_t* pu = codes + ru * (H / 2) + lane * 32;
-        cg[r][0] = ld_nt(pg); cg[r][1] = ld_nt(pg + 16);
-        cu[r][0] = ld_nt(pu); cu[r][1] = ld_nt(pu + 16);
-        sg[r] = reinterpret_cast<const __half2*>(scales + rg * (H / G))[lane];
-        su[r] = reinterpret_cast<const __half2*>(scales + ru * (H / G))[lane];
+        // lane owns scale groups lane and lane + 32 (16 bytes each), so each load instruction reads 512
+        // contiguous bytes of the row
+        const uint8_t* pg = codes + rg * (H / 2) + lane * 16;
+        const uint8_t* pu = codes + ru * (H / 2) + lane * 16;
+        cg[r][0] = ld_nt(pg); cg[r][1] = ld_nt(pg + 512);
+        cu[r][0] = ld_nt(pu); cu[r][1] = ld_nt(pu + 512);
+        const __half* sgp = scales + rg * (H / G);
+        const __half* sup = scales + ru * (H / G);
+        sg[r] = __halves2half2(sgp[lane], sgp[lane + 32]);
+        su[r] = __halves2half2(sup[lane], sup[lane + 32]);
     }
-    float xr[64];
+    h2_t x2[32];   // the lane's 2 x 32 activations as fp16 pairs in nibble-pair order (see dot32h)
     {
-        const float4* xp = reinterpret_cast<const float4*>(x + lane * 64);
 #pragma unroll
-        for (int i = 0; i < 16; ++i) { const float4 f = xp[i]; xr[4*i] = f.x; xr[4*i+1] = f.y; xr[4*i+2] = f.z; xr[4*i+3] = f.w; }
+        for (int half = 0; half < 2; ++half) {
+            const float4* xp = reinterpret_cast<const float4*>(x + half * (H / 2) + lane * 32);
+#pragma unroll
+            for (int w8 = 0; w8 < 4; ++w8) {   // 4 words of 8 activations
+                const float4 lo = xp[2 * w8], hi = xp[2 * w8 + 1];
+                const float a[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) x2[16 * half + 4 * w8 + k] = h2_t{(_Float16)a[k], (_Float16)a[k + 4]};
+            }
+        }
     }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         float2 fg = __half22float2(sg[r]), fu = __half22float2(su[r]);
-        float g = dot32(cg[r][0], xr) * fg.x + dot32(cg[r][1], xr + 32) * fg.y;
-        float u = dot32(cu[r][0], xr) * fu.x + dot32(cu[r][1], xr + 32) * fu.y;
+        float g = dot32h(cg[r][0], x2) * fg.x + dot32h(cg[r][1], x2 + 16) * fg.y;
+        float u = dot32h(cu[r][0], x2) * fu.x + dot32h(cu[r][1], x2 + 16) * fu.y;
 #pragma unroll
         for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); u += __shfl_xor(u, o, 32); }
         if (lane == 0) h[slot * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * u);
