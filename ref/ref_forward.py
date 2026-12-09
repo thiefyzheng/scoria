@@ -92,7 +92,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--layers", type=int, default=None, help="stop after N layers (debug)")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--fq", default=None, help="fake-quantize weights like the pack, e.g. experts=q4g32,dense=i8g64,ple=q8_0")
     a = ap.parse_args()
+    spec = None
+    if a.fq:
+        import ref_kld as RK
+        spec = RK.parse_spec(a.fq)
     torch.set_num_threads(a.threads)
 
     cfg_all = json.load(open(f"{a.model}/config.json"))
@@ -137,6 +142,10 @@ def main():
             if layer.ple is not None:
                 layer.ple.ple_embedding.ngram_embedding = LazyNgram(ck, f"{prefix}ple.ple_embedding.ngram_embedding.")
             load_module(layer, ck, prefix, skip=("ngram_embedding.shard_",))
+            if spec:
+                RK.fake_quant_layer(layer, spec)
+                if layer.ple is not None:
+                    layer.ple.ple_embedding.ngram_embedding = RK.FQNgram(layer.ple.ple_embedding.ngram_embedding, spec["ple"])
             h = layer(h, position_embeddings=pos_emb, attention_mask=masks["indexed_attention"],
                       conv_mask=conv_mask, cache=None, ple_input_ids=ple_ids)
             per_layer.append(h[0].numpy().copy())
@@ -146,8 +155,12 @@ def main():
         res = {"ids": np.array(ids), "per_layer": np.stack(per_layer)}
         if n_layers == cfg.num_hidden_layers:
             mixer = load_module(model.hyper_connection_mixer, ck, f"{LM}hyper_connection_mixer.")
+            if spec:
+                RK.fake_quant_layer(mixer, spec)
             final = mixer(h)
             W = ck.get("lm_head.weight").float()
+            if spec:
+                W = RK.fq(W, spec["head"])
             logits = final[0] @ W.T
             res.update(final=final[0].numpy(), logits=logits.numpy())
             top = torch.topk(logits[-1], 5)
