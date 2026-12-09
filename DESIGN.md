@@ -105,3 +105,9 @@ block, uncoalesced scales, idle lanes).
 Rule that follows: every main-model weight stream uses non-temporal loads; the drafter (≤ ~75 MB) and other
 deliberately cached data use normal loads and stay in the MALL across verify steps. What to keep there is tuned
 by measurement (drafter dense, draft head, MTP KV window, router/norms, hot experts).
+
+Expert kernels v2 (`bench/experts_bench.hip`, timed inside a HIP graph, 8 experts/launch, int4-g32):
+gate+up fused with SiLU 12.7 µs (741 GB/s, was ~76 µs as two launches); down 7.5 µs (625 GB/s, was 41 µs).
+x slice held in registers, lane-contiguous 32 B loads, one row per wave was best. Not yet checked against a
+CPU reference. **Empty kernel inside a graph: 3.6 µs/launch** → launch count per token must drop to ~100
+(2–3 fused kernels per layer) or go persistent.
