@@ -77,3 +77,31 @@ drafting on/off. DFlash 2 drafter later if MTP acceptance on code/JSON is the li
 4. Prefill path (WMMA), KV int8, 256K context.
 5. Calibrated rounding (imatrix/GPTQ), bit allocation under the VRAM budget, KLD suite vs BF16.
 6. MTP drafting, OpenAI-compatible server.
+
+## Measured on the XTX (milestone 0, 2026-12-09)
+
+`bench/gemv_bench.hip` (naive kernels, back-to-back launches, no graph):
+
+| Kernel | Time | GB/s |
+|---|---:|---:|
+| int8 output head 248320×2048 | 595 µs | 856 (89% of peak) |
+| int8 attn_q 8192×2048 | 31 µs | 535 |
+| int8 attn_qkv_gate 12288×2048 | 54 µs | 470 |
+| int8 ssm_out 2048×4096 | 24 µs | 354 |
+| int8 shexp 512×2048 | 10.5 µs | 100 |
+| int4-g32 experts gate/up, 8 experts | 38 µs | 125 |
+| int4-g32 experts down, 8 experts | 41 µs | 115 |
+
+Formats are fine (89% of peak on big matrices); small kernels sit on a ~10 µs floor, so launch count per token is
+the first thing to cut (graphs, fusion, persistent kernels). The expert kernel needs a rewrite (x restaged per
+block, uncoalesced scales, idle lanes).
+
+`bench/mall_bench.hip`: Infinity Cache (MALL) residency.
+
+- Re-read bandwidth rises to 1,863 GB/s at 96 MB and falls to ~900 GB/s above it.
+- A hot set of 32–80 MB read with normal loads **survives a 2.8 GB stream read with non-temporal loads**
+  (80 MB re-read: 58.2 µs immediately, 58.2 µs after an NT stream, 114.4 µs after a normal stream).
+
+Rule that follows: every main-model weight stream uses non-temporal loads; the drafter (≤ ~75 MB) and other
+deliberately cached data use normal loads and stay in the MALL across verify steps. What to keep there is tuned
+by measurement (drafter dense, draft head, MTP KV window, router/norms, hot experts).

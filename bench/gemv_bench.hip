@@ -14,6 +14,12 @@
 #define CK(x) do { hipError_t e = (x); if (e != hipSuccess) { \
     fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, hipGetErrorString(e)); exit(1); } } while (0)
 
+typedef int v4i_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ int4 ld_nt(const int4* p) {
+    v4i_t v = __builtin_nontemporal_load(reinterpret_cast<const v4i_t*>(p));
+    return make_int4(v.x, v.y, v.z, v.w);
+}
+
 // ---------------------------------------------------------------- dense int8
 // W: [M][K] int8 row-major, s: [M] fp32, x: [K] fp16, y: [M] fp32.
 // One wave32 per ROWS rows; each lane reads 16 bytes (dwordx4) per step.
@@ -33,7 +39,7 @@ __global__ void __launch_bounds__(256) gemv_i8(const int8_t* __restrict__ W, con
         const int4* wr = reinterpret_cast<const int4*>(W + (size_t)(row0 + r) * K);
 #pragma unroll
         for (int k16 = lane; k16 < K / 16; k16 += 32) {
-            int4 v = __builtin_nontemporal_load(wr + k16);
+            int4 v = ld_nt(wr + k16);
             const int8_t* b = reinterpret_cast<const int8_t*>(&v);
             const float* xp = xs + k16 * 16;
 #pragma unroll
@@ -68,7 +74,7 @@ __global__ void __launch_bounds__(256) gemv_q4_experts(const uint8_t* __restrict
     float acc = 0.f;
     // each lane takes one 32-value group per step: 16 bytes of codes = one dwordx4
     for (int g = lane; g < K / 32; g += 32) {
-        int4 v = __builtin_nontemporal_load(reinterpret_cast<const int4*>(cr) + g);
+        int4 v = ld_nt(reinterpret_cast<const int4*>(cr) + g);
         const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
         const float* xp = xs + g * 32;
         float a = 0.f;

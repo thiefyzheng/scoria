@@ -11,11 +11,17 @@
 #define CK(x) do { hipError_t e = (x); if (e != hipSuccess) { \
     fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, hipGetErrorString(e)); exit(1); } } while (0)
 
+typedef int v4i_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ int4 ld_nt(const int4* p) {
+    v4i_t v = __builtin_nontemporal_load(reinterpret_cast<const v4i_t*>(p));
+    return make_int4(v.x, v.y, v.z, v.w);
+}
+
 template <bool NT>
 __global__ void __launch_bounds__(256) rd(const int4* __restrict__ p, size_t n, int* out) {
     int4 acc = {0, 0, 0, 0};
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        int4 v = NT ? __builtin_nontemporal_load(p + i) : p[i];
+        int4 v = NT ? ld_nt(p + i) : p[i];
         acc.x ^= v.x; acc.y ^= v.y; acc.z ^= v.z; acc.w ^= v.w;
     }
     if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0x7fffffff) out[0] = 1;  // keep loads alive
