@@ -5,7 +5,7 @@
 // xn_s = res_s * rsqrt(mean(res_s^2) + eps) * gam_s            (per stream s of 4, 2048 each)
 // lo = silu(Wd . xn / 4); gate = Wu . lo; mixed = mean_s xn_s * sigmoid(gate_s); inject_s = 2 sigmoid(Wi . xn / 4)
 // Split-K: block partials of P[s][o] = sum over its rows of W[o][k] * res[k] * gam[k] and of res^2 per stream go
-// to global accumulators with float atomics (build with -munsafe-fp-atomics); 1/rms is applied when finishing.
+// to global 64-bit fixed-point accumulators (deterministic); 1/rms is applied when finishing.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -16,7 +16,14 @@ namespace scoria::hc {
 constexpr int NE = 2048, HC = 4, HD = NE * HC, LR = 256, NI = 4, NO = LR + NI, NOP = 272, G = 64;
 constexpr float EPS = 1e-6f;
 
-struct Acc { float P[HC][NOP]; float ss[HC]; };   // zero before hc_down_partial
+// Deterministic split-K: P accumulates in 64-bit fixed point (2^24: |P| < 5e11, resolution 6e-8; integer adds
+// commute), and each down block writes its own sum-of-squares partial, summed by up_mix in block order.
+constexpr int NBMAX = 128;
+struct Acc { long long P[HC][NOP]; float ssp[NBMAX][HC]; };   // P zeroed before down_partial; ssp overwritten
+constexpr float PSC = 16777216.f;
+__device__ __forceinline__ void fx_add(long long* p, float v, float sc) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(p), (unsigned long long)__float2ll_rn(v * sc));
+}
 
 // grid NB (e.g. 96), block 272 = 4 groups of 68; a thread owns outputs 4t..4t+3.
 // blk/inject (optional): first apply the pending residual combine res_s[i] += blk[i] * inject_s on this block's rows
@@ -63,11 +70,11 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
     __syncthreads();
     for (int idx = threadIdx.x; idx < HC * NOP; idx += 272) {
         const int s = idx / NOP, o = idx % NOP;
-        if (o < NO) atomicAdd(&acc->P[s][o], red[0][s][o] + red[1][s][o] + red[2][s][o] + red[3][s][o]);
+        if (o < NO) fx_add(&acc->P[s][o], red[0][s][o] + red[1][s][o] + red[2][s][o] + red[3][s][o], PSC);
     }
     if (threadIdx.x < HC) {
         const int s = threadIdx.x;
-        atomicAdd(&acc->ss[s], ssr[0][s] + ssr[1][s] + ssr[2][s] + ssr[3][s]);
+        acc->ssp[b][s] = ssr[0][s] + ssr[1][s] + ssr[2][s] + ssr[3][s];
     }
 }
 
@@ -77,17 +84,26 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
 __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                               const Acc* __restrict__ acc, const float* __restrict__ res,
                                               const float* __restrict__ gam, float* __restrict__ mixed,
-                                              float* __restrict__ inject, Acc* zero_next = nullptr) {
+                                              float* __restrict__ inject, Acc* zero_next = nullptr, int nbd = 96) {
     __shared__ float lo[LR];
     __shared__ float rinv[HC];
-    if (threadIdx.x < HC) rinv[threadIdx.x] = rsqrtf(acc->ss[threadIdx.x] / NE + EPS);
+    if (threadIdx.x < 32) {   // wave 0: lane-strided partial sums, then a fixed xor tree (deterministic)
+        const int lane = threadIdx.x;
+#pragma unroll
+        for (int st = 0; st < HC; ++st) {
+            float ss = 0.f;
+            for (int i = lane; i < nbd; i += 32) ss += acc->ssp[i][st];
+            for (int o = 16; o; o >>= 1) ss += __shfl_xor(ss, o, 32);
+            if (lane == 0) rinv[st] = rsqrtf(ss / NE + EPS);
+        }
+    }
     if (zero_next && blockIdx.x == gridDim.x - 1)   // the next mix's accumulator (not read by anyone now)
-        for (int i = threadIdx.x; i < (int)(sizeof(Acc) / 4); i += blockDim.x) reinterpret_cast<float*>(zero_next)[i] = 0.f;
+        for (int i = threadIdx.x; i < HC * NOP * 2; i += blockDim.x) reinterpret_cast<int*>(zero_next->P)[i] = 0;
     __syncthreads();
     for (int o = threadIdx.x; o < NO; o += 256) {
         float v = 0.f;
 #pragma unroll
-        for (int s = 0; s < HC; ++s) v += acc->P[s][o] * rinv[s];
+        for (int s = 0; s < HC; ++s) v += (float)acc->P[s][o] * (1.f / PSC) * rinv[s];
         v *= 1.f / HC;
         if (o < LR) lo[o] = v / (1.f + __expf(-v));
         else if (blockIdx.x == 0) inject[o - LR] = 2.f / (1.f + __expf(-v));

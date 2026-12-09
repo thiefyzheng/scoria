@@ -106,10 +106,12 @@ The night's progression at short context, each step A/B-checked and exact agains
 - **No prefill.** Prompts are fed one token per step at decode speed, so 128K tokens takes about 14 minutes. A
   batched prefill (GEMM kernels) is the biggest functional gap.
 - **No MTP drafting yet.** The MTP tensors are in the pack but not uploaded or used.
-- **Not deterministic.** The hc down-projection uses float atomics, so the summation order varies. About 1 in 12
-  runs flipped a near-tie router choice at one position (KLD 0.012 there). Greedy generations of graph and non-graph
-  runs diverge after about 50 tokens. Making it deterministic is cheap: fixed-point atomics or a
-  last-block-reduces pass.
+- **Determinism (fixed at about 06:10).** The engine is now bit-deterministic. hc projection partials go through
+  64-bit fixed-point atomics, sum-of-squares partials get one slot per block with a fixed-order reduction, and QSA
+  top-k compaction uses a block scan instead of atomic slots. Greedy generations are byte-identical across runs and
+  across graph/non-graph, at a cost of about 0.6% (168 vs 169 tok/s).
+  - The reference prompt has a router near-tie at position 4. Arithmetic differences at the 1e-6 level can pick the
+    other expert there, which costs 0.012 KLD at that one position. That is a tie-flip, not a bug.
 - **int8 KV costs about 0.003 KLD** (with an fp16 scale per 32 dims). Per-token scales were 0.013 because of outlier
   channels. The default is therefore fp16 KV up to 128K and int8 above; `--kv 8|16` forces either.
 - **The runner is ids-only.** There is no tokenizer, chat template, sampling or server in C++ yet. Greedy decoding
@@ -125,7 +127,7 @@ The night's progression at short context, each step A/B-checked and exact agains
    left.
 3. **Packed q5g64 / q6 formats** in the converter and kernels, then the 128K recipe above.
 4. **Prefill path** for long prompts.
-5. **Deterministic hc reduction.** Then the persistent megakernel, if graph node overhead still matters after MTP.
+5. **Persistent megakernel**, if graph node overhead still matters after MTP.
 
 ## Repo pointers
 

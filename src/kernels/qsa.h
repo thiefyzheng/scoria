@@ -230,7 +230,7 @@ __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ s
     }
     __shared__ uint32_t wh[32][256];
     __shared__ uint32_t tot[256];
-    __shared__ uint32_t s_prefix, s_want, cnt_gt, cnt_eq;
+    __shared__ uint32_t s_prefix, s_want;
     uint32_t key[KPT];
 #pragma unroll
     for (int i = 0; i < KPT; ++i) {
@@ -276,18 +276,32 @@ __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ s
         mask |= 255u << shift;
         __syncthreads();
     }
-    if (t == 0) { cnt_gt = 0; cnt_eq = 0; }
+    // deterministic compaction: exclusive block scan of per-thread counts (keys > threshold, keys == threshold);
+    // order is (thread, slot) — fixed, so attention sums in the same order every run
+    uint32_t ngt = 0, neq = 0;
+#pragma unroll
+    for (int i = 0; i < KPT; ++i)
+        if (t + i * 1024 < ng) { ngt += key[i] > prefix; neq += key[i] == prefix; }
+    uint32_t pack = (ngt << 16) | neq, incl = pack;   // both counts < 65536
+    const int lane = t & 31;
+    for (int o = 1; o < 32; o <<= 1) { const uint32_t u = __shfl_up(incl, o, 32); if (lane >= o) incl += u; }
+    if (lane == 31) tot[wv] = incl;
     __syncthreads();
+    if (t < 32) {
+        uint32_t v = tot[t];
+        for (int o = 1; o < 32; o <<= 1) { const uint32_t u = __shfl_up(v, o, 32); if (t >= o) v += u; }
+        tot[t] = v;   // inclusive over waves
+    }
+    __syncthreads();
+    const uint32_t excl = incl - pack + (wv ? tot[wv - 1] : 0u);
+    uint32_t pg = excl >> 16, pe = excl & 0xffff;
     const uint32_t n_gt = BUDGET_G - want;
 #pragma unroll
     for (int i = 0; i < KPT; ++i) {
         const int g = t + i * 1024;
         if (g >= ng) continue;
-        if (key[i] > prefix) sel_groups[atomicAdd(&cnt_gt, 1u)] = g;
-        else if (key[i] == prefix) {
-            const uint32_t e = atomicAdd(&cnt_eq, 1u);
-            if (e < want) sel_groups[n_gt + e] = g;
-        }
+        if (key[i] > prefix) sel_groups[pg++] = g;
+        else if (key[i] == prefix) { if (pe < want) sel_groups[n_gt + pe] = g; ++pe; }
     }
     if (t == 0) *nsel = BUDGET_G;
 }
