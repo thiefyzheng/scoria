@@ -166,3 +166,16 @@ PyTorch worker using the checkpoint's own vision module; image embeddings (≤ 1
    `device="cuda"`; well under a second per image, encodes concurrently with XTX decode.
 
 Freeing 0.9 GB of XTX VRAM is worth ~60K tokens of context or ~+0.2 bpw on experts at 256K.
+
+## Host-RAM residency (no per-token cost)
+
+- Token embedding (248320 × 2048, ~0.5 GB int8 / 1 GB BF16): CPU gathers one row per token and uploads it with
+  the PLE rows (~4 KB/token; ~64 MB per 16K-token prefill, ~10 ms).
+- PLE n-gram table (Q8_0, 21.8 GB), vision tower (above).
+- Inactive conversation state (KV + GDN states of other sessions, saved prompt prefixes): kept in RAM, copied back
+  on resume.
+- Never loaded: anything text decoding does not use (vision merger, video helpers).
+- Stays on the GPU despite being small: PLE key/value projections (42 MB; input depends on the just-sampled token,
+  a CPU hop would add ~1 ms/step), MTP routed experts (per-draft-step round trip).
+- Future lever for 512K–1M context, not free: KV in pinned host RAM with a GPU cache of selected QSA blocks
+  (~20 MB/token of selected cells at 256K; indexer keys must stay resident since they are scanned in full).
