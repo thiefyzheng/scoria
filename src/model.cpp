@@ -235,6 +235,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
     route_cnt_ = dalloc<int>(1);
+    gdn_ssq_ = dalloc<float>(gdn::NV * 4);
+    gdn_cnt_ = dalloc<int>(gdn::NV);
     if (prof_) {
         use_graph_ = false;
         HIPCHECK(hipHostMalloc((void**)&pflag_, 64, hipHostMallocCoherent));
@@ -267,6 +269,32 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
 
 Model::~Model() {
     for (auto* w : L_) delete w;  // device buffers are released with the process (prototype)
+}
+
+// GDN input projections in one launch: blocks [0, nq) the fused qkv|z i8 GEMV (K = 2048, 2 rows per wave),
+// blocks after that the 64 bf16 rows of a|b (a wave per row).
+__global__ void __launch_bounds__(256) gdn_in(const int8_t* __restrict__ W, const __half* __restrict__ S, int N,
+                                              const uint16_t* __restrict__ Wab, const float* __restrict__ x,
+                                              float* __restrict__ y, float* __restrict__ ab) {
+    const int nq = (N + 15) / 16, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if ((int)blockIdx.x < nq) { gemv::i8k_rows<2048, 2>(W, S, x, y, N, (blockIdx.x * 8 + wave) * 2); return; }
+    const int row = (blockIdx.x - nq) * 8 + wave;
+    if (row >= 2 * gdn::NV) return;
+    const uint16_t* w = Wab + (size_t)row * hc::NE;
+    uint4 v[hc::NE / 256];
+#pragma unroll
+    for (int i = 0; i < hc::NE / 256; ++i) v[i] = *reinterpret_cast<const uint4*>(w + i * 256 + lane * 8);
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < hc::NE / 256; ++i) {
+        const int k = i * 256 + lane * 8;
+        const uint32_t u[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            a += __uint_as_float(u[j] << 16) * x[k + 2 * j] + __uint_as_float(u[j] & 0xffff0000u) * x[k + 2 * j + 1];
+    }
+    for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+    if (lane == 0) ab[row] = a;
 }
 
 __global__ void fill_rand(__half* p, size_t n, uint32_t seed) {
@@ -472,15 +500,13 @@ void Model::enqueue(int parity) {
         if (w->gdn) {
             float *qkv = tmp_, *z = tmp_ + gdn::CONV, *ab = tmp2_ + 8192, *core = tmp2_, *o = tmp2_ + 4096;
             if (z != qkv + w->qkv.N) throw std::runtime_error("qkv|z scratch not adjacent");
-            if (!skip("qkvz")) gemv(w->qkvz, mixed_, qkv);
-            mark("gdn qkvz gemv");
-            if (!skip("ab")) gemv::bf16<<<8, 256, 0, st_>>>(w->pa, mixed_, ab, 2 * gdn::NV, hc::NE);   // a|b back-to-back
-            mark("gdn a|b bf16");
-            if (!skip("gdncore")) gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[parity],
-                                                         w->conv[parity ^ 1], w->rec, w->A_log, w->dt_bias, core);
-                                                         mark("gdn core");
-            if (!skip("normgate")) gdn::gdn_norm_gate<<<gdn::NV, 128, 0, st_>>>(core, z, w->norm_w, o);
-            mark("gdn norm_gate");
+            gdn_in<<<(w->qkvz.N + 15) / 16 + 2 * gdn::NV / 8, 256, 0, st_>>>(w->qkvz.codes, w->qkvz.scales, w->qkvz.N,
+                                                                              w->pa, mixed_, qkv, ab);
+            mark("gdn in (qkvz + a|b)");
+            gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[parity], w->conv[parity ^ 1],
+                                                         w->rec, w->A_log, w->dt_bias, core, z, w->norm_w, o,
+                                                         gdn_ssq_, gdn_cnt_);
+            mark("gdn core+norm_gate");
             if (!skip("gdnout")) gemv(w->out, o, blk_);
             mark("gdn out gemv");
         } else {

@@ -23,11 +23,16 @@ __device__ __forceinline__ float conv_step(const float* __restrict__ st, const f
     return silu(w[0] * st[0] + w[1] * st[1] + w[2] * st[2] + w[3] * x);
 }
 
+// Fused tail (when y != nullptr): each quarter stores its partial sum of squares in ssq[vh][qtr]; the last of the
+// head's 4 blocks to finish (cnt[vh], left at zero again) applies gdn_norm_gate to the whole head in fixed order.
 __global__ void __launch_bounds__(256) gdn_core(const float* __restrict__ qkv, const float* __restrict__ a_in,
                                                 const float* __restrict__ b_in, const float* __restrict__ conv_w,
                                                 const float* __restrict__ conv_in, float* __restrict__ conv_out,
                                                 float* __restrict__ rec, const float* __restrict__ A_log,
-                                                const float* __restrict__ dt_bias, float* __restrict__ o) {
+                                                const float* __restrict__ dt_bias, float* __restrict__ o,
+                                                const float* __restrict__ z = nullptr, const float* __restrict__ nw = nullptr,
+                                                float* __restrict__ y = nullptr, float* __restrict__ ssq = nullptr,
+                                                int* __restrict__ cnt = nullptr) {
     __shared__ float qs[D], ks[D], vs[32], red[8];
     __shared__ float gb[2];
     const int vh = blockIdx.x >> 2, qtr = blockIdx.x & 3, kh = vh >> 1, t = threadIdx.x;
@@ -90,6 +95,35 @@ __global__ void __launch_bounds__(256) gdn_core(const float* __restrict__ qkv, c
 #pragma unroll
     for (int i = 0; i < 4; ++i) sp[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
     if (part == 0) o[vh * D + dv] = out;
+    if (!y) return;
+    __syncthreads();   // red[] is reused below; every wave has read the l2-norm sums by now
+    // partial sum of squares of this quarter's 32 outputs (lane part==0 of each 8-thread column group)
+    {
+        float q = part == 0 ? out * out : 0.f;
+        for (int off = 16; off; off >>= 1) q += __shfl_xor(q, off, 32);
+        if ((t & 31) == 0) red[t >> 5] = q;
+    }
+    __syncthreads();
+    __shared__ int last;
+    if (t == 0) {
+        float q = 0.f;
+        for (int i = 0; i < 8; ++i) q += red[i];
+        ssq[vh * 4 + qtr] = q;
+        __threadfence();
+        last = atomicAdd(&cnt[vh], 1) == 3;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (t < D) {
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ss += __hip_atomic_load(&ssq[vh * 4 + i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float r = rsqrtf(ss / D + 1e-6f);
+        const float v = __hip_atomic_load(&o[vh * D + t], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        y[vh * D + t] = v * r * nw[t] / (1.f + __expf(-z[vh * D + t]));
+    }
+    if (t == 0) cnt[vh] = 0;
 }
 
 __global__ void __launch_bounds__(128) gdn_norm_gate(const float* __restrict__ o, const float* __restrict__ z,

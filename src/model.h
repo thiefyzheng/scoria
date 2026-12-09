@@ -76,6 +76,8 @@ private:
     bool has_ple_ = false;
     bool moe_old_ = false;
     int* route_cnt_ = nullptr;
+    float* gdn_ssq_ = nullptr;
+    int* gdn_cnt_ = nullptr;
     // profiling
     bool prof_ = false;
     std::vector<hipEvent_t> pev_;
