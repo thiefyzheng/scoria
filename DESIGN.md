@@ -220,3 +220,10 @@ run tells whether this is a sensitivity floor or a real int8 cost (results in MO
 
 Either way, llama.cpp KLDs measured against a Q8_0 reference understate the distance to BF16 by roughly the dense
 int8 term.
+
+**Control (multiplicative Gaussian noise on all dense weights, same 254 positions).** Noise at 0.1% gives KLD
+0.0062, 0.3% gives 0.0118, and 0.75% (int8's weight error) gives 0.0127. Int8 dense (0.0136–0.018) therefore sits
+at the model's sensitivity floor: any perturbation, however small, pushes this text to ~0.006–0.013 KLD. Dense
+int8 is effectively free relative to that floor. The quality budget goes to the routed experts, which are 6× above
+the floor at q4 RTN. Compare formats on a larger sample against this floor, not against zero.
+(fp16 rounding is not a usable control: BF16 → FP16 is exact for these weights.)
