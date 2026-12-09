@@ -330,15 +330,16 @@ __device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* u
 // grid 8M * (F/4) + SH_BLOCKS, block 128. Block (u, bx) streams expert uq[u]'s gate and up rows bx*4 + wave once and
 // applies them to every token that routed to it (h[t][slot]). Blocks past the union exit. The shared-expert blocks
 // run the M-token i8 GEMV (sgu + t * ss).
-template <int M, bool UP5 = false, int R = 1, bool SPLIT_SH = false>
-__global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
+template <int M, bool UP5 = false, int R = 1, bool SPLIT_SH = false, int WPB = 4>
+__global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
                                                 int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
                                                 const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
     // R rows per wave (the per-row arithmetic does not depend on R: bit-identical to gateup for every R)
-    constexpr int RB = F / (4 * R), GB = 8 * M * RB;
+    constexpr int RB = F / (WPB * R), GB = 8 * M * RB;
     if constexpr (SPLIT_SH) {
         (void)shc; (void)shs; (void)sgu; (void)ss;
     } else if (blockIdx.x >= GB) {
+        if (threadIdx.x >= 128) return;   // the shared expert's GEMV runs on 4 waves
         const int b = blockIdx.x - GB;
         gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
         return;
@@ -347,7 +348,7 @@ __global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restr
     expert_union<M>(ids, uq, &nu, flag, sid);
     const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
     if (u >= nu) return;
-    const int lane = threadIdx.x & 31, e = uq[u], row0 = (bx * 4 + (threadIdx.x >> 5)) * R;
+    const int lane = threadIdx.x & 31, e = uq[u], row0 = (bx * WPB + (threadIdx.x >> 5)) * R;
     v4i_t cg[R][2], cu[R][2];
     __half2 sg[R], su[R];
     uint32_t hu[R][2];
@@ -379,7 +380,7 @@ __global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restr
         for (int k = 0; k < 8; ++k) if (sid[8 * t + k] == e) slot = k;
         if (slot < 0) continue;   // uniform over the block
         __syncthreads();          // the previous token's pairs are no longer read
-        {
+        if (threadIdx.x < 128) {
             const int i = threadIdx.x, half = i >> 6, l = (i >> 1) & 31, p = i & 1;
             const float4* xp = reinterpret_cast<const float4*>(x + (size_t)t * xs + half * (H / 2) + l * 32);
 #pragma unroll
