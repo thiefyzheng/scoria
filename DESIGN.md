@@ -227,3 +227,19 @@ at the model's sensitivity floor: any perturbation, however small, pushes this t
 int8 is effectively free relative to that floor. The quality budget goes to the routed experts, which are 6× above
 the floor at q4 RTN. Compare formats on a larger sample against this floor, not against zero.
 (fp16 rounding is not a usable control: BF16 → FP16 is exact for these weights.)
+
+**Routed-expert formats** (dense BF16, same 254 wiki positions; the sensitivity floor is ~0.006–0.013):
+
+| experts | bpw | KLD | top-1 |
+|---|---:|---:|---:|
+| q4g32 RTN | 4.5 | 0.080 | 90.2% |
+| q4g32s (scale search, plain MSE) | 4.5 | 0.081 | 87.4% |
+| q4g32a (asymmetric, f16 min) | 5.0 | 0.065 | 89.4% |
+| q4g16 | 5.0 | 0.058 | 92.1% |
+| gate/up q4g32a + down q5g32 | 5.17 | 0.047 | 91.3% |
+| q5g32 | 5.5 | 0.029 | 96.5% |
+| q5g32a | 6.0 | 0.029 | 92.5% |
+
+Five bits is the step that matters. The 5.5 bpw of q5g32 does not fit the 128K VRAM budget (~5.1 bpw), so the next
+candidates are q5 with larger groups (q5g64 at 5.25 bpw, q5g128 at 5.125) and error-feedback (GPTQ-style) rounding
+on q4.

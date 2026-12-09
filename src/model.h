@@ -35,6 +35,7 @@ private:
     const float* f32(const std::string& name) const;
     const void* raw(const std::string& name) const;
     void ple_embed(int pos);
+    void enqueue(int parity);   // the whole decode step on st_ (graph-capturable)
 
     Pack pack_;
     ModelOptions opt_;
@@ -64,6 +65,11 @@ private:
     // final mixer (padded copy of the down matrix to the 272-wide layout)
     int8_t* fin_codes_ = nullptr;
     __half* fin_scales_ = nullptr;
+    float *emb_pin_ = nullptr, *ple_pin_ = nullptr, *ple_dev_ = nullptr;   // pinned host staging, read by the graph's first copies
+    int *pos_pin_ = nullptr, *out_pin_ = nullptr, *pos_d_ = nullptr;
+    bool use_graph_ = true;
+    hipGraphExec_t graph_[2] = {nullptr, nullptr};
+    bool has_ple_ = false;
     std::vector<float> logits_h_;
     bool logits_valid_ = false;
 };

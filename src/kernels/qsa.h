@@ -63,9 +63,10 @@ __device__ __forceinline__ float norm_rope(float x, const float* w, int pos, con
 
 // grid 20, block 256: blocks 0-15 q heads (norm + rope; gate copied), 16-17 k heads (-> K cache), 18-19 v heads.
 __global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const float* __restrict__ kp,
-                                            const float* __restrict__ vp, Params P, Cache C, int pos,
+                                            const float* __restrict__ vp, Params P, Cache C, const int* __restrict__ pos_p,
                                             float* __restrict__ qf, float* __restrict__ gate) {
     __shared__ float buf[HD], red[8];
+    const int pos = *pos_p;
     const int b = blockIdx.x, t = threadIdx.x;
     if (b < NH) {
         const float y = norm_rope(qp[b * 2 * HD + t], P.q_norm, pos, P.inv_freq, buf, red);
@@ -83,9 +84,10 @@ __global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const 
 
 // indexer q heads (blocks 0-3) and the indexer key (block 4: tail append, compress on group completion).
 // grid 5, block 128.
-__global__ void __launch_bounds__(128) prep_index(const float* __restrict__ ip, Params P, Cache C, int pos,
-                                                  float* __restrict__ iq) {
+__global__ void __launch_bounds__(128) prep_index(const float* __restrict__ ip, Params P, Cache C,
+                                                  const int* __restrict__ pos_p, float* __restrict__ iq) {
     __shared__ float buf[ID], red[4];
+    const int pos = *pos_p;
     const int b = blockIdx.x, t = threadIdx.x;
     if (b < IH) {
         iq[b * ID + t] = norm_rope(ip[b * ID + t], P.iq_norm, pos, P.inv_freq, buf, red);
@@ -106,7 +108,8 @@ __global__ void __launch_bounds__(128) prep_index(const float* __restrict__ ip, 
 
 // score[g] = sum_h relu(iq_h . Ik[g]) / sqrt(128), g < ng. One wave per group, 8 waves per block.
 __global__ void __launch_bounds__(256) index_scores(const float* __restrict__ iq, const __half* __restrict__ Ik,
-                                                    int ng, float* __restrict__ score) {
+                                                    const int* __restrict__ pos_p, float* __restrict__ score) {
+    const int ng = (*pos_p + 1) / GS;   // launch with enough blocks for the max context; extra blocks exit
     const int lane = threadIdx.x & 31;
     const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (g >= ng) return;
@@ -131,8 +134,9 @@ __device__ __forceinline__ uint32_t fkey(float f) {
 
 // Top-BUDGET_G groups by score (any order), one block of 1024 threads, 4 radix passes of 8 bits.
 // sel_groups gets min(ng, 512) group ids; *nsel the count.
-__global__ void __launch_bounds__(1024) select_topk(const float* __restrict__ score, int ng,
+__global__ void __launch_bounds__(1024) select_topk(const float* __restrict__ score, const int* __restrict__ pos_p,
                                                     int* __restrict__ sel_groups, int* __restrict__ nsel) {
+    const int ng = (*pos_p + 1) / GS;
     __shared__ uint32_t hist[256];
     __shared__ uint32_t prefix, want, cnt_gt, cnt_eq;
     const int t = threadIdx.x;
@@ -187,8 +191,9 @@ __global__ void __launch_bounds__(1024) select_topk(const float* __restrict__ sc
 // Partial results: m[S][NH], l[S][NH], acc[S][NH][256].
 __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf, Cache C,
                                                     const int* __restrict__ sel_groups, const int* __restrict__ nsel,
-                                                    int ng, int pos, float* __restrict__ pm, float* __restrict__ pl,
-                                                    float* __restrict__ pacc) {
+                                                    const int* __restrict__ pos_p, float* __restrict__ pm,
+                                                    float* __restrict__ pl, float* __restrict__ pacc) {
+    const int pos = *pos_p, ng = (pos + 1) / GS;
     constexpr int QH = NH / NKV;  // 8
     __shared__ float sm[8][QH], sl[8][QH];
     __shared__ float sacc[QH][HD];

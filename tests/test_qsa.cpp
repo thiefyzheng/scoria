@@ -62,7 +62,8 @@ int main(int argc, char** argv) {
     CK(hipMalloc(&C.Ik, (size_t)(T / GS + 1) * ID * 2)); CK(hipMalloc(&C.tail, GS * ID * 4));
     float *dq = dev(q), *dk = dev(k), *dv = dev(v), *dix = dev(ix);
     float *qf, *gate, *iq, *score, *pm, *pl, *pacc, *out;
-    int *selg, *nsel;
+    int *selg, *nsel, *dpos;
+    CK(hipMalloc(&dpos, 4));
     constexpr int S = 16;
     CK(hipMalloc(&qf, NH * HD * 4)); CK(hipMalloc(&gate, NH * HD * 4)); CK(hipMalloc(&iq, IH * ID * 4));
     CK(hipMalloc(&score, (T / GS + 1) * 4)); CK(hipMalloc(&selg, BUDGET_G * 4)); CK(hipMalloc(&nsel, 4));
@@ -73,12 +74,13 @@ int main(int argc, char** argv) {
     double sel_overlap = 0;
     for (int p = 0; p < T; ++p) {
         const int ng = (p + 1) / GS;
-        prep<<<NH + 2 * NKV, 256>>>(dq + (size_t)p * QPROJ, dk + (size_t)p * NKV * HD, dv + (size_t)p * NKV * HD, P, C, p,
+        CK(hipMemcpy(dpos, &p, 4, hipMemcpyHostToDevice));
+        prep<<<NH + 2 * NKV, 256>>>(dq + (size_t)p * QPROJ, dk + (size_t)p * NKV * HD, dv + (size_t)p * NKV * HD, P, C, dpos,
                                     qf, gate);
-        prep_index<<<IH + 1, ID>>>(dix + (size_t)p * (IH + 1) * ID, P, C, p, iq);
-        if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, ng, score);
-        select_topk<<<1, 1024>>>(score, ng, selg, nsel);
-        attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, ng, p, pm, pl, pacc);
+        prep_index<<<IH + 1, ID>>>(dix + (size_t)p * (IH + 1) * ID, P, C, dpos, iq);
+        if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, dpos, score);
+        select_topk<<<1, 1024>>>(score, dpos, selg, nsel);
+        attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
         attn_combine<<<NH, 256>>>(pm, pl, pacc, S, gate, out + (size_t)p * NH * HD);
         if (ng > BUDGET_G && p % 25 == 0) {
             std::vector<int> g(BUDGET_G);
@@ -121,9 +123,9 @@ int main(int argc, char** argv) {
     const int p = T - 1, ng = (p + 1) / GS;
     CK(hipEventRecord(a));
     for (int it = 0; it < 100; ++it) {
-        if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, ng, score);
-        select_topk<<<1, 1024>>>(score, ng, selg, nsel);
-        attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, ng, p, pm, pl, pacc);
+        if (ng > 0) index_scores<<<(ng + 7) / 8, 256>>>(iq, C.Ik, dpos, score);
+        select_topk<<<1, 1024>>>(score, dpos, selg, nsel);
+        attn_partial<<<dim3(NKV, S), 256>>>(qf, C, selg, nsel, dpos, pm, pl, pacc);
         attn_combine<<<NH, 256>>>(pm, pl, pacc, S, gate, out);
     }
     CK(hipEventRecord(b)); CK(hipEventSynchronize(b));

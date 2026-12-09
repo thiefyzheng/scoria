@@ -1,6 +1,7 @@
 #include "model.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -51,7 +52,6 @@ struct Model::LayerW {
     const uint16_t *pa, *pb;
     const float *conv_w, *A_log, *dt_bias, *norm_w;
     float *conv[2], *rec;
-    int parity = 0;
     // qsa
     Mat q, k, v, o, idx;
     qsa::Params qp;
@@ -192,6 +192,14 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     logits_d_ = dalloc<float>(vocab_);
     hc_acc_ = dalloc<hc::Acc>(1);
     HIPCHECK(hipHostMalloc(&emb_h_, hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&emb_pin_, hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&ple_pin_, hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&pos_pin_, 4));
+    HIPCHECK(hipHostMalloc(&out_pin_, 4));
+    pos_d_ = dalloc<int>(1);
+    ple_dev_ = dalloc<float>(hc::NE);
+    if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
+    for (auto* w : L_) has_ple_ |= w->ple;
     emb_d_ = dalloc<float>(hc::NE);
     ple_key_ = dalloc<float>(hc::HD);
     ple_val_ = dalloc<float>(hc::NE);
@@ -226,7 +234,6 @@ void Model::reset() {
             HIPCHECK(hipMemset(w->conv[0], 0, gdn::CONV * 3 * 4));
             HIPCHECK(hipMemset(w->conv[1], 0, gdn::CONV * 3 * 4));
             HIPCHECK(hipMemset(w->rec, 0, (size_t)gdn::NV * gdn::D * gdn::D * 4));
-            w->parity = 0;
         }
     HIPCHECK(hipMemset(ple_state_, 0, (size_t)hc::HD * ple::ST * 4));
     tokens_.clear();
@@ -257,10 +264,9 @@ void Model::ple_embed(int pos) {
             std::memcpy(&dh, r + b * 34, 2);
             const float d = (float)*reinterpret_cast<const _Float16*>(&dh);
             const int8_t* q = reinterpret_cast<const int8_t*>(r + b * 34 + 2);
-            for (int j = 0; j < 32; ++j) emb_h_[h * D + b * 32 + j] = d * q[j];
+            for (int j = 0; j < 32; ++j) ple_pin_[h * D + b * 32 + j] = d * q[j];
         }
     }
-    HIPCHECK(hipMemcpyAsync(emb_d_, emb_h_, hc::NE * 4, hipMemcpyHostToDevice, st_));
 }
 
 int Model::step(int token, int pos) {
@@ -268,8 +274,33 @@ int Model::step(int token, int pos) {
     if (pos >= opt_.max_ctx) throw std::runtime_error("context full");
     tokens_.push_back(token);
     logits_valid_ = false;
+    // host staging: token embedding (bf16 row -> f32), PLE n-gram rows, position
+    const uint16_t* e = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host + (size_t)token * hc::NE;
+    for (int i = 0; i < hc::NE; ++i) { uint32_t u = (uint32_t)e[i] << 16; std::memcpy(&emb_pin_[i], &u, 4); }
+    if (has_ple_) ple_embed(pos);
+    *pos_pin_ = pos;
+    const int parity = pos & 1;
+    if (use_graph_) {
+        if (!graph_[parity]) {
+            hipGraph_t g;
+            HIPCHECK(hipStreamBeginCapture(st_, hipStreamCaptureModeGlobal));
+            enqueue(parity);
+            HIPCHECK(hipStreamEndCapture(st_, &g));
+            HIPCHECK(hipGraphInstantiate(&graph_[parity], g, nullptr, nullptr, 0));
+            HIPCHECK(hipGraphDestroy(g));
+        }
+        HIPCHECK(hipGraphLaunch(graph_[parity], st_));
+    } else {
+        enqueue(parity);
+    }
+    HIPCHECK(hipStreamSynchronize(st_));
+    return *out_pin_;
+}
+
+void Model::enqueue(int parity) {
     auto* acc = static_cast<hc::Acc*>(hc_acc_);
     constexpr int NB = 96;
+    const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
         HIPCHECK(hipMemsetAsync(acc, 0, sizeof(hc::Acc), st_));
         hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, acc);
@@ -277,20 +308,15 @@ int Model::step(int token, int pos) {
     };
     auto combine = [&]() { hc::combine<<<hc::HD / 256, 256, 0, st_>>>(res_, blk_, inject_); };
 
-    // token embedding (host bf16 row), broadcast to the 4 streams
-    {
-        const uint16_t* e = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host + (size_t)token * hc::NE;
-        for (int i = 0; i < hc::NE; ++i) { uint32_t u = (uint32_t)e[i] << 16; std::memcpy(&emb_h_[i], &u, 4); }
-        HIPCHECK(hipMemcpyAsync(emb_d_, emb_h_, hc::NE * 4, hipMemcpyHostToDevice, st_));
-        bcast4<<<hc::HD / 256, 256, 0, st_>>>(emb_d_, res_);
-        HIPCHECK(hipStreamSynchronize(st_));  // emb_h_ is reused by the PLE gather
-    }
+    HIPCHECK(hipMemcpyAsync(pos_d_, pos_pin_, 4, hipMemcpyHostToDevice, st_));
+    HIPCHECK(hipMemcpyAsync(emb_d_, emb_pin_, hc::NE * 4, hipMemcpyHostToDevice, st_));
+    if (has_ple_) HIPCHECK(hipMemcpyAsync(ple_dev_, ple_pin_, hc::NE * 4, hipMemcpyHostToDevice, st_));
+    bcast4<<<hc::HD / 256, 256, 0, st_>>>(emb_d_, res_);
     for (int l = 0; l < n_layers_; ++l) {
         LayerW* w = L_[l];
         if (w->ple) {
-            ple_embed(pos);
-            gemv(w->pk, emb_d_, ple_key_);
-            gemv(w->pv, emb_d_, ple_val_);
+            gemv(w->pk, ple_dev_, ple_key_);
+            gemv(w->pv, ple_dev_, ple_val_);
             ple::mix<<<ple::HC, 1024, 0, st_>>>(ple_key_, ple_val_, res_, w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
         }
         hc_mix(w->ad_c, w->ad_s, w->a_up, w->a_gam);
@@ -300,9 +326,8 @@ int Model::step(int token, int pos) {
             gemv(w->z, mixed_, z);
             gemv::bf16<<<4, 256, 0, st_>>>(w->pa, mixed_, ab, gdn::NV, hc::NE);
             gemv::bf16<<<4, 256, 0, st_>>>(w->pb, mixed_, ab + 32, gdn::NV, hc::NE);
-            gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[w->parity],
-                                                         w->conv[w->parity ^ 1], w->rec, w->A_log, w->dt_bias, core);
-            w->parity ^= 1;
+            gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[parity],
+                                                         w->conv[parity ^ 1], w->rec, w->A_log, w->dt_bias, core);
             gdn::gdn_norm_gate<<<gdn::NV, 128, 0, st_>>>(core, z, w->norm_w, o);
             gemv(w->out, o, blk_);
         } else {
@@ -311,12 +336,11 @@ int Model::step(int token, int pos) {
             gemv(w->k, mixed_, k);
             gemv(w->v, mixed_, v);
             gemv(w->idx, mixed_, ix);
-            const int ng = (pos + 1) / qsa::GS;
-            qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos, qf_, qgate_);
-            qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos, iq_);
-            if (ng > 0) qsa::index_scores<<<(ng + 7) / 8, 256, 0, st_>>>(iq_, w->qc.Ik, ng, score_);
-            qsa::select_topk<<<1, 1024, 0, st_>>>(score_, ng, selg_, nsel_);
-            qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, ng, pos, pm_, pl_, pacc_);
+            qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos_d_, qf_, qgate_);
+            qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_);
+            qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_);
+            qsa::select_topk<<<1, 1024, 0, st_>>>(score_, pos_d_, selg_, nsel_);
+            qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
             qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
             gemv(w->o, att, blk_);
         }
@@ -338,8 +362,7 @@ int Model::step(int token, int pos) {
         }
         combine();
     }
-    // final hyper-connection mixer (no inject) + head
-    {
+    {   // final hyper-connection mixer (no inject) + head
         HIPCHECK(hipMemsetAsync(acc, 0, sizeof(hc::Acc), st_));
         hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc);
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
@@ -347,10 +370,7 @@ int Model::step(int token, int pos) {
         gemv(mat("lm_head.weight"), mixed_, logits_d_);
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
     }
-    int am;
-    HIPCHECK(hipMemcpyAsync(&am, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
-    HIPCHECK(hipStreamSynchronize(st_));
-    return am;
+    HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
 }
 
 const std::vector<float>& Model::logits() {
