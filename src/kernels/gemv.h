@@ -55,13 +55,13 @@ __global__ void __launch_bounds__(256) i8g(const int8_t* __restrict__ W, const _
 // lane l taking bytes [16l, 16l+16) of each chunk. The chunk loop is fully unrolled so every weight load of the wave
 // is in flight at once (K/512 * RPW 16-byte loads per lane); x comes straight from global (L1/L2-resident) into
 // registers and is reused across the RPW rows. grid ceil(N / (WPB*RPW)), block 32*WPB.
-template <int K, int RPW, int WPB = 8, bool NT = true>
-__global__ void __launch_bounds__(32 * WPB) i8k(const int8_t* __restrict__ W, const __half* __restrict__ S,
-                                                const float* __restrict__ x, float* __restrict__ y, int N) {
+// device body: the wave computes rows [row0, row0+RPW) (callers fuse this into larger kernels)
+template <int K, int RPW, bool NT = true>
+__device__ __forceinline__ void i8k_rows(const int8_t* __restrict__ W, const __half* __restrict__ S,
+                                         const float* __restrict__ x, float* __restrict__ y, int N, int row0) {
     static_assert(K % 512 == 0 || K == 256, "K must be a multiple of 512 (or 256)");
     constexpr int NC = (K + 511) / 512, G = 64, NG = K / G;
     const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW;
     if (row0 >= N) return;
     float acc[RPW] = {};
 #pragma unroll
@@ -94,6 +94,12 @@ __global__ void __launch_bounds__(32 * WPB) i8k(const int8_t* __restrict__ W, co
         for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
         if (lane == 0 && row0 + r < N) y[row0 + r] = a;
     }
+}
+
+template <int K, int RPW, int WPB = 8, bool NT = true>
+__global__ void __launch_bounds__(32 * WPB) i8k(const int8_t* __restrict__ W, const __half* __restrict__ S,
+                                                const float* __restrict__ x, float* __restrict__ y, int N) {
+    i8k_rows<K, RPW, NT>(W, S, x, y, N, (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW);
 }
 
 // Small bf16 GEMV: y[n] = W[n] . x, wave per row, K % 256 == 0. grid ceil(N/8), block 256.

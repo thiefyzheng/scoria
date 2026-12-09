@@ -44,3 +44,7 @@ target_link_libraries(test_hc PRIVATE scoria_core)
 add_executable(scoria-run src/scoria_run.cpp)
 set_source_files_properties(src/scoria_run.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(scoria-run PRIVATE scoria_core)
+
+add_executable(graph_overhead bench/graph_overhead.hip)
+set_source_files_properties(bench/graph_overhead.hip PROPERTIES LANGUAGE HIP)
+target_link_libraries(graph_overhead PRIVATE hip::host)

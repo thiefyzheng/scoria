@@ -1,3 +1,4 @@
+#include <set>
 #include "pack.h"
 
 #include <hip/hip_runtime.h>
@@ -81,16 +82,32 @@ uint64_t Pack::bytes(const std::string& res) const {
     return n;
 }
 
-double Pack::upload(const std::function<bool(const Tensor&)>& want) {
+double Pack::upload(const std::function<bool(const Tensor&)>& want, const std::vector<std::vector<std::string>>& fuse) {
     auto t0 = std::chrono::steady_clock::now();
     constexpr uint64_t kAlign = 256;
     uint64_t total = 0;
-    std::vector<Part*> todo;
+    std::vector<Part*> todo, grouped;
+    std::set<const Part*> placed;
+    for (auto& g : fuse) {
+        for (auto& [pname, _] : t(g.front()).parts)
+            for (size_t i = 0; i < g.size(); ++i) {
+                Tensor& tt = tensors_.at(g[i]);
+                if (tt.res != "gpu" || (want && !want(tt))) throw std::runtime_error("fuse group member not uploaded: " + g[i]);
+                Part* p = &tt.parts.at(pname);
+                if (i + 1 < g.size() && p->bytes % kAlign) throw std::runtime_error("fuse: unaligned part in " + g[i]);
+                grouped.push_back(p);
+                placed.insert(p);
+            }
+    }
     for (auto& [_, t] : tensors_)
         if (t.res == "gpu" && (!want || want(t)))
-            for (auto& [__, p] : t.parts) { todo.push_back(&p); total += (p.bytes + kAlign - 1) / kAlign * kAlign; }
+            for (auto& [__, p] : t.parts) {
+                total += (p.bytes + kAlign - 1) / kAlign * kAlign;
+                if (!placed.count(&p)) todo.push_back(&p);
+            }
     // keep file order so the reads stream sequentially
     std::sort(todo.begin(), todo.end(), [](const Part* a, const Part* b) { return a->off < b->off; });
+    todo.insert(todo.begin(), grouped.begin(), grouped.end());
     HIPCHECK(hipMalloc(&dev_base_, total));
 
     constexpr size_t kStage = 64ull << 20;

@@ -38,7 +38,10 @@ public:
 
     // Copy every gpu-resident part into one device allocation (through pinned staging buffers).
     // Returns seconds taken. Part::dev is set for each part.
-    double upload(const std::function<bool(const Tensor&)>& want = nullptr);
+    // fuse: groups of tensor names whose parts are placed back-to-back (part by part: all codes, then all scales),
+    // so a group reads as one concatenated matrix. Every part but the last of a group must be 256-byte sized.
+    double upload(const std::function<bool(const Tensor&)>& want = nullptr,
+                  const std::vector<std::vector<std::string>>& fuse = {});
     void* device_base() const { return dev_base_; }
 
 private:

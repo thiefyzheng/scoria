@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,7 @@ private:
     struct LayerW;
     void gemv(const Mat& m, const float* x, float* y);
     Mat mat(const std::string& name) const;
+    Mat fmat(const std::vector<std::string>& names) const;   // fused upload group as one matrix
     const float* f32(const std::string& name) const;
     const void* raw(const std::string& name) const;
     void ple_embed(int pos);
@@ -71,13 +73,16 @@ private:
     bool use_graph_ = true;
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;
+    bool moe_old_ = false;
+    int* route_cnt_ = nullptr;
     // profiling
     bool prof_ = false;
     std::vector<hipEvent_t> pev_;
-    std::vector<int> pcat_;
+    std::vector<const char*> plab_;
     int pn_ = 0, psteps_ = 0;
-    double psum_[16] = {};
-    void mark(int cat);
+    std::map<std::string, double> psum_;
+    std::map<std::string, int> pcnt_;
+    void mark(const char* label);
     volatile int* pflag_ = nullptr;   // host-released gate so each profiled layer runs without launch gaps
     int pgate_ = 0;
     std::vector<float> logits_h_;

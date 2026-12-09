@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include "model.h"
 
@@ -10,6 +11,7 @@
 #include "kernels/gemv.h"
 #include "kernels/hc.h"
 #include "kernels/moe.h"
+#include "kernels/moe2.h"
 #include "kernels/ple.h"
 #include "kernels/qsa.h"
 #include "nlohmann/json.hpp"
@@ -49,19 +51,19 @@ struct Model::LayerW {
     Mat a_up, m_up;
     float *a_gam, *m_gam;
     // gdn
-    Mat qkv, z, out;
+    Mat qkv, z, out, qkvz;
     const uint16_t *pa, *pb;
     const float *conv_w, *A_log, *dt_bias, *norm_w;
     float *conv[2], *rec;
     // qsa
-    Mat q, k, v, o, idx;
+    Mat q, k, v, o, idx, qkvi;
     qsa::Params qp;
     qsa::Cache qc;
     // moe
     const uint16_t *router, *sgate;
     const uint8_t *gu_c, *dn_c;
     const __half *gu_s, *dn_s;
-    Mat sh_g, sh_u, sh_d;
+    Mat sh_g, sh_u, sh_d, sh_gu;
     // ple
     Mat pk, pv;
     const float *p_wk, *p_wq, *p_wc, *p_cw;
@@ -71,6 +73,16 @@ Model::Mat Model::mat(const std::string& name) const {
     const Tensor& t = pack_.t(name);
     if (t.enc != "i8g64") throw std::runtime_error(name + ": expected i8g64, got " + t.enc);
     return Mat{(const int8_t*)t.part("codes").dev, (const __half*)t.part("scales").dev, (int)t.shape[0], (int)t.shape[1]};
+}
+Model::Mat Model::fmat(const std::vector<std::string>& names) const {
+    Mat m = mat(names.front());
+    for (size_t i = 1; i < names.size(); ++i) {
+        const Mat n = mat(names[i]);
+        if (n.K != m.K || n.codes != m.codes + (size_t)m.N * m.K || n.scales != m.scales + (size_t)m.N * (m.K / 64))
+            throw std::runtime_error("fmat: not contiguous: " + names[i]);
+        m.N += n.N;
+    }
+    return m;
 }
 const float* Model::f32(const std::string& name) const {
     const Tensor& t = pack_.t(name);
@@ -85,7 +97,23 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     n_layers_ = cfg.at("num_hidden_layers");
     layer_types_ = cfg.at("layer_types").get<std::vector<std::string>>();
     eos_ = cfg.at("eos_token_id").is_array() ? cfg["eos_token_id"][0].get<int>() : cfg["eos_token_id"].get<int>();
-    upload_s_ = pack_.upload([](const Tensor& t) { return t.name.rfind("mtp.", 0) != 0; });
+    // projections whose outputs are adjacent in scratch run as one GEMV over back-to-back weights
+    std::vector<std::vector<std::string>> fuse;
+    for (int l = 0;; ++l) {
+        const std::string P = "layers." + std::to_string(l) + ".";
+        if (!pack_.has(P + "mlp.gate.weight")) break;
+        auto add = [&](std::vector<std::string> g) {
+            for (auto& n : g) n = P + n;
+            for (auto& n : g) if (!pack_.has(n)) return;
+            fuse.push_back(g);
+        };
+        add({"linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight"});
+        add({"linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight"});
+        add({"self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+             "self_attn.indexer.index_qk_proj.weight"});
+        add({"mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight"});
+    }
+    upload_s_ = pack_.upload([](const Tensor& t) { return t.name.rfind("mtp.", 0) != 0; }, fuse);
     HIPCHECK(hipStreamCreate(&st_));
 
     auto gam = [&](const std::string& n) {
@@ -112,9 +140,11 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             const std::string G = P + "linear_attn.";
             w->qkv = mat(G + "in_proj_qkv.weight");
             w->z = mat(G + "in_proj_z.weight");
+            w->qkvz = fmat({G + "in_proj_qkv.weight", G + "in_proj_z.weight"});
             w->out = mat(G + "out_proj.weight");
             w->pa = (const uint16_t*)raw(G + "in_proj_a.weight");
             w->pb = (const uint16_t*)raw(G + "in_proj_b.weight");
+            if (w->pb != w->pa + (size_t)gdn::NV * hc::NE) throw std::runtime_error("a|b not adjacent");
             w->conv_w = f32(G + "conv1d.weight");
             w->A_log = f32(G + "A_log");
             w->dt_bias = f32(G + "dt_bias");
@@ -129,6 +159,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             w->v = mat(A + "v_proj.weight");
             w->o = mat(A + "o_proj.weight");
             w->idx = mat(A + "indexer.index_qk_proj.weight");
+            w->qkvi = fmat({A + "q_proj.weight", A + "k_proj.weight", A + "v_proj.weight", A + "indexer.index_qk_proj.weight"});
             w->qp = qsa::Params{f32(A + "q_norm.weight"), f32(A + "k_norm.weight"), f32(A + "indexer.q_layernorm.weight"),
                                 f32(A + "indexer.k_layernorm.weight"), nullptr};
             w->qc.K = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
@@ -144,6 +175,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         w->dn_c = (const uint8_t*)dn.part("codes").dev; w->dn_s = (const __half*)dn.part("scales").dev;
         w->sh_g = mat(Mo + "shared_expert.gate_proj.weight");
         w->sh_u = mat(Mo + "shared_expert.up_proj.weight");
+        w->sh_gu = fmat({Mo + "shared_expert.gate_proj.weight", Mo + "shared_expert.up_proj.weight"});
         w->sh_d = mat(Mo + "shared_expert.down_proj.weight");
         if (pack_.has(P + "ple.key_proj.weight")) {
             w->ple = true;
@@ -201,6 +233,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     ple_dev_ = dalloc<float>(hc::NE);
     if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
+    if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
+    route_cnt_ = dalloc<int>(1);
     if (prof_) {
         use_graph_ = false;
         HIPCHECK(hipHostMalloc((void**)&pflag_, 64, hipHostMallocCoherent));
@@ -313,7 +347,8 @@ int Model::step(int token, int pos) {
     if (prof_ && pos >= 8) {   // skip warm-up / capture steps
         for (int i = 1; i < pn_; ++i) {
             float ms; HIPCHECK(hipEventElapsedTime(&ms, pev_[i - 1], pev_[i]));
-            if (pcat_[i] < 13) psum_[pcat_[i]] += ms;
+            psum_[plab_[i]] += ms;
+            pcnt_[plab_[i]] += 1;
         }
         ++psteps_;
     }
@@ -324,23 +359,23 @@ __global__ void spin_gate(volatile int* flag, int v) {
     if (threadIdx.x == 0) while (*flag < v) __builtin_amdgcn_s_sleep(2);
 }
 
-static const char* kCat[] = {"io/embed", "ple", "hc mix+combine", "gdn proj (qkv,z,a,b)", "gdn core+norm", "gdn out",
-                             "qsa proj (q,k,v,idx)", "qsa index+attn", "qsa out", "moe router", "moe experts",
-                             "shared expert", "final mix+head+argmax", "(gate wait)"};
-
-void Model::mark(int cat) {
+void Model::mark(const char* label) {
     if (!prof_) return;
-    if (pn_ >= (int)pev_.size()) { hipEvent_t e; HIPCHECK(hipEventCreate(&e)); pev_.push_back(e); pcat_.push_back(0); }
+    if (pn_ >= (int)pev_.size()) { hipEvent_t e; HIPCHECK(hipEventCreate(&e)); pev_.push_back(e); plab_.push_back(nullptr); }
     HIPCHECK(hipEventRecord(pev_[pn_], st_));
-    pcat_[pn_++] = cat;
+    plab_[pn_++] = label;
 }
 
 void Model::print_profile() const {
     if (!prof_ || !psteps_) return;
-    double tot = 0; for (int c = 0; c < 13; ++c) tot += psum_[c];
-    printf("profile over %d steps: %.3f ms/step (events-only timeline)\n", psteps_, tot / psteps_);
-    for (int c = 0; c < 13; ++c)
-        printf("  %-24s %8.1f us  %5.1f%%\n", kCat[c], 1000 * psum_[c] / psteps_, 100 * psum_[c] / tot);
+    double tot = 0;
+    std::vector<std::pair<double, std::string>> v;
+    for (auto& [k, t] : psum_) if (k[0] != '(') { tot += t; v.push_back({t, k}); }
+    std::sort(v.rbegin(), v.rend());
+    printf("profile over %d steps: %.3f ms/step of kernels (gaps excluded, ~1 us event cost per row-entry)\n", psteps_, tot / psteps_);
+    for (auto& [t, k] : v)
+        printf("  %-26s %8.1f us/step  %5.1f%%  (%d per step, %.1f us each)\n", k.c_str(), 1000 * t / psteps_, 100 * t / tot,
+               pcnt_.at(k) / psteps_, 1000 * t / pcnt_.at(k));
 }
 
 void Model::enqueue(int parity) {
@@ -350,22 +385,24 @@ void Model::enqueue(int parity) {
     const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
         HIPCHECK(hipMemsetAsync(acc, 0, sizeof(hc::Acc), st_));
+        mark("hc memset");
         hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, acc);
+        mark("hc down_partial");
         hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc, res_, g, mixed_, inject_);
+        mark("hc up_mix");
     };
-    auto combine = [&]() { hc::combine<<<hc::HD / 256, 256, 0, st_>>>(res_, blk_, inject_); };
+    auto combine = [&]() { hc::combine<<<hc::HD / 256, 256, 0, st_>>>(res_, blk_, inject_); mark("hc combine"); };
 
     HIPCHECK(hipMemcpyAsync(pos_d_, pos_pin_, 4, hipMemcpyHostToDevice, st_));
     HIPCHECK(hipMemcpyAsync(emb_d_, emb_pin_, hc::NE * 4, hipMemcpyHostToDevice, st_));
     if (has_ple_) HIPCHECK(hipMemcpyAsync(ple_dev_, ple_pin_, hc::NE * 4, hipMemcpyHostToDevice, st_));
-    mark(0);
+    mark("(start)");
     bcast4<<<hc::HD / 256, 256, 0, st_>>>(emb_d_, res_);
-    mark(0);
+    mark("io/embed");
     auto gate_open = [&]() { if (prof_) { std::atomic_thread_fence(std::memory_order_seq_cst); *pflag_ = pgate_; } };
     auto gate_close = [&]() {
         if (!prof_) return;
         spin_gate<<<1, 64, 0, st_>>>(pflag_, ++pgate_);
-        mark(13);
     };
     for (int l = 0; l < n_layers_; ++l) {
         gate_close();
@@ -374,73 +411,91 @@ void Model::enqueue(int parity) {
             gemv(w->pk, ple_dev_, ple_key_);
             gemv(w->pv, ple_dev_, ple_val_);
             ple::mix<<<ple::HC, 1024, 0, st_>>>(ple_key_, ple_val_, res_, w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
-            mark(1);
+            mark("ple");
         }
         hc_mix(w->ad_c, w->ad_s, w->a_up, w->a_gam);
-        mark(2);
         if (w->gdn) {
             float *qkv = tmp_, *z = tmp_ + gdn::CONV, *ab = tmp2_ + 8192, *core = tmp2_, *o = tmp2_ + 4096;
-            gemv(w->qkv, mixed_, qkv);
-            gemv(w->z, mixed_, z);
-            gemv::bf16<<<4, 256, 0, st_>>>(w->pa, mixed_, ab, gdn::NV, hc::NE);
-            gemv::bf16<<<4, 256, 0, st_>>>(w->pb, mixed_, ab + 32, gdn::NV, hc::NE);
-            mark(3);
+            if (z != qkv + w->qkv.N) throw std::runtime_error("qkv|z scratch not adjacent");
+            gemv(w->qkvz, mixed_, qkv);
+            mark("gdn qkvz gemv");
+            gemv::bf16<<<8, 256, 0, st_>>>(w->pa, mixed_, ab, 2 * gdn::NV, hc::NE);   // a|b back-to-back
+            mark("gdn a|b bf16");
             gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, w->conv[parity],
                                                          w->conv[parity ^ 1], w->rec, w->A_log, w->dt_bias, core);
+                                                         mark("gdn core");
             gdn::gdn_norm_gate<<<gdn::NV, 128, 0, st_>>>(core, z, w->norm_w, o);
-            mark(4);
+            mark("gdn norm_gate");
             gemv(w->out, o, blk_);
-            mark(5);
+            mark("gdn out gemv");
         } else {
             float *q = tmp_, *k = tmp_ + 8192, *v = k + 512, *ix = v + 512, *att = tmp2_;
-            gemv(w->q, mixed_, q);
-            gemv(w->k, mixed_, k);
-            gemv(w->v, mixed_, v);
-            gemv(w->idx, mixed_, ix);
-            mark(6);
+            if (k != q + w->q.N || v != k + w->k.N || ix != v + w->v.N) throw std::runtime_error("q|k|v|idx scratch");
+            gemv(w->qkvi, mixed_, q);
+            mark("qsa qkvi gemv");
             qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos_d_, qf_, qgate_);
             qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_);
+            mark("qsa prep+prep_index");
             qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_);
             qsa::select_topk<<<1, 1024, 0, st_>>>(score_, pos_d_, selg_, nsel_);
+            mark("qsa scores+select");
             qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
             qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
-            mark(7);
+            mark("qsa attn");
             gemv(w->o, att, blk_);
-            mark(8);
+            mark("qsa o gemv");
         }
         combine();
         hc_mix(w->md_c, w->md_s, w->m_up, w->m_gam);
-        mark(2);
-        {   // MoE
+        if (!moe_old_) {   // MoE, fused: route | gate-up (+ shared gate|up) | down over all 9 experts + combine
+            moe2::route<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, mixed_,
+                                             rlogits_, route_cnt_, ids_, w_, sgate_);
+            mark("moe2 route");
+            float* sgu = tmp_;
+            moe2::gateup<<<moe2::GU_BLOCKS + moe2::SH_BLOCKS, 128, 0, st_>>>(w->gu_c, w->gu_s, ids_, mixed_, eh_,
+                                                                           w->sh_gu.codes, w->sh_gu.scales, sgu);
+            mark("moe2 gateup");
+            moe2::down<<<moe::H / (8 * moe2::DN_RPW), 256, 0, st_>>>(w->dn_c, w->dn_s, ids_, w_, eh_, w->sh_d.codes,
+                                                                    w->sh_d.scales, sgu, sgate_, blk_);
+            mark("moe2 down");
+        } else {
             moe::router_logits<<<33, 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate,
                                                      mixed_, rlogits_);
+                                                     mark("moe router_logits");
             moe::router_topk<8><<<1, 256, 0, st_>>>(rlogits_, ids_, w_, sgate_);
-            mark(9);
+            mark("moe router_topk");
             f2h<<<moe::H / 256, 256, 0, st_>>>(mixed_, xh_, moe::H);
+            mark("moe f2h");
             moe::gateup<4><<<dim3(moe::F / 16, 8), 128, 0, st_>>>(w->gu_c, w->gu_s, ids_, xh_, eh_);
+            mark("moe gateup");
             moe::down<4><<<dim3(moe::H / 32, 8), 128, 0, st_>>>(w->dn_c, w->dn_s, ids_, eh_, ey_);
-            mark(10);
+            mark("moe down");
             float *gu = tmp_, *h = tmp2_, *sh = tmp2_ + 1024;
-            gemv(w->sh_g, mixed_, gu);
-            gemv(w->sh_u, mixed_, gu + moe::F);
+            gemv(w->sh_gu, mixed_, gu);
+            mark("shexp gu gemv");
             moe::shexp_act<<<2, 256, 0, st_>>>(gu, h);
+            mark("shexp act");
             gemv(w->sh_d, h, sh);
+            mark("shexp down gemv");
             moe::combine_shared<8><<<moe::H / 256, 256, 0, st_>>>(ey_, w_, sh, sgate_, blk_);
-            mark(11);
+            mark("moe combine_shared");
         }
         combine();
-        mark(2);
         gate_open();
     }
     gate_close();
     {   // final hyper-connection mixer (no inject) + head
         HIPCHECK(hipMemsetAsync(acc, 0, sizeof(hc::Acc), st_));
+        mark("hc memset");
         hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc);
+        mark("final hc down");
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
         hc::up_mix<<<NB, 256, 0, st_>>>(up.codes, up.scales, acc, res_, gam_all_, mixed_, inject_);
+        mark("final hc up");
         gemv(mat("lm_head.weight"), mixed_, logits_d_);
+        mark("lm_head gemv");
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
-        mark(12);
+        mark("argmax");
     }
     gate_open();
     HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
