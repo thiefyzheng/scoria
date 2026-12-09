@@ -190,3 +190,33 @@ Freeing 0.9 GB of XTX VRAM is worth ~60K tokens of context or ~+0.2 bpw on exper
 - PCIe traffic slows the XTX's own work even below saturation (~9% for FSR 4). So: per-token link traffic stays at a
   few KB (embedding + PLE rows, sampled tokens); vision embeddings cross once per image (≤ 64 MB, ~15–20 ms);
   KV-in-host-RAM streaming for 512K+ context is riskier than its transfer time alone suggests.
+
+## Quality measured against BF16 (CPU harness `ref/ref_kld.py`, 2026-12-09 night)
+
+`ref_kld.py` runs the transformers `qwen4_moe` modules on the BF16 checkpoint and on a fake-quantized copy, layer by
+layer, side by side. Fake-quantization is encode → decode with `convert/scoria_pack.py`, so it is bit-identical to
+the pack. The harness then reports KLD(P_bf16 ‖ P_quant) over the second half of each chunk.
+
+All numbers below are wiki text, 2 × 256 tokens (254 scored positions), so they are noisy (±30%).
+
+| weights quantized (rest BF16) | KLD | top-1 |
+|---|---:|---:|
+| output head only, i8g64 | 0.00007 | 99.2% |
+| all dense, i8g32 (= Q8_0) | 0.0136 | 96.1% |
+| all dense, i8g64 | 0.0155 | 95.7% |
+| all dense, i8g128 | 0.0179 | 96.1% |
+| only attention q/k/v/o/indexer, i8g32 | 0.0063 | 97.6% |
+| only GDN in/out projections, i8g32 | 0.0079 | 96.9% |
+| only shared experts, i8g32 | 0.0094 | 97.2% |
+| only hc down/up/inject, i8g32 | 0.0140 | 96.9% |
+| only PLE key/value projections (2 matrices, 1 layer), i8g32 | 0.0097 | 98.0% |
+| routed experts q4g32 RTN | 0.080 | 90.2% |
+
+Per-row int8 (`i8row`) has 2–4× the weight error of `i8g64`, so the pack uses `i8g64`.
+
+The per-family costs are not additive: each family alone costs about as much as all of them together. The residual
+stream amplifies any small weight perturbation to a 7–11% relative difference by layer 39. The fp16-rounding control
+run tells whether this is a sensitivity floor or a real int8 cost (results in MORNING.md).
+
+Either way, llama.cpp KLDs measured against a Q8_0 reference understate the distance to BF16 by roughly the dense
+int8 term.
