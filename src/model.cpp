@@ -22,6 +22,7 @@
 #include "nlohmann/json.hpp"
 
 namespace scoria {
+static int hc_nb() { static const int v = getenv("SCORIA_HC_NB") ? atoi(getenv("SCORIA_HC_NB")) : 96; return v; }
 
 #define HIPCHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) \
     throw std::runtime_error(std::string(#x) + ": " + hipGetErrorString(e_)); } while (0)
@@ -388,8 +389,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     }
     if (opt_.max_ctx / qsa::GS > 64 * 1024) throw std::runtime_error("max_ctx above 256K: select_topk2 KPT too small");
     route_cnt_ = dalloc<int>(MMAX);
-    gdn_ssq_ = dalloc<float>(gdn::NV * 4);
-    gdn_cnt_ = dalloc<int>(gdn::NV);
+    gdn_ssq_ = dalloc<float>(MMAX * gdn::NV * 4);
+    gdn_cnt_ = dalloc<int>(MMAX * gdn::NV);
     if (prof_) {
         use_graph_ = false;
         HIPCHECK(hipHostMalloc((void**)&pflag_, 64, hipHostMallocCoherent));
@@ -681,8 +682,8 @@ void Model::print_profile() const {
 void Model::enqueue(int parity) {
     pn_ = 0;
     auto* acc = static_cast<hc::Acc*>(hc_acc_);
-    constexpr int NB = 96;
-    constexpr int NBU = NB;
+    const int NB = hc_nb();
+    const int NBU = NB;
     const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
     // hc accumulators: mix m of the step uses acc[m & 1] (the final mixer acc[2]); each up_mix zeroes the buffer of
     // the next mix, which nothing reads at that point. The pending residual combine (res += blk * inject) is applied
@@ -695,7 +696,7 @@ void Model::enqueue(int parity) {
         hc::Acc* a = acc_of(mix_i);
         hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
         mark("hc down_partial");
-        hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1));
+        hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1), NB);
         mark("hc up_mix");
         ++mix_i;
         pending = false;
@@ -811,7 +812,7 @@ void Model::enqueue(int parity) {
         mark("final hc down");
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
         hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
-                                        acc_of(n_mix + 1));
+                                        acc_of(n_mix + 1), NB);
         mark("final hc up");
         if (!skip("head")) gemv(mat("lm_head.weight"), mixed_, logits_d_);
         mark("lm_head gemv");
@@ -915,20 +916,35 @@ void Model::step_verify(const int* tokens, int M, int pos0, int* out) {
     vpos0_ = pos0;
 }
 
+// Commit as one launch (no host sync): every GDN layer's state / conv and the PLE state from token a's slots.
+struct CopyList {
+    const float* src[64];
+    float* dst[64];
+    int n4[64];   // float4 count
+};
+__global__ void __launch_bounds__(256) copy_list(CopyList L) {
+    const int j = blockIdx.y;
+    const float4* s = reinterpret_cast<const float4*>(L.src[j]);
+    float4* d = reinterpret_cast<float4*>(L.dst[j]);
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < L.n4[j]; i += gridDim.x * 256) d[i] = s[i];
+}
+
 void Model::commit(int a) {
     if (vM_ <= 0 || a < 0 || a >= vM_) throw std::runtime_error("commit: no verify window / bad count");
     const int np = vpos0_ + a + 1;
+    CopyList L{};
+    int n = 0;
     for (int l = 0; l < n_layers_; ++l) {
         LayerW* w = L_[l];
         if (!w->gdn) continue;
         const int gi = gdn_index_[l];
-        HIPCHECK(hipMemcpyAsync(w->rec, rslot_[gi * spec_m_ + a], (size_t)gdn::NV * gdn::D * gdn::D * 4,
-                                hipMemcpyDeviceToDevice, st_));
-        HIPCHECK(hipMemcpyAsync(w->conv[np & 1], cslot_[gi * spec_m_ + a], (size_t)gdn::CONV * 3 * 4,
-                                hipMemcpyDeviceToDevice, st_));
+        L.src[n] = rslot_[gi * spec_m_ + a]; L.dst[n] = w->rec; L.n4[n++] = gdn::NV * gdn::D * gdn::D / 4;
+        L.src[n] = cslot_[gi * spec_m_ + a]; L.dst[n] = w->conv[np & 1]; L.n4[n++] = gdn::CONV * 3 / 4;
     }
-    if (has_ple_) HIPCHECK(hipMemcpyAsync(ple_state_, pslot_[a], (size_t)hc::HD * ple::ST * 4, hipMemcpyDeviceToDevice, st_));
-    HIPCHECK(hipStreamSynchronize(st_));
+    if (has_ple_) { L.src[n] = pslot_[a]; L.dst[n] = ple_state_; L.n4[n++] = hc::HD * ple::ST / 4; }
+    if (n > 64) throw std::runtime_error("commit: too many state buffers");
+    copy_list<<<dim3(64, n), 256, 0, st_>>>(L);
+    HIPCHECK(hipGetLastError());
     tokens_.resize(np);
     vM_ = 0;
 }
@@ -943,16 +959,23 @@ const std::vector<float>& Model::batch_logits(int m) {
 }
 
 // hc mix of M tokens (token t's accumulators: 3 per token; mix m uses acc_of(t, m), and zeroes acc_of(t, m + 1))
+// experiment: expert ids t*8+k (mode 1, consecutive) or (t*8+k)*31 % 256 (mode 2, scattered)
+__global__ void fake_ids(int* ids, int M, int mode) {
+    const int i = threadIdx.x;
+    if (i < 8 * M) ids[i] = mode == 1 ? i : (i * 31) % 256;
+}
+
 void Model::hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
                      const Mat& up, const float* g) {
-    constexpr int NB = 96;
+    const int NB = hc_nb();
     auto* A = static_cast<hc::Acc*>(B.acc);
     auto acc_of = [&](int m) { return m == n_mix ? A + 2 : m == n_mix + 1 ? A : A + (m & 1); };   // token 0's; stride 3
-    hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(dc, ds, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr, B.inject);
+    if (!skip("hcdown")) hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(dc, ds, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr, B.inject);
+    mark("hc down");
     // up_mix blocks per token: any count gives the same result; 384 blocks in all runs ~2.5x slow on gfx1100
     const int NBU = M <= 3 ? 64 : M <= 7 ? 48 : 40;
-    hc::up_mix<<<dim3(NBU, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(mix_i), B.res, g, B.mixed, B.inject,
-                                             acc_of(mix_i + 1));
+    if (!skip("hcup")) hc::up_mix<<<dim3(NBU, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(mix_i), B.res, g, B.mixed, B.inject,
+                                             acc_of(mix_i + 1), NB);
     ++mix_i;
     pending = false;
 }
@@ -987,9 +1010,17 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
     mark("hc mix");
     if (w->gdn) {
         // per token: qkv = tmp, z = tmp + CONV, ab = tmp2 + 8192, core = tmp2, o = tmp2 + 4096
-        gemv_m(w->qkvz, MX(0), hc::NE, TMP(0), TS, M);
+        if (!skip("qkvz")) gemv_m(w->qkvz, MX(0), hc::NE, TMP(0), TS, M);
         gdn_ab_m<<<dim3(2 * gdn::NV / 8, M), 256, 0, st_>>>(w->pa, MX(0), hc::NE, TMP2(0) + 8192, TS);
         mark("gdn in");
+        if (keep && M > 1 && !getenv("SCORIA_GDN_LOOP")) {
+            gdn::Slots sl{};
+            for (int t = 0; t < M; ++t) { sl.rec[t] = rslot_[gi * spec_m_ + t]; sl.conv[t] = cslot_[gi * spec_m_ + t]; }
+            if (!skip("gdncore"))
+                gdn::gdn_core_m<<<gdn::NV * 4, 256, 0, st_>>>(M, TMP(0), TS, TMP2(0) + 8192, w->conv_w, w->conv[parity0], w->rec,
+                                                              sl, w->A_log, w->dt_bias, TMP2(0), TMP(0) + gdn::CONV, w->norm_w,
+                                                              TMP2(0) + 4096, gdn_ssq_, gdn_cnt_);
+        } else
         for (int t = 0; t < M; ++t) {
             const int par = parity0 ^ (t & 1);
             float *qkv = TMP(t), *z = TMP(t) + gdn::CONV, *ab = TMP2(t) + 8192, *core = TMP2(t), *o = TMP2(t) + 4096;
@@ -997,17 +1028,17 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             float* rout = keep ? rslot_[gi * spec_m_ + t] : w->rec;
             const float* cin = keep && t ? cslot_[gi * spec_m_ + t - 1] : w->conv[par];
             float* cout = keep ? cslot_[gi * spec_m_ + t] : w->conv[par ^ 1];
-            gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, cin, cout, rin, rout, w->A_log,
+            if (!skip("gdncore")) gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, cin, cout, rin, rout, w->A_log,
                                                          w->dt_bias, core, z, w->norm_w, o, gdn_ssq_, gdn_cnt_);
         }
         mark("gdn core");
-        gemv_m(w->out, TMP2(0) + 4096, TS, BLK(0), hc::NE, M);
+        if (!skip("gdnout")) gemv_m(w->out, TMP2(0) + 4096, TS, BLK(0), hc::NE, M);
         mark("gdn out");
     } else {
         // per token: q = tmp, k = tmp + 8192, v = k + 512, ix = v + 512; att = tmp2
         gemv_m(w->qkvi, MX(0), hc::NE, TMP(0), TS, M);
         mark("qsa in");
-        {   // all M tokens per launch; each reads the caches up to its own position only
+        if (!skip("qsaattn")) {   // all M tokens per launch; each reads the caches up to its own position only
             float *q = TMP(0), *k = q + 8192, *v = k + 512, *ix = v + 512;
             const int* pp = B.pos;
             const int ss = opt_.max_ctx / qsa::GS + 1;
@@ -1026,7 +1057,8 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
     pending = true;
     hc_mix_b(B, M, n_mix, mix_i, pending, w->md_c, w->md_s, w->m_up, w->m_gam);
     mark("hc mix");
-    moe2::route<<<dim3(33, M), 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, MX(0),
+    if (getenv("SCORIA_FAKE_IDS")) fake_ids<<<1, 64, 0, st_>>>(B.ids, M, atoi(getenv("SCORIA_FAKE_IDS")));
+    else if (!skip("route")) moe2::route<<<dim3(33, M), 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, MX(0),
                                               B.rlogits, route_cnt_, B.ids, B.w, B.sgate);
     mark("route");
     if (moe_per_token_) {
@@ -1045,16 +1077,25 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         }
     } else {
 
-#define GUR(MM) ((MM) >= 3 ? 2 : 1)   // rows per wave in gateup_m (measured: R=2 helps from M=3, R=4 spills)
+#define GUR(MM) ((MM) >= 3 ? 2 : 1)
+#define DNY(MM) false   // token-parallel down (2D grid of moe2::down): measured slower than down_m
+#define SPLIT(MM) false   // shared expert as its own launch: measured slower
 
 #define SC_MOE(MM) \
         case MM: \
-            if (w->up5) moe2::gateup_m<MM, true, GUR(MM)><<<8 * MM * (moe::F / (4 * GUR(MM))) + moe2::SH_BLOCKS, 128, 0, st_>>>( \
+            if (SPLIT(MM)) moe2::shared_gateup_m<MM><<<moe2::SH_BLOCKS, 128, 0, st_>>>(MX(0), hc::NE, w->sh_gu.codes, \
+                w->sh_gu.scales, TMP(0), TS); \
+            if (skip("moegu")) {} else if (w->up5) moe2::gateup_m<MM, true, GUR(MM), SPLIT(MM)><<<8 * MM * (moe::F / (4 * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 128, 0, st_>>>( \
                 w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
-            else moe2::gateup_m<MM, false, GUR(MM)><<<8 * MM * (moe::F / (4 * GUR(MM))) + moe2::SH_BLOCKS, 128, 0, st_>>>( \
+            else moe2::gateup_m<MM, false, GUR(MM), SPLIT(MM)><<<8 * MM * (moe::F / (4 * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 128, 0, st_>>>( \
                 w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); \
             mark("moe gateup"); \
-            if (w->dn5) moe2::down_m<MM, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
+            if (skip("moedn")) {} else if (DNY(MM)) { \
+                if (w->dn5) moe2::down<1, 8, true><<<dim3(moe::H / 8, MM), 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
+                    w->sh_d.codes, w->sh_d.scales, TMP(0), B.sgate, BLK(0), TS, hc::NE); \
+                else moe2::down<1, 8, false><<<dim3(moe::H / 8, MM), 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
+                    w->sh_d.codes, w->sh_d.scales, TMP(0), B.sgate, BLK(0), TS, hc::NE); \
+            } else if (w->dn5) moe2::down_m<MM, true><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
                 w->sh_d.codes, w->sh_d.scales, TMP(0), TS, B.sgate, BLK(0), hc::NE); \
             else moe2::down_m<MM, false><<<moe::H / 8, 256, 0, st_>>>(w->ew_d, B.ids, B.w, B.eh, \
                 w->sh_d.codes, w->sh_d.scales, TMP(0), TS, B.sgate, BLK(0), hc::NE); \
@@ -1068,7 +1109,7 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
 
 // The M-token main-model step (see layer_b), final mixer, head and argmax.
 void Model::enqueue_batch(int M, int parity0, bool keep) {
-    constexpr int NB = 96;
+    const int NB = hc_nb();
     Batch& B = b_;
     auto* A = static_cast<hc::Acc*>(B.acc);
     const int n_mix = 2 * n_layers_;
@@ -1088,7 +1129,7 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
                                                     pending ? B.blk : nullptr, B.inject);
     hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(0, n_mix), B.res, gam_all_, B.mixed, B.inject,
-                                             acc_of(0, n_mix + 1));
+                                             acc_of(0, n_mix + 1), NB);
     mark("final hc");
     gemv_m(mat("lm_head.weight"), B.mixed, hc::NE, B.logits, vocab_, M);
     mark("lm_head");
@@ -1125,7 +1166,7 @@ __global__ void mtp_join(const float* __restrict__ ye, const float* __restrict__
 }
 
 void Model::enqueue_mtp(int M) {
-    constexpr int NB = 96;
+    const int NB = hc_nb();
     Batch& B = mb_;
     auto* A = static_cast<hc::Acc*>(B.acc);
     const int n_mix = 2;
@@ -1143,7 +1184,7 @@ void Model::enqueue_mtp(int M) {
     hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(mtp_hc_codes_, mtp_hc_scales_, B.res, mtp_hc_gam_, acc_of(0, n_mix),
                                                     pending ? B.blk : nullptr, B.inject);
     hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(mtp_hc_up_.codes, mtp_hc_up_.scales, acc_of(0, n_mix), B.res, mtp_hc_gam_,
-                                             B.mixed, B.inject, acc_of(0, n_mix + 1));
+                                             B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
     gemv_m(dhead_, B.mixed, hc::NE, B.logits, dhead_.N, M);
     gemv::argmax_m<<<M, 1024, 0, st_>>>(B.logits, (size_t)dhead_.N, dhead_.N, B.argmax);
     HIPCHECK(hipMemcpyAsync(B.out_pin, B.argmax, M * 4, hipMemcpyDeviceToHost, st_));

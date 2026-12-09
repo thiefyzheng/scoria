@@ -220,7 +220,12 @@ template <int RPW = DN_RPW, int WPB = 8, bool DN5 = false>
 __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ ids, const float* __restrict__ wts,
                                             const __half* __restrict__ h, const int8_t* __restrict__ shc,
                                             const __half* __restrict__ shs, const float* __restrict__ sgu,
-                                            const float* __restrict__ sgate, float* __restrict__ out) {
+                                            const float* __restrict__ sgate, float* __restrict__ out, int sgs = 0,
+                                            int os = 0) {
+    {   // token blockIdx.y (batched): ids/wts + 8y, h + y*8F, sgu + y*sgs, sgate + y, out + y*os
+        const int y = blockIdx.y;
+        ids += 8 * y; wts += 8 * y; h += (size_t)y * 8 * F; sgu += (size_t)y * sgs; sgate += y; out += (size_t)y * os;
+    }
     // LDS, padded against bank conflicts: routed activations (already fp16) as 16 fp16 pairs per (slot, group of 32)
     // chunk in nibble-pair order (see dot32h), chunk stride 17 words; the shared activation (f32) as 32 lane slices
     // of 16 at stride 17
@@ -322,13 +327,15 @@ __device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* u
 // grid 8M * (F/4) + SH_BLOCKS, block 128. Block (u, bx) streams expert uq[u]'s gate and up rows bx*4 + wave once and
 // applies them to every token that routed to it (h[t][slot]). Blocks past the union exit. The shared-expert blocks
 // run the M-token i8 GEMV (sgu + t * ss).
-template <int M, bool UP5 = false, int R = 1>
+template <int M, bool UP5 = false, int R = 1, bool SPLIT_SH = false>
 __global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
                                                 int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
                                                 const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
     // R rows per wave (the per-row arithmetic does not depend on R: bit-identical to gateup for every R)
     constexpr int RB = F / (4 * R), GB = 8 * M * RB;
-    if (blockIdx.x >= GB) {
+    if constexpr (SPLIT_SH) {
+        (void)shc; (void)shs; (void)sgu; (void)ss;
+    } else if (blockIdx.x >= GB) {
         const int b = blockIdx.x - GB;
         gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
         return;
@@ -397,6 +404,13 @@ __global__ void __launch_bounds__(128) gateup_m(EW gw, EW uw, const int* __restr
             if (lane == 0) h[(size_t)t * 8 * F + slot * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * uu);
         }
     }
+}
+
+// The shared expert's gate|up for M tokens alone (grid SH_BLOCKS, block 128), when gateup_m runs with SPLIT_SH.
+template <int M>
+__global__ void __launch_bounds__(128) shared_gateup_m(const float* __restrict__ x, int xs, const int8_t* __restrict__ shc,
+                                                       const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
+    gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (blockIdx.x * 4 + (threadIdx.x >> 5)) * SH_RPW);
 }
 
 // grid H / 8, block 256 (a wave per output row). Tokens in order; the shared expert's row is loaded once, and a

@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
     scoria::ModelOptions opt;
     opt.max_ctx = ctx;
     opt.kv_bits = kvb;
+    opt.lock_ple = getenv("SCORIA_NO_LOCK") == nullptr;
     const bool keep = getenv("SCORIA_KEEP") != nullptr;   // --batch through step_verify + commit (all kept)
     if (keep) opt.spec_max = scoria::Model::MMAX;
     if (getenv("SCORIA_MTP")) { opt.mtp = true; opt.draft_vocab = getenv("SCORIA_MTP"); }

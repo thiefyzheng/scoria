@@ -142,4 +142,122 @@ __global__ void __launch_bounds__(128) gdn_norm_gate(const float* __restrict__ o
     y[h * D + t] = v * r * w[t] / (1.f + __expf(-zz));
 }
 
+
+// Verify window: gdn_core for M tokens in one launch (same arithmetic per token, bit-identical). Each block keeps its
+// recurrent-state slice and its channels' conv windows in registers across the tokens and writes token t's state and
+// conv window to slot t (rollback slots: rec_slot[t], conv_slot[t]). Per token t: qkv/z/o/y at + t*xs, a/b at
+// ab + t*xs (b = a + 32), tail scratch ssq + t*NV*4, cnt + t*NV (zero on entry, left zero).
+struct Slots { float* rec[8]; float* conv[8]; };
+__global__ void __launch_bounds__(256) gdn_core_m(int M, const float* __restrict__ qkv, int xs, const float* __restrict__ ab,
+                                                  const float* __restrict__ conv_w, const float* __restrict__ conv_in,
+                                                  const float* __restrict__ rec_in, Slots sl,
+                                                  const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+                                                  float* __restrict__ o, const float* __restrict__ z,
+                                                  const float* __restrict__ nw, float* __restrict__ y,
+                                                  float* __restrict__ ssq, int* __restrict__ cnt) {
+    __shared__ float qs[D], ks[D], vs[32], red[8];
+    __shared__ float gb[2];
+    __shared__ int last;
+    const int vh = blockIdx.x >> 2, qtr = blockIdx.x & 3, kh = vh >> 1, t = threadIdx.x;
+    const bool own_qk = (vh & 1) == 0 && qtr == 0;
+    const int cqk = (t < D) ? kh * D + t : KD + kh * D + (t - D);
+    const int cv = 2 * KD + vh * D + qtr * 32 + (t & 31);
+    float wq[4], wv[4], stq[3], stv[3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { wq[i] = conv_w[cqk * 4 + i]; wv[i] = conv_w[cv * 4 + i]; }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) { stq[i] = conv_in[cqk * 3 + i]; stv[i] = conv_in[cv * 3 + i]; }
+    const int col = t >> 3, part = t & 7, dv = qtr * 32 + col;
+    const size_t so = (size_t)(vh * D + dv) * D + part * 16;
+    float s[16];
+    {
+        const float4* sp_in = reinterpret_cast<const float4*>(rec_in + so);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { float4 f = sp_in[i]; s[4 * i] = f.x; s[4 * i + 1] = f.y; s[4 * i + 2] = f.z; s[4 * i + 3] = f.w; }
+    }
+    for (int tk = 0; tk < M; ++tk) {
+        const float* q_t = qkv + (size_t)tk * xs;
+        float* cout = sl.conv[tk];
+        if (tk) __syncthreads();   // the previous token's LDS values are no longer read
+        {
+            const float x = q_t[cqk];
+            const float yv = conv_step(stq, wq, x);
+            (t < D ? qs : ks)[t & (D - 1)] = yv;
+            if (own_qk) { cout[cqk * 3 + 0] = stq[1]; cout[cqk * 3 + 1] = stq[2]; cout[cqk * 3 + 2] = x; }
+            stq[0] = stq[1]; stq[1] = stq[2]; stq[2] = x;
+        }
+        if (t < 32) {
+            const float x = q_t[cv];
+            vs[t] = conv_step(stv, wv, x);
+            cout[cv * 3 + 0] = stv[1]; cout[cv * 3 + 1] = stv[2]; cout[cv * 3 + 2] = x;
+            stv[0] = stv[1]; stv[1] = stv[2]; stv[2] = x;
+        }
+        if (t == 255) {
+            const float* a_t = ab + (size_t)tk * xs;
+            const float a = a_t[vh] + dt_bias[vh];
+            const float sp = a > 20.f ? a : log1pf(__expf(a));
+            gb[0] = __expf(-__expf(A_log[vh]) * sp);
+            gb[1] = 1.f / (1.f + __expf(-a_t[32 + vh]));
+        }
+        __syncthreads();
+        {
+            const float v = (t < D) ? qs[t] : ks[t - D];
+            float q2 = v * v;
+            for (int off = 16; off; off >>= 1) q2 += __shfl_xor(q2, off, 32);
+            if ((t & 31) == 0) red[t >> 5] = q2;
+        }
+        __syncthreads();
+        const float qn = rsqrtf(red[0] + red[1] + red[2] + red[3] + 1e-6f) * rsqrtf((float)D);
+        const float kn = rsqrtf(red[4] + red[5] + red[6] + red[7] + 1e-6f);
+        const float eg = gb[0], beta = gb[1];
+        float kv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { s[i] *= eg; kv += s[i] * ks[part * 16 + i] * kn; }
+        kv += __shfl_xor(kv, 1, 32); kv += __shfl_xor(kv, 2, 32); kv += __shfl_xor(kv, 4, 32);
+        const float delta = (vs[col] - kv) * beta;
+        float out = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            s[i] += ks[part * 16 + i] * kn * delta;
+            out += s[i] * qs[part * 16 + i] * qn;
+        }
+        out += __shfl_xor(out, 1, 32); out += __shfl_xor(out, 2, 32); out += __shfl_xor(out, 4, 32);
+        {
+            float4* sp = reinterpret_cast<float4*>(sl.rec[tk] + so);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sp[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
+        }
+        float* o_t = o + (size_t)tk * xs;
+        if (part == 0) o_t[vh * D + dv] = out;
+        __syncthreads();
+        {
+            float q2 = part == 0 ? out * out : 0.f;
+            for (int off = 16; off; off >>= 1) q2 += __shfl_xor(q2, off, 32);
+            if ((t & 31) == 0) red[t >> 5] = q2;
+        }
+        __syncthreads();
+        float* ssq_t = ssq + tk * NV * 4;
+        int* cnt_t = cnt + tk * NV;
+        if (t == 0) {
+            float q2 = 0.f;
+            for (int i = 0; i < 8; ++i) q2 += red[i];
+            ssq_t[vh * 4 + qtr] = q2;
+            __threadfence();
+            last = atomicAdd(&cnt_t[vh], 1) == 3;
+        }
+        __syncthreads();
+        if (last) {
+            __threadfence();
+            if (t < D) {
+                float ss = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ss += __hip_atomic_load(&ssq_t[vh * 4 + i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const float r = rsqrtf(ss / D + 1e-6f);
+                const float v = __hip_atomic_load(&o_t[vh * D + t], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                y[(size_t)tk * xs + vh * D + t] = v * r * nw[t] / (1.f + __expf(-z[(size_t)tk * xs + vh * D + t]));
+            }
+            if (t == 0) cnt_t[vh] = 0;
+        }
+    }
+}
 }  // namespace scoria::gdn
