@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -99,8 +100,41 @@ int main(int argc, char** argv) {
         m.print_profile();
         return 0;
     }
-    for (int id : ids) {
+    // SCORIA_RANKCHK=S: for every position i >= S, is ids[i] inside the filtered (temp 1, top-k 20, top-p 0.95)
+    // distribution of the logits after ids[i - 1]? (sampled output must always be)
+    const int rk0 = getenv("SCORIA_RANKCHK") ? atoi(getenv("SCORIA_RANKCHK")) : -1;
+    int rk_bad = 0, rk_n = 0;
+    double rk_lp = 0;
+    std::vector<int> rk_hist(22);
+    double zt_s = 0, zt_v = 0, zp_s = 0, zp_v = 0;   // top-1 indicator and p(emitted) calibration sums
+    for (size_t ii = 0; ii < ids.size(); ++ii) {
+        const int id = ids[ii];
         next = m.step(id, pos++);
+        if (rk0 >= 0 && (int)ii + 1 >= rk0 && ii + 1 < ids.size()) {
+            const auto& lg = m.logits();
+            const int want = ids[ii + 1];
+            std::vector<int> idx(lg.size());
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + 20, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+            double z = 0, zs[20];
+            for (int j = 0; j < 20; ++j) { zs[j] = std::exp((double)lg[idx[j]] - lg[idx[0]]); z += zs[j]; }
+            int nkeep = 20; double c = 0;
+            for (int j = 0; j < 20; ++j) { c += zs[j] / z; if (c >= 0.95) { nkeep = j + 1; break; } }
+            double z2 = 0; for (int j = 0; j < nkeep; ++j) z2 += zs[j];
+            int r = 21;
+            for (int j = 0; j < 20; ++j) if (idx[j] == want) { r = j; break; }
+            ++rk_n; rk_hist[std::min(r, 21)]++;
+            {
+                const double p0 = zs[0] / z2;
+                zt_s += (r == 0) - p0; zt_v += p0 * (1 - p0);
+                double s2 = 0, s3 = 0;
+                for (int j = 0; j < nkeep; ++j) { const double pj = zs[j] / z2; s2 += pj * pj; s3 += pj * pj * pj; }
+                zp_s += (r < nkeep ? zs[r] / z2 : 0.0) - s2; zp_v += s3 - s2 * s2;
+            }
+            if (r >= nkeep) { ++rk_bad; if (rk_bad <= 20) printf("OUTSIDE at %zu: tok %d rank %d (kept %d)\n", ii + 1, want, r, nkeep); }
+            else rk_lp += std::log(zs[r] / z2);
+        }
+        if (rk0 >= 0) continue;
         if (df && quiet) { const auto& lg = m.logits(); fwrite(lg.data(), 4, lg.size(), df); }
         if (quiet) continue;
         const auto& lg = m.logits();
@@ -111,6 +145,13 @@ int main(int argc, char** argv) {
         printf("pos %3d tok %6d -> top5", pos - 1, id);
         for (int j = 0; j < 5; ++j) printf(" %d(%.3f)", idx[j], lg[idx[j]]);
         printf("\n");
+    }
+    if (rk0 >= 0) {
+        printf("rankchk: %d tokens, %d outside the filtered set, mean log p (inside) %.4f\nrank hist:", rk_n, rk_bad,
+               rk_lp / std::max(1, rk_n - rk_bad));
+        for (int j = 0; j < 22; ++j) printf(" %d", rk_hist[j]);
+        printf("\ncalibration z: top-1 %.2f, p(emitted) %.2f (|z| > 3 means the output is not from p)\n",
+               zt_s / std::sqrt(std::max(zt_v, 1e-12)), zp_s / std::sqrt(std::max(zp_v, 1e-12)));
     }
     if (df) fclose(df);
     {

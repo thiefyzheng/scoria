@@ -266,7 +266,8 @@ class H(BaseHTTPRequestHandler):
                    "predicted_per_second": n_gen / dec_s, "steps": done.get("steps", 0)}
         log({"t": time.time(), "prompt": len(prompt), **info, **done, "tok_s": round(n_gen / dec_s, 1),
              "phases": st.counts, "tool_calls": len(tool_calls), "temp": temp, "top_p": top_p, "top_k": top_k,
-             "effort": "think" if thinking else "off", "wall_s": round(time.time() - t0, 2)})
+             "effort": "think" if thinking else "off", "wall_s": round(time.time() - t0, 2),
+             **({"text": text, "ids": list(prompt), "gen": list(gen)} if os.environ.get("SCORIA_LOG_TEXT") else {})})
         if stream:
             if tool_calls:
                 self._chunk(rid, created, {"tool_calls": tool_calls})
