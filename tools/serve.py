@@ -27,6 +27,8 @@ ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"))
 ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
 ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
 ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
+ap.add_argument("--cache-mb", type=int, default=4096, help="host-RAM prefix cache budget in MiB (0 disables)")
+ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
 A = ap.parse_args()
 
 from transformers import AutoTokenizer  # noqa: E402
@@ -48,15 +50,33 @@ class Engine:
         cmd = [A.engine_bin, A.pack, "--ctx", str(A.ctx)]
         if A.kv:
             cmd += ["--kv", str(A.kv)]
-        cmd += A.engine_args.split()
+        extra = A.engine_args.split()
+        if "--cache-mb" not in extra:
+            cmd += ["--cache-mb", str(A.cache_mb)]
+        if "--cache-ttl" not in extra:
+            cmd += ["--cache-ttl", str(A.cache_ttl)]
+        cmd += extra
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         line = self.p.stdout.readline()
         if not line.startswith("READY"):
             raise RuntimeError("engine failed to start: " + line)
         self.lock = threading.Lock()
 
-    def generate(self, prompt, max_new, temp, top_p, top_k, seed):
+    def cache_stats(self):
+        with self.lock:
+            self.p.stdin.write("S\n")
+            self.p.stdin.flush()
+            line = self.p.stdout.readline()
+            if not line or not line.startswith("S "):
+                return {"error": line.strip() if line else "engine exited"}
+            f = line.split()
+            return {"entries": int(f[1]), "used_mb": float(f[2]), "budget_mb": float(f[3]),
+                    "ttl_s": int(f[4]), "hits": int(f[5]), "reused_tokens": int(f[6])}
+
+    def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=()):
         """yields ('R', dict) once, then ('T', [ids]) ..., then ('D', dict)"""
+        if prefix_hints:
+            self.p.stdin.write("P " + str(len(prefix_hints)) + " " + " ".join(str(x) for x in prefix_hints) + "\n")
         req = [max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
         self.p.stdin.write("G " + " ".join(str(x) for x in req) + "\n")
         self.p.stdin.flush()
@@ -178,6 +198,8 @@ class H(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [{"id": A.model_id, "object": "model", "owned_by": "scoria"}]})
         if self.path.startswith("/health"):
             return self._json(200, {"status": "ok"})
+        if self.path.rstrip("/") == "/cache":
+            return self._json(200, ENGINE.cache_stats())
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -192,6 +214,27 @@ class H(BaseHTTPRequestHandler):
                                              return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
             if prompt and isinstance(prompt[0], list):
                 prompt = prompt[0]
+            prefix_hints = []
+            sys_msgs = []
+            for m in msgs:
+                if m.get("role") == "system":
+                    sys_msgs.append(m)
+                else:
+                    break
+            if (sys_msgs or tools) and len(sys_msgs) < len(msgs):
+                try:
+                    sys_ids = TOK.apply_chat_template(sys_msgs, tools=tools, add_generation_prompt=False, tokenize=True,
+                                                      return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
+                    if sys_ids and isinstance(sys_ids[0], list):
+                        sys_ids = sys_ids[0]
+                    k = 0
+                    lim = min(len(sys_ids), len(prompt) - 1)
+                    while k < lim and sys_ids[k] == prompt[k]:
+                        k += 1
+                    if k >= 128:
+                        prefix_hints.append(k)
+                except Exception:
+                    pass
         except Exception as e:
             return self._json(400, {"error": {"message": f"render failed: {e}"}})
         thinking = bool(prompt) and prompt[-1] == THINK_O
@@ -205,7 +248,7 @@ class H(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         with ENGINE.lock:
-            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body)
+            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints)
 
     def _chunk(self, rid, created, delta, finish=None, usage=None):
         obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.model_id,
@@ -216,7 +259,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
         self.wfile.flush()
 
-    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body):
+    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=()):
         st = Stream(thinking)
         gen, info, done = [], {}, {}
         t0 = time.time()
@@ -229,7 +272,7 @@ class H(BaseHTTPRequestHandler):
             self._chunk(rid, created, {"role": "assistant", "content": ""})
         text = {"reasoning_content": "", "content": ""}
         try:
-            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed):
+            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints):
                 if kind == "R":
                     info = val
                 elif kind == "T":

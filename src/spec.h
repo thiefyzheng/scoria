@@ -68,14 +68,21 @@ public:
     int kmax() const { return kmax_; }
 
     // Feed prompt[from..] (the model holds prompt[0..from)) and return the first generated token.
-    int prefill(const std::vector<int>& prompt, int from, Sampler& S) {
+    // Optional sorted `checkpoints` in (from, n) trigger `on_checkpoint(pos)` right after token pos-1 finishes.
+    int prefill(const std::vector<int>& prompt, int from, Sampler& S,
+                const std::vector<int>& checkpoints = {},
+                const std::function<void(int)>& on_checkpoint = nullptr) {
         const int n = (int)prompt.size();
         const int rem = n - from;
+        size_t cpi = 0;
+        while (cpi < checkpoints.size() && checkpoints[cpi] <= from) ++cpi;
         if (rem > 16) {
             const int pmax = m_.prefill_max();
             int argmax = -1;
-            for (int p = from; p < n; p += pmax) {
-                const int M = std::min(pmax, n - p);
+            for (int p = from; p < n; ) {
+                int M = std::min(pmax, n - p);
+                const bool hit_cp = (cpi < checkpoints.size() && checkpoints[cpi] < n && p + M >= checkpoints[cpi]);
+                if (hit_cp) M = checkpoints[cpi] - p;
                 const bool is_last = (p + M == n);
                 argmax = m_.prefill_chunk(prompt.data() + p, M, p, is_last);
                 const int pairs = std::min(M, n - 1 - p);
@@ -84,6 +91,11 @@ public:
                         const int sub = std::min((int)Model::MMAX, pairs - r);
                         m_.mtp_prefill_from_pf(r, prompt.data() + p + r + 1, sub, p + r + 1);
                     }
+                }
+                p += M;
+                if (hit_cp) {
+                    if (on_checkpoint) on_checkpoint(p);
+                    ++cpi;
                 }
             }
             last_row_ = 0;
@@ -94,12 +106,19 @@ public:
         }
         std::vector<int> out(Model::MMAX);
         int last_rows = 0;
-        for (int p = from; p < n; p += Model::MMAX) {
-            const int M = std::min((int)Model::MMAX, n - p);
+        for (int p = from; p < n; ) {
+            int M = std::min((int)Model::MMAX, n - p);
+            const bool hit_cp = (cpi < checkpoints.size() && checkpoints[cpi] < n && p + M >= checkpoints[cpi]);
+            if (hit_cp) M = checkpoints[cpi] - p;
             m_.step_batch(prompt.data() + p, M, p, out.data());
             last_rows = M;
             const int pairs = std::min(M, n - 1 - p);   // (h_j, x_{j+1}) for j < n-1; the last row waits for y
             if (kmax_ && pairs > 0) m_.mtp_draft(true, 0, prompt.data() + p + 1, pairs, p + 1);
+            p += M;
+            if (hit_cp) {
+                if (on_checkpoint) on_checkpoint(p);
+                ++cpi;
+            }
         }
         last_row_ = last_rows - 1;
         if (S.greedy()) return out[last_rows - 1];

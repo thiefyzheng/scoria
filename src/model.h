@@ -26,6 +26,19 @@ struct ModelOptions {
                                // (decode looks up 16 random table rows per token; a page fault there costs ms)
 };
 
+struct HostSnapshot {
+    int pos = 0;
+    bool kv8 = false;
+    bool has_mtp = false;
+    std::vector<int> tokens;
+    std::vector<float> state;       // GDN conv[0], conv[1], rec + PLE state (~66 MB)
+    std::vector<float> last_res;    // b_.res[0] (8192 floats = 32 KB)
+    std::vector<uint8_t> kv_blob;   // QSA (+ optional MTP) K/V/(Ks/Vs)/Ik/tail for [0 .. pos)
+    size_t bytes() const {
+        return state.size() * 4 + last_res.size() * 4 + kv_blob.size() + tokens.size() * 4;
+    }
+};
+
 class Model {
 public:
     Model(const std::string& pack_path, const ModelOptions& opt);
@@ -47,6 +60,9 @@ public:
     void snapshot(int slot);
     void restore(int slot);
     int snapshot_pos(int slot) const { return slot < (int)snaps_.size() ? snaps_[slot].pos : -1; }
+    // Full host-RAM checkpoint (recurrent state + QSA/MTP KV caches for [0..pos)). Zero VRAM cost.
+    HostSnapshot save_host() const;
+    void restore_host(const HostSnapshot& snap);
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the

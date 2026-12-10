@@ -611,6 +611,118 @@ void Model::restore(int slot) {
     logits_valid_ = false;
 }
 
+HostSnapshot Model::save_host() const {
+    HostSnapshot snap;
+    snap.pos = (int)tokens_.size();
+    snap.kv8 = kv8_;
+    snap.has_mtp = (mtp_ != nullptr);
+    snap.tokens = tokens_;
+
+    // 1. Recurrent states (GDN conv[0..1], rec + PLE state)
+    const auto bufs = state_bufs();
+    size_t tot_f = 0;
+    for (auto& [p, n] : bufs) tot_f += n;
+    snap.state.resize(tot_f);
+    size_t off_f = 0;
+    for (auto& [p, n] : bufs) {
+        HIPCHECK(hipMemcpyAsync(snap.state.data() + off_f, p, n * 4, hipMemcpyDeviceToHost, st_));
+        off_f += n;
+    }
+
+    // 2. Last token residual (b_.res[0]) if allocated
+    if (b_.ok && b_.res) {
+        snap.last_res.resize(hc::HD);
+        HIPCHECK(hipMemcpyAsync(snap.last_res.data(), b_.res, hc::HD * 4, hipMemcpyDeviceToHost, st_));
+    }
+
+    // 3. QSA (+ optional MTP) KV caches for positions [0 .. pos)
+    const size_t pos = (size_t)snap.pos;
+    const size_t ng = pos / qsa::GS;
+    const size_t kv_bytes = kv8_ ? (pos * qsa::NKV * qsa::HD) : (pos * qsa::NKV * qsa::HD * 2);
+    const size_t sc_bytes = kv8_ ? (pos * qsa::NKV * qsa::KVNG * 2) : 0;
+    const size_t ik_bytes = ng * qsa::ID * 2;
+    const size_t tail_bytes = (size_t)qsa::GS * qsa::ID * 4;
+    const size_t per_layer = 2 * kv_bytes + 2 * sc_bytes + ik_bytes + tail_bytes;
+
+    std::vector<const LayerW*> qsa_layers;
+    for (const auto* w : L_) if (!w->gdn) qsa_layers.push_back(w);
+    if (mtp_) qsa_layers.push_back(mtp_);
+
+    snap.kv_blob.resize(qsa_layers.size() * per_layer);
+    uint8_t* dst = snap.kv_blob.data();
+    for (const LayerW* w : qsa_layers) {
+        if (kv8_) {
+            if (kv_bytes) {
+                HIPCHECK(hipMemcpyAsync(dst, w->qc.K8, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(dst, w->qc.V8, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(dst, w->qc.Ks, sc_bytes, hipMemcpyDeviceToHost, st_)); dst += sc_bytes;
+                HIPCHECK(hipMemcpyAsync(dst, w->qc.Vs, sc_bytes, hipMemcpyDeviceToHost, st_)); dst += sc_bytes;
+            }
+        } else {
+            if (kv_bytes) {
+                HIPCHECK(hipMemcpyAsync(dst, w->qc.K, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(dst, w->qc.V, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+            }
+        }
+        if (ik_bytes) {
+            HIPCHECK(hipMemcpyAsync(dst, w->qc.Ik, ik_bytes, hipMemcpyDeviceToHost, st_)); dst += ik_bytes;
+        }
+        HIPCHECK(hipMemcpyAsync(dst, w->qc.tail, tail_bytes, hipMemcpyDeviceToHost, st_)); dst += tail_bytes;
+    }
+    HIPCHECK(hipStreamSynchronize(st_));
+    return snap;
+}
+
+void Model::restore_host(const HostSnapshot& snap) {
+    if (snap.kv8 != kv8_) throw std::runtime_error("restore_host: kv format mismatch");
+    if (snap.pos < 0 || snap.pos > opt_.max_ctx) throw std::runtime_error("restore_host: pos out of range");
+
+    const auto bufs = state_bufs();
+    size_t off_f = 0;
+    for (auto& [p, n] : bufs) {
+        HIPCHECK(hipMemcpyAsync(p, snap.state.data() + off_f, n * 4, hipMemcpyHostToDevice, st_));
+        off_f += n;
+    }
+    if (b_.ok && b_.res && snap.last_res.size() == hc::HD) {
+        HIPCHECK(hipMemcpyAsync(b_.res, snap.last_res.data(), hc::HD * 4, hipMemcpyHostToDevice, st_));
+    }
+
+    const size_t pos = (size_t)snap.pos;
+    const size_t ng = pos / qsa::GS;
+    const size_t kv_bytes = kv8_ ? (pos * qsa::NKV * qsa::HD) : (pos * qsa::NKV * qsa::HD * 2);
+    const size_t sc_bytes = kv8_ ? (pos * qsa::NKV * qsa::KVNG * 2) : 0;
+    const size_t ik_bytes = ng * qsa::ID * 2;
+    const size_t tail_bytes = (size_t)qsa::GS * qsa::ID * 4;
+
+    std::vector<LayerW*> qsa_layers;
+    for (auto* w : L_) if (!w->gdn) qsa_layers.push_back(w);
+    if (mtp_ && snap.has_mtp) qsa_layers.push_back(mtp_);
+
+    const uint8_t* src = snap.kv_blob.data();
+    for (LayerW* w : qsa_layers) {
+        if (kv8_) {
+            if (kv_bytes) {
+                HIPCHECK(hipMemcpyAsync(w->qc.K8, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(w->qc.V8, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(w->qc.Ks, src, sc_bytes, hipMemcpyHostToDevice, st_)); src += sc_bytes;
+                HIPCHECK(hipMemcpyAsync(w->qc.Vs, src, sc_bytes, hipMemcpyHostToDevice, st_)); src += sc_bytes;
+            }
+        } else {
+            if (kv_bytes) {
+                HIPCHECK(hipMemcpyAsync(w->qc.K, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(w->qc.V, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+            }
+        }
+        if (ik_bytes) {
+            HIPCHECK(hipMemcpyAsync(w->qc.Ik, src, ik_bytes, hipMemcpyHostToDevice, st_)); src += ik_bytes;
+        }
+        HIPCHECK(hipMemcpyAsync(w->qc.tail, src, tail_bytes, hipMemcpyHostToDevice, st_)); src += tail_bytes;
+    }
+    HIPCHECK(hipStreamSynchronize(st_));
+    tokens_ = snap.tokens;
+    logits_valid_ = false;
+}
+
 void Model::gemv(const Mat& m, const float* x, float* y) {
     // K = 2048: i8k, 2 rows per wave, all loads in flight; K = 4096: i8s split-K (8 waves share a row and each
     // loads its x slice once). Cold-cache numbers in bench/dense_cold.cpp.
