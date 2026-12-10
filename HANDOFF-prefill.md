@@ -7,16 +7,15 @@ speculative decoding). **Prefill is the weak spot. Make it fast.**
 ## 0. Before you touch anything
 
 1. Everything from the previous session is committed and pushed on `main` (hc/route fusion, KV budget, K-quant
-   experts, chat UI). Start your own branch: `git checkout -b prefill`. Commit there, and **never push and never
-   commit to `main`**.
+   experts, chat UI). Start your own branch: `git checkout -b prefill`. Commit there. Do not commit to `main`
+   directly, and push only under the rule in section 5.
 2. **The GitHub repo is public.** Everything you commit may end up visible to anyone, so:
    - Never commit secrets, tokens, personal data, local logs or large binaries (packs, dumps, `.bin`, `.npz`).
    - Never hard-code home-directory paths (`/home/<user>/...`) in code or scripts. Python code resolves the workspace
      (models, llama.cpp, data: the directory above the repo) as
      `WS = os.environ.get("SCORIA_WORKSPACE", <repo parent>)`, as in `convert/convert.py`. Shell scripts use
      `S=$(cd "$(dirname "$0")/.." && pwd); WS=${SCORIA_WORKSPACE:-$(dirname "$S")}`. Follow the same pattern.
-   - Your commits stay local on the `prefill` branch (never push). The user reviews them before anything is
-     published.
+   - Only push when section 5's publishing rule allows it. Until then your commits stay local on `prefill`.
 3. Ignore `build/` (the production binary). Build into `build-pf/`:
    `cmake -S . -B build-pf -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build-pf -j 12`
 4. The GPU is shared with a production server (`tools/serve.py` on port 8090, which runs `build/scoria-serve`). It
@@ -43,8 +42,11 @@ speculative decoding). **Prefill is the weak spot. Make it fast.**
   It is a set of GEMV-like kernels that stream every weight once per 8 tokens.
 - **Measured baseline:** 1024 code tokens in 2.39 s = **429 tok/s** (18.65 ms per 8-token step). Command:
   `build-pf/scoria-run ~/qwen4/packs/qwen4-35b-a3b-g4u5d5-i8g64.scoria --ids-file ~/qwen4/refout/code1024.ids --quiet --ctx 8192 --batch 8`
-- **Reference:** llama.cpp Vulkan does about **2.8K tok/s** prefill on this card with UD-Q4_K_XL. A good overnight
-  outcome is ≥ 1.5K tok/s at 1–8K-token prompts. ≥ 3K is excellent.
+- **Reference:** llama.cpp Vulkan does about **2.8K tok/s** prefill on this card with UD-Q4_K_XL. If a llama.cpp
+  build is available in the workspace (`llama-bench`), measure it yourself at the same prompt lengths while the
+  production server is stopped, and record the numbers.
+- **Target:** first **match llama.cpp's prefill** at 1–8K-token prompts; **beating it is welcome**. Anything in
+  between is still worth landing. Report where you ended up relative to llama.cpp.
 - Why M = 8 is slow: the step is weight-bandwidth bound (about 3 GB of weights per step, and MoE touches up to 64
   distinct experts per 8 tokens), so tokens per weight byte is far too low. Prefill needs **large M (64–512 tokens
   per chunk) and compute-bound GEMMs on WMMA**.
@@ -110,7 +112,16 @@ Profile before and after each step. `SCORIA_PROFILE=1` inflates per-launch time 
 
 ## 5. Deliverables for the morning
 
-- Commits on branch `prefill`, each building and passing the gates, with clear messages. Not pushed.
+- Commits on branch `prefill`, each building and passing the gates, with clear messages.
+- **Publishing rule.** When prefill is *clearly* faster than the 429 tok/s baseline, every gate in section 4 passes
+  on the final state (including no decode regression and a working server), and section 0's public-repo rules are
+  met:
+  1. Update the prefill line in `README.md` with the measured numbers. Say how it compares to llama.cpp; if prefill
+     is still well short of llama.cpp, keep the "work in progress" wording.
+  2. Commit, fast-forward `main` to `prefill` (`git checkout main && git merge --ff-only prefill`), and
+     `git push origin main`.
+  3. Never force-push and never rewrite published history. If the gates don't all pass, push nothing and explain
+     why in `PREFILL-RESULTS.md`.
 - A short `PREFILL-RESULTS.md`: tok/s at prompt lengths 512 / 2K / 8K / 32K before → after, which steps landed,
   what was tried and failed (with numbers), and open issues.
 - The production server **running again** on port 8090 (command in section 0), still on `build/`.
