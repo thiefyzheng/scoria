@@ -72,9 +72,10 @@ public:
         const int n = (int)prompt.size();
         const int rem = n - from;
         if (rem > 16) {
+            const int pmax = m_.prefill_max();
             int argmax = -1;
-            for (int p = from; p < n; p += Model::PMAX) {
-                const int M = std::min((int)Model::PMAX, n - p);
+            for (int p = from; p < n; p += pmax) {
+                const int M = std::min(pmax, n - p);
                 const bool is_last = (p + M == n);
                 argmax = m_.prefill_chunk(prompt.data() + p, M, p, is_last);
                 const int pairs = std::min(M, n - 1 - p);

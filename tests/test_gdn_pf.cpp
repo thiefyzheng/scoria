@@ -71,10 +71,10 @@ int main() {
     float *prec = dcopy(rec_init);
     float *pq = dalloc<float>((size_t)M * KD), *pk = dalloc<float>((size_t)M * KD), *pv = dalloc<float>((size_t)M * VD);
     float *pg = dalloc<float>((size_t)M * NV), *pb = dalloc<float>((size_t)M * NV);
-    float *pP = dalloc<float>((size_t)n_chunks * NV * GDN_C * GDN_C);
-    float *pW = dalloc<float>((size_t)n_chunks * NV * GDN_C * D);
-    float *pU = dalloc<float>((size_t)n_chunks * NV * GDN_C * D);
-    float *pKsc = dalloc<float>((size_t)n_chunks * NV * GDN_C * D);
+    __half *pP = dalloc<__half>((size_t)n_chunks * NV * GDN_C * GDN_C);
+    __half *pW = dalloc<__half>((size_t)n_chunks * NV * GDN_C * D);
+    __half *pU = dalloc<__half>((size_t)n_chunks * NV * GDN_C * D);
+    __half *pKsc = dalloc<__half>((size_t)n_chunks * NV * GDN_C * D);
     float *pG = dalloc<float>((size_t)n_chunks * NV * GDN_C);
     float *po = dalloc<float>((size_t)M * VD), *py = dalloc<float>((size_t)M * VD);
 

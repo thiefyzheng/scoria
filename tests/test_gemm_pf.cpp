@@ -141,7 +141,7 @@ int main() {
         float ms; CK(hipEventElapsedTime(&ms, t0, t1));
         double us = ms * 1000.0 / 50.0;
         double tflops = (2.0 * M * N * K) / (us * 1e6);
-        printf("bench i8g64 M=256 N=12288 K=2048: %.1f us (%.1f TFLOPS)\n", us, tflops);
+        printf("bench i8g64 (f16 wmma) M=256 N=12288 K=2048: %.1f us (%.1f TFLOPS)\n", us, tflops);
         CK(hipFree(dX)); CK(hipFree(dY)); CK(hipFree(dW)); CK(hipFree(dS));
     }
     return 0;

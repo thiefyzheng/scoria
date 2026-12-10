@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kvb = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefill")) {
-            prefill_chunk = scoria::Model::PMAX;
+            prefill_chunk = -1;
             if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') prefill_chunk = atoi(argv[++i]);
         }
         else if (!strcmp(argv[i], "--ids-file") && i + 1 < argc) {
@@ -65,10 +65,11 @@ int main(int argc, char** argv) {
     int pos = seek, next = -1;
     if (seek) m.seek(seek);
     auto tp = std::chrono::steady_clock::now();
-    if (prefill_chunk > 0) {
+    if (prefill_chunk != 0) {
+        const int pchunk = prefill_chunk < 0 ? m.prefill_max() : std::min(prefill_chunk, m.prefill_max());
         size_t nchunks = 0;
-        for (size_t i = 0; i < ids.size(); i += prefill_chunk) {
-            const int M = (int)std::min<size_t>(prefill_chunk, ids.size() - i);
+        for (size_t i = 0; i < ids.size(); i += pchunk) {
+            const int M = (int)std::min<size_t>(pchunk, ids.size() - i);
             const bool is_last = (i + M == ids.size());
             next = m.prefill_chunk(ids.data() + i, M, pos, is_last);
             pos += M;
@@ -81,7 +82,7 @@ int main(int argc, char** argv) {
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         printf("prefilled %zu tokens in %zu chunks (C=%d) in %.3f s = %.1f tok/s, %.3f ms/chunk\n",
-               ids.size(), nchunks, prefill_chunk, s, ids.size() / s, 1000 * s / nchunks);
+               ids.size(), nchunks, pchunk, s, ids.size() / s, 1000 * s / nchunks);
         m.print_profile();
         if (gen > 0) {
             std::vector<int> out;

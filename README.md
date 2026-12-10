@@ -10,8 +10,8 @@ which has no FP8/FP4 units.
 - **Context:** 64K with int8 KV.
 - **Formats:** int8 dense layers; q4/q5 or llama.cpp K-quant (Q4_K/Q5_K/Q6_K) experts; the 20 GB PLE n-gram table
   in host RAM.
-- **Prefill:** **2.9K–3.5K tok/s** (2,880 tok/s at 512, 3,442 at 2K, 3,456 at 8K, 3,431 at 32K — ~9.6 s for 32K tokens)
-  via chunked WMMA GEMMs, grouped MoE, and chunked WY/UT GDN, matching llama.cpp Vulkan on the same card (2,791 / 3,514 / 3,455 tok/s at 512 / 2K / 8K with UD-Q4_K_XL).
+- **Prefill:** **3.1K–4.6K tok/s** (3,079 tok/s at 512, 4,492 at 2K, 4,586 at 8K, 4,495 at 32K — ~7.3 s for 32K tokens)
+  via chunked WMMA GEMMs, grouped MoE, and chunked WY/UT GDN, **10–33% faster** than llama.cpp Vulkan on the same card (2,791 / 3,514 / 3,455 tok/s at 512 / 2K / 8K with UD-Q4_K_XL).
 
 ## Layout
 

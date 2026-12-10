@@ -52,12 +52,13 @@ public:
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
     // argmax of every position to out[M]; batch_logits(m) gives position m's logits. Bit-identical to M step() calls.
     static constexpr int MMAX = 8;
-    static constexpr int PMAX = 512;
+    static constexpr int PMAX = 1024;
     void step_batch(const int* tokens, int M, int pos0, int* out);
     const std::vector<float>& batch_logits(int m);
-    // Chunked prefill for n (1..PMAX) tokens at pos0..pos0+n-1 using WMMA GEMMs, grouped MoE, and chunked GDN.
+    // Chunked prefill for n (1..prefill_max()) tokens at pos0..pos0+n-1 using WMMA GEMMs, grouped MoE, and chunked GDN.
     // Copies the last token's residual into b_.res[0] (for MTP). If want_logits, computes lm_head on the last token
     // into logits_d_ (readable via logits() / topk(false, 1, ...)) and returns its argmax; else returns -1.
+    int prefill_max();
     int prefill_chunk(const int* tokens, int n, int pos0, bool want_logits = true);
     // Feed M (1..MMAX) pairs (pf_.res[row0..row0+M-1], tokens[0..M-1]) into MTP at positions pos0..pos0+M-1.
     int mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0);
