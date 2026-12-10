@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
     int seek = 0;
     bool quiet = false;
     int batch = 0;   // --batch M: feed the ids M per step_batch
+    int prefill_chunk = 0; // --prefill [C]: feed the ids via prefill_chunk (default PMAX)
     int kvb = 0;   // 0 = auto   // no per-position top-5 (and no logits copy) while feeding ids
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
@@ -33,6 +34,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
         else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kvb = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prefill")) {
+            prefill_chunk = scoria::Model::PMAX;
+            if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') prefill_chunk = atoi(argv[++i]);
+        }
         else if (!strcmp(argv[i], "--ids-file") && i + 1 < argc) {
             FILE* f = fopen(argv[++i], "r");
             if (!f) { perror("ids-file"); return 2; }
@@ -60,6 +65,35 @@ int main(int argc, char** argv) {
     int pos = seek, next = -1;
     if (seek) m.seek(seek);
     auto tp = std::chrono::steady_clock::now();
+    if (prefill_chunk > 0) {
+        size_t nchunks = 0;
+        for (size_t i = 0; i < ids.size(); i += prefill_chunk) {
+            const int M = (int)std::min<size_t>(prefill_chunk, ids.size() - i);
+            const bool is_last = (i + M == ids.size());
+            next = m.prefill_chunk(ids.data() + i, M, pos, is_last);
+            pos += M;
+            ++nchunks;
+        }
+        if (df) {
+            const auto& lg = m.logits();
+            fwrite(lg.data(), 4, lg.size(), df);
+            fclose(df);
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+        printf("prefilled %zu tokens in %zu chunks (C=%d) in %.3f s = %.1f tok/s, %.3f ms/chunk\n",
+               ids.size(), nchunks, prefill_chunk, s, ids.size() / s, 1000 * s / nchunks);
+        m.print_profile();
+        if (gen > 0) {
+            std::vector<int> out;
+            auto t1 = std::chrono::steady_clock::now();
+            for (int i = 0; i < gen; ++i) { out.push_back(next); next = m.step(next, pos++); }
+            const double gs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            printf("generated:");
+            for (int t : out) printf(" %d", t);
+            printf("\n%d tokens in %.3f s = %.1f tok/s\n", gen, gs, gen / gs);
+        }
+        return 0;
+    }
     if (batch > 0) {   // teacher-forced in chunks of M (last chunk may be shorter)
         std::vector<int> out(batch);
         size_t nsteps = 0;

@@ -52,8 +52,15 @@ public:
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
     // argmax of every position to out[M]; batch_logits(m) gives position m's logits. Bit-identical to M step() calls.
     static constexpr int MMAX = 8;
+    static constexpr int PMAX = 256;
     void step_batch(const int* tokens, int M, int pos0, int* out);
     const std::vector<float>& batch_logits(int m);
+    // Chunked prefill for n (1..PMAX) tokens at pos0..pos0+n-1 using WMMA GEMMs, grouped MoE, and chunked GDN.
+    // Copies the last token's residual into b_.res[0] (for MTP). If want_logits, computes lm_head on the last token
+    // into logits_d_ (readable via logits() / topk(false, 1, ...)) and returns its argmax; else returns -1.
+    int prefill_chunk(const int* tokens, int n, int pos0, bool want_logits = true);
+    // Feed M (1..MMAX) pairs (pf_.res[row0..row0+M-1], tokens[0..M-1]) into MTP at positions pos0..pos0+M-1.
+    int mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0);
     // Speculative verify: step_batch that also keeps every token's recurrent state (M <= spec_max); commit(a) then
     // keeps tokens 0..a of the window (state and history), dropping the rest.
     void step_verify(const int* tokens, int M, int pos0, int* out);
@@ -83,6 +90,10 @@ private:
     void enqueue(int parity);   // the whole decode step on st_ (graph-capturable)
     struct Batch;
     void alloc_batch(Batch& B);
+    struct PrefillBuf;
+    void alloc_prefill();
+    void gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int M);
+    void hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g);
     void enqueue_batch(int M, int parity0, bool keep);   // M-token step on st_ (graph-capturable)
     void enqueue_mtp(int M, bool topk, bool staged = true);
     void hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
@@ -157,6 +168,7 @@ private:
         float *emb_pin, *ple_pin;
         int *pos_pin, *out_pin;
     } b_{}, mb_{};
+    PrefillBuf* pf_ = nullptr;
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;

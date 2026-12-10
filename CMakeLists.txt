@@ -41,6 +41,16 @@ set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)
 target_compile_options(test_hc PRIVATE -munsafe-fp-atomics)
 target_link_libraries(test_hc PRIVATE scoria_core)
 
+add_executable(test_gemm_pf tests/test_gemm_pf.cpp)
+set_source_files_properties(tests/test_gemm_pf.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_gemm_pf PRIVATE hip::host)
+target_include_directories(test_gemm_pf PRIVATE src)
+
+add_executable(test_gdn_pf tests/test_gdn_pf.cpp)
+set_source_files_properties(tests/test_gdn_pf.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_gdn_pf PRIVATE hip::host)
+target_include_directories(test_gdn_pf PRIVATE src)
+
 add_executable(scoria-run src/scoria_run.cpp)
 set_source_files_properties(src/scoria_run.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(scoria-run PRIVATE scoria_core)

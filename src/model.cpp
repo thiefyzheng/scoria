@@ -20,6 +20,11 @@
 #include "kernels/ple.h"
 #include "kernels/qsa.h"
 #include "kernels/sample.h"
+#include "kernels/gemm_pf.h"
+#include "kernels/ops_pf.h"
+#include "kernels/moe_pf.h"
+#include "kernels/gdn_pf.h"
+#include "kernels/qsa_pf.h"
 #include "nlohmann/json.hpp"
 
 namespace scoria {
@@ -153,7 +158,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         // Allocated after this decision, so budget them here: one recurrent-state copy for the server's prompt
         // snapshot (allocated lazily on the first request) and one per verify position for rollback.
         const size_t state = ((size_t)n_gdn * (gdn::NV * gdn::D * gdn::D + gdn::CONV * 3) + (size_t)hc::HD * ple::ST) * 4;
-        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX));
+        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX)) + (96ull << 20);
         kv8_ = kv16 + later + (600ull << 20) > vfree;
     } else {
         kv8_ = opt_.kv_bits == 8;
@@ -1367,6 +1372,288 @@ const std::vector<float>& Model::logits() {
         logits_valid_ = true;
     }
     return logits_h_;
+}
+
+// ---- Chunked prefill (M up to PMAX = 256): WMMA dense GEMMs, grouped MoE WMMA, chunked WY/UT GDN, batched QSA ----
+struct Model::PrefillBuf {
+    static constexpr int TS = 12288;   // max dense projection output width (qkvz = 12288)
+    static constexpr int MAX_TILES = (PMAX * 8) / 16 + 256;
+    float *res, *xn, *mixed, *blk, *tmp, *tmp2, *lo_raw, *lo, *inject;
+    float *emb, *ple_dev, *ple_val;
+    float *ab, *rlogits, *w, *sgate;
+    int *ids, *pos;
+    // MoE grouped buffers (moe_y is 16 MB; also aliased for GDN chunk intermediates and QSA score sub-batches)
+    int *sorted_tok, *sorted_slot, *n_tiles;
+    float *sorted_w, *moe_y;
+    __half *moe_eh;
+    pf::MoETile *tiles;
+    // QSA buffers
+    float *iq;
+    int *selg, *nsel;
+    // Host pinned staging
+    float *emb_pin, *ple_pin;
+    int *pos_pin;
+};
+
+void Model::alloc_prefill() {
+    if (pf_) return;
+    auto* p = new PrefillBuf{};
+    p->res     = dalloc<float>((size_t)PMAX * hc::HD);          // 8 MB
+    p->xn      = dalloc<float>((size_t)PMAX * hc::HD);          // 8 MB (also aliases GDN q/k/v, QSA qf/qgate)
+    p->mixed   = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
+    p->blk     = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
+    p->tmp     = dalloc<float>((size_t)PMAX * PrefillBuf::TS);  // 12 MB
+    p->tmp2    = dalloc<float>((size_t)PMAX * 8192);            // 8 MB
+    p->lo_raw  = dalloc<float>((size_t)PMAX * hc::NOP);         // 0.28 MB
+    p->lo      = dalloc<float>((size_t)PMAX * hc::LR);          // 0.26 MB
+    p->inject  = dalloc<float>((size_t)PMAX * 4);               // 4 KB
+    p->emb     = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
+    p->ple_dev = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
+    p->ple_val = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
+    p->ab      = dalloc<float>((size_t)PMAX * 2 * gdn::NV);     // 64 KB
+    p->rlogits = dalloc<float>((size_t)PMAX * 256);             // 256 KB
+    p->w       = dalloc<float>((size_t)PMAX * 8);               // 8 KB
+    p->sgate   = dalloc<float>(PMAX);                           // 1 KB
+    p->ids     = dalloc<int>((size_t)PMAX * 8);                 // 8 KB
+    p->pos     = dalloc<int>(PMAX);                             // 1 KB
+    p->sorted_tok  = dalloc<int>((size_t)PMAX * 8);
+    p->sorted_slot = dalloc<int>((size_t)PMAX * 8);
+    p->sorted_w    = dalloc<float>((size_t)PMAX * 8);
+    p->tiles       = dalloc<pf::MoETile>(PrefillBuf::MAX_TILES);
+    p->n_tiles     = dalloc<int>(1);
+    p->moe_eh      = dalloc<__half>((size_t)PMAX * 8 * moe::F); // 2 MB
+    p->moe_y       = dalloc<float>((size_t)PMAX * 8 * moe::H);  // 16 MB
+    p->iq          = dalloc<float>((size_t)PMAX * qsa::IH * qsa::ID); // 512 KB
+    p->selg        = dalloc<int>((size_t)PMAX * qsa::BUDGET_G); // 512 KB
+    p->nsel        = dalloc<int>(PMAX);
+    HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)PMAX * hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)PMAX * hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&p->pos_pin, PMAX * 4));
+    pf_ = p;
+}
+
+void Model::gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int M) {
+    pf::gemm_i8g64<<<dim3((m.N + 63) / 64, (M + 63) / 64), 128, 0, st_>>>(
+        m.codes, m.scales, x, xs, y, ys, M, m.N, m.K);
+}
+
+void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
+    PrefillBuf* p = pf_;
+    pf::hc_norm_combine_pf<<<dim3(hc::HC, M), 256, 0, st_>>>(
+        p->res, g, p->xn, pending ? p->blk : nullptr, p->inject);
+    pf::gemm_i8g64_t<<<dim3((hc::NO + 31) / 32, (M + 31) / 32), 128, 0, st_>>>(
+        dc, ds, hc::NOP, p->xn, hc::HD, p->lo_raw, hc::NOP, M, hc::NO, hc::HD, 1.f / hc::HC);
+    pf::hc_lo_inject_pf<<<M, 288, 0, st_>>>(p->lo_raw, hc::NOP, p->lo, p->inject);
+    gemm_pf(up, p->lo, hc::LR, p->tmp, hc::HD, M);
+    pf::hc_gate_mix_pf<<<dim3(hc::NE / 256, M), 256, 0, st_>>>(p->xn, p->tmp, hc::HD, p->mixed);
+    pending = false;
+}
+
+int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
+    if (n < 1 || n > PMAX) throw std::runtime_error("prefill_chunk: n out of range");
+    if (pos0 != (int)tokens_.size()) throw std::runtime_error("prefill_chunk: positions must be fed in order");
+    if (pos0 + n > opt_.max_ctx) throw std::runtime_error("prefill_chunk: context full");
+    alloc_prefill();
+    PrefillBuf* p = pf_;
+    for (int t = 0; t < n; ++t) tokens_.push_back(tokens[t]);
+    logits_valid_ = false;
+    blogits_m_ = -1;
+
+    // Host staging: token embeddings, PLE n-gram rows (all n tokens in one CPU pass), positions
+    stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, n, p->emb_pin);
+    for (int t = 0; t < n; ++t) {
+        if (has_ple_) ple_embed_to(pos0 + t, p->ple_pin + (size_t)t * hc::NE);
+        p->pos_pin[t] = pos0 + t;
+    }
+
+    pn_ = 0;
+    mark("(start)");
+    HIPCHECK(hipMemcpyAsync(p->pos, p->pos_pin, n * 4, hipMemcpyHostToDevice, st_));
+    HIPCHECK(hipMemcpyAsync(p->emb, p->emb_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    if (has_ple_) HIPCHECK(hipMemcpyAsync(p->ple_dev, p->ple_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    pf::bcast4_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->emb, p->res);
+    mark("pf io/embed");
+
+    const int par_in = pos0 & 1;
+    const int par_out = (pos0 + n) & 1;
+    const int n_chunks = (n + pf::GDN_C - 1) / pf::GDN_C;
+    const int max_tiles = (n * 8 + 15) / 16 + 256;
+    bool pending = false;
+
+    for (int l = 0; l < n_layers_; ++l) {
+        LayerW* w = L_[l];
+        if (w->ple) {
+            if (pending) {
+                pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
+                pending = false;
+            }
+            gemm_pf(w->pk, p->ple_dev, hc::NE, p->tmp, hc::HD, n);
+            gemm_pf(w->pv, p->ple_dev, hc::NE, p->ple_val, hc::NE, n);
+            pf::ple_mix_pf<<<ple::HC, 1024, 0, st_>>>(n, p->tmp, hc::HD, p->ple_val, hc::NE, p->res,
+                                                      w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
+            mark("pf ple");
+        }
+        hc_mix_pf(n, pending, w->ad_c, w->ad_s, w->a_up, w->a_gam);
+        mark("pf hc attn");
+
+        if (w->gdn) {
+            constexpr int TS = PrefillBuf::TS;
+            gemm_pf(w->qkvz, p->mixed, hc::NE, p->tmp, TS, n);
+            pf::gemm_bf16<<<dim3((2 * gdn::NV + 31) / 32, (n + 31) / 32), 128, 0, st_>>>(
+                w->pa, p->mixed, hc::NE, p->ab, 2 * gdn::NV, n, 2 * gdn::NV, hc::NE);
+            mark("pf gdn in");
+
+            // Alias GDN scratch inside xn (8 MB) and moe_y (16 MB) — neither is live here
+            float* gq = p->xn;
+            float* gk = gq + (size_t)n * gdn::KD;
+            float* gv = gk + (size_t)n * gdn::KD;
+            float* gW = p->moe_y;
+            float* gU = gW + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
+            float* gKsc = gU + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
+            float* gP = gKsc + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
+            float* gG = gP + (size_t)n_chunks * gdn::NV * pf::GDN_C * pf::GDN_C;
+            float* gg = gG + (size_t)n_chunks * gdn::NV * pf::GDN_C;
+            float* gb = gg + (size_t)n * gdn::NV;
+            float* go = p->tmp2;
+            float* gy = p->tmp2 + (size_t)n * gdn::VD;
+
+            const int conv_dst = par_in ^ 1;
+            pf::gdn_conv_pf<<<dim3(gdn::CONV / 256, n), 256, 0, st_>>>(
+                n, p->tmp, TS, w->conv_w, w->conv[par_in], w->conv[conv_dst], gq, gk, gv);
+            if (conv_dst != par_out)
+                HIPCHECK(hipMemcpyAsync(w->conv[par_out], w->conv[conv_dst], gdn::CONV * 3 * 4, hipMemcpyDeviceToDevice, st_));
+            pf::gdn_l2_gate_pf<<<dim3(2 * gdn::NK + 1, n), 128, 0, st_>>>(
+                gq, gk, p->ab, 2 * gdn::NV, w->A_log, w->dt_bias, gg, gb);
+            pf::gdn_chunk_prep_pf<<<dim3(gdn::NV, n_chunks), 128, 0, st_>>>(
+                n, gq, gk, gv, gg, gb, gP, gW, gU, gKsc, gG);
+            pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 4), 128, 0, st_>>>(
+                n, n_chunks, gq, gP, gW, gU, gKsc, gG, w->rec, go);
+            pf::gdn_norm_gate_pf<<<dim3(gdn::NV, n), 128, 0, st_>>>(
+                go, p->tmp + gdn::CONV, TS, w->norm_w, gy, gdn::VD);
+            mark("pf gdn core");
+
+            gemm_pf(w->out, gy, gdn::VD, p->blk, hc::NE, n);
+            mark("pf gdn out");
+        } else {
+            constexpr int TS = PrefillBuf::TS;
+            gemm_pf(w->qkvi, p->mixed, hc::NE, p->tmp, TS, n);
+            mark("pf qsa in");
+
+            float* q = p->tmp;
+            float* k = q + 8192;
+            float* v = k + 512;
+            float* ix = v + 512;
+            float* qf = p->xn;
+            float* qgate = p->xn + (size_t)n * qsa::NH * qsa::HD;
+            float* att = p->tmp2;
+
+            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256, 0, st_>>>(q, k, v, w->qp, w->qc, p->pos, qf, qgate, TS);
+            qsa::prep_index<<<dim3(qsa::IH + 1, n), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, p->pos, p->iq, TS);
+            mark("pf qsa prep");
+
+            const int max_ng = (pos0 + n) / qsa::GS;
+            const int ss = max_ng + 1;
+            const int sb = std::max(1, std::min(n, (int)((size_t)PMAX * 8 * moe::H / std::max(1, ss))));
+            for (int off = 0; off < n; off += sb) {
+                const int m_sub = std::min(sb, n - off);
+                if (max_ng > qsa::BUDGET_G) {
+                    const int sblk = (max_ng + 7) / 8;
+                    qsa::index_scores<<<dim3(sblk, m_sub), 256, 0, st_>>>(
+                        p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, p->pos + off, p->moe_y, ss);
+                }
+                qsa::select_topk2<<<dim3(1, m_sub), 1024, 0, st_>>>(
+                    p->moe_y, p->pos + off, p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss);
+            }
+            mark("pf qsa select");
+
+            if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, n), 256, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
+            else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, n), 256, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
+            mark("pf qsa attn");
+
+            gemm_pf(w->o, att, qsa::NH * qsa::HD, p->blk, hc::NE, n);
+            mark("pf qsa out");
+        }
+        pending = true;
+
+        hc_mix_pf(n, pending, w->md_c, w->md_s, w->m_up, w->m_gam);
+        mark("pf hc mlp");
+
+        // Router (bf16 GEMM + top-8 + shared_expert_gate)
+        pf::gemm_bf16<<<dim3(256 / 32, (n + 31) / 32), 128, 0, st_>>>(
+            w->router, p->mixed, hc::NE, p->rlogits, 256, n, 256, hc::NE);
+        pf::router_topk_pf<<<n, 32, 0, st_>>>(p->rlogits, 256, w->sgate, p->mixed, hc::NE, p->ids, p->w, p->sgate);
+        pf::bucket_experts_pf<<<1, 256, 0, st_>>>(n, p->ids, p->w, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles);
+        mark("pf route+bucket");
+
+        // Shared expert (WMMA GEMMs)
+        gemm_pf(w->sh_gu, p->mixed, hc::NE, p->tmp, 2 * moe::F, n);
+        pf::shexp_silu_pf<<<dim3(moe::F / 256, n), 256, 0, st_>>>(p->tmp, 2 * moe::F, p->tmp2, moe::F);
+        gemm_pf(w->sh_d, p->tmp2, moe::F, p->tmp, hc::NE, n);
+        mark("pf shexp");
+
+        // Routed experts grouped WMMA GEMM
+        moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) {
+            pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 64, max_tiles), 128, 0, st_>>>(
+                w->ew_g, w->ew_u, p->mixed, hc::NE, p->sorted_tok, p->tiles, p->n_tiles, p->moe_eh);
+        });
+        mark("pf moe gateup");
+        moe2::dn_fmt(w->df, [&](auto D) {
+            pf::moe_down_pf<decltype(D)::value><<<dim3(moe::H / 64, max_tiles), 128, 0, st_>>>(
+                w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, p->moe_y);
+        });
+        pf::moe_reduce_pf<<<dim3(moe::H / 256, n), 256, 0, st_>>>(p->moe_y, p->tmp, hc::NE, p->sgate, p->blk);
+        mark("pf moe down");
+        pending = true;
+    }
+
+    // Apply final pending residual combine for all n tokens (so pf_.res holds final h for MTP)
+    if (pending) {
+        pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
+        pending = false;
+    }
+    // Copy last token's res into b_.res[0] so Generator::generate() can draft from it
+    HIPCHECK(hipMemcpyAsync(b_.res, p->res + (size_t)(n - 1) * hc::HD, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+
+    int argmax = -1;
+    if (want_logits) {
+        // Run final hc mixer + lm_head on ONLY the last token (n - 1)
+        const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+        pf::hc_norm_combine_pf<<<dim3(hc::HC, 1), 256, 0, st_>>>(
+            p->res + (size_t)(n - 1) * hc::HD, gam_all_, p->xn, nullptr, nullptr);
+        pf::gemm_i8g64_t<<<dim3((hc::LR + 31) / 32, 1), 128, 0, st_>>>(
+            fin_codes_, fin_scales_, hc::NOP, p->xn, hc::HD, p->lo_raw, hc::NOP, 1, hc::LR, hc::HD, 1.f / hc::HC);
+        pf::hc_lo_inject_pf<<<1, 288, 0, st_>>>(p->lo_raw, hc::NOP, p->lo, p->inject);
+        gemm_pf(up, p->lo, hc::LR, p->tmp, hc::HD, 1);
+        pf::hc_gate_mix_pf<<<dim3(hc::NE / 256, 1), 256, 0, st_>>>(p->xn, p->tmp, hc::HD, p->mixed);
+        gemv(mat("lm_head.weight"), p->mixed, logits_d_);
+        gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
+        HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
+        mark("pf final+head");
+    }
+    HIPCHECK(hipStreamSynchronize(st_));
+    if (prof_) {
+        for (int i = 1; i < pn_; ++i) {
+            float ms; HIPCHECK(hipEventElapsedTime(&ms, pev_[i - 1], pev_[i]));
+            psum_[plab_[i]] += ms;
+            pcnt_[plab_[i]] += 1;
+        }
+        ++psteps_;
+    }
+    if (want_logits) argmax = *out_pin_;
+    return argmax;
+}
+
+int Model::mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0) {
+    if (!mtp_) throw std::runtime_error("mtp_prefill_from_pf: model loaded without MTP");
+    if (!pf_) throw std::runtime_error("mtp_prefill_from_pf: no prefill buffer");
+    if (M < 1 || M > MMAX || pos0 + M > opt_.max_ctx) throw std::runtime_error("mtp_prefill_from_pf: bad window");
+    HIPCHECK(hipMemcpyAsync(mtp_hin_, pf_->res + (size_t)row0 * hc::HD, (size_t)M * hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+    stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, M, mb_.emb_pin);
+    for (int t = 0; t < M; ++t) mb_.pos_pin[t] = pos0 + t;
+    run_graph(mgraph_, M, [&] { enqueue_mtp(M, false); });
+    HIPCHECK(hipStreamSynchronize(st_));
+    mtp_last_ = M - 1;
+    return dvocab_[mb_.out_pin[M - 1]];
 }
 
 }  // namespace scoria

@@ -70,6 +70,27 @@ public:
     // Feed prompt[from..] (the model holds prompt[0..from)) and return the first generated token.
     int prefill(const std::vector<int>& prompt, int from, Sampler& S) {
         const int n = (int)prompt.size();
+        const int rem = n - from;
+        if (rem > 16) {
+            int argmax = -1;
+            for (int p = from; p < n; p += Model::PMAX) {
+                const int M = std::min((int)Model::PMAX, n - p);
+                const bool is_last = (p + M == n);
+                argmax = m_.prefill_chunk(prompt.data() + p, M, p, is_last);
+                const int pairs = std::min(M, n - 1 - p);
+                if (kmax_ && pairs > 0) {
+                    for (int r = 0; r < pairs; r += Model::MMAX) {
+                        const int sub = std::min((int)Model::MMAX, pairs - r);
+                        m_.mtp_prefill_from_pf(r, prompt.data() + p + r + 1, sub, p + r + 1);
+                    }
+                }
+            }
+            last_row_ = 0;
+            if (S.greedy()) return argmax;
+            const float* v; const int* id;
+            m_.topk(false, 1, &v, &id);
+            return S.sample(v, id);
+        }
         std::vector<int> out(Model::MMAX);
         int last_rows = 0;
         for (int p = from; p < n; p += Model::MMAX) {
