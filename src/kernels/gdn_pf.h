@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
     __shared__ float sBeta[GDN_C];
     __shared__ float sL[GDN_C][GDN_C + 1];  // 16.25 KB
     __shared__ float sA[GDN_C][GDN_C + 1];  // 16.25 KB
-    __shared__ _Float16 sK[GDN_C][gdn::D + 8]; // 17.4 KB  -> total ~50 KB LDS
+    __shared__ alignas(16) _Float16 sK[GDN_C][gdn::D + 8]; // 17.4 KB (136 halfs = 272B = 16B aligned!)
 
     // Load g, beta and compute cumsum G in thread 0
     if (tid < GDN_C) {
@@ -146,14 +146,10 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
     {
         f32x8 c00 = {}, c01 = {}, c10 = {}, c11 = {};
         for (int ks = 0; ks < gdn::D; ks += 16) {
-            f16x16 a0, a1, b0, b1;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = sK[wm + lr][ks + i];
-                a1[i] = sK[wm + 16 + lr][ks + i];
-                b0[i] = sK[wn + lr][ks + i];
-                b1[i] = sK[wn + 16 + lr][ks + i];
-            }
+            const f16x16 a0 = ld_f16x16(&sK[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&sK[wm + 16 + lr][ks]);
+            const f16x16 b0 = ld_f16x16(&sK[wn + lr][ks]);
+            const f16x16 b1 = ld_f16x16(&sK[wn + 16 + lr][ks]);
             c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c00);
             c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, c01);
             c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
@@ -218,11 +214,11 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
     for (int d0 = 0; d0 < gdn::D; d0 += 64) {
         f32x8 c00 = {}, c01 = {}, c10 = {}, c11 = {};
         for (int ks = 0; ks < GDN_C; ks += 16) {
-            f16x16 a0, a1, b0, b1;
+            const f16x16 a0 = ld_f16x16(&sAf[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&sAf[wm + 16 + lr][ks]);
+            f16x16 b0, b1;
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                a0[i] = sAf[wm + lr][ks + i];
-                a1[i] = sAf[wm + 16 + lr][ks + i];
                 b0[i] = sK[ks + i][d0 + wn + lr];
                 b1[i] = sK[ks + i][d0 + wn + 16 + lr];
             }
@@ -253,11 +249,11 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
     for (int d0 = 0; d0 < gdn::D; d0 += 64) {
         f32x8 c00 = {}, c01 = {}, c10 = {}, c11 = {};
         for (int ks = 0; ks < GDN_C; ks += 16) {
-            f16x16 a0, a1, b0, b1;
+            const f16x16 a0 = ld_f16x16(&sAf[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&sAf[wm + 16 + lr][ks]);
+            f16x16 b0, b1;
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                a0[i] = sAf[wm + lr][ks + i];
-                a1[i] = sAf[wm + 16 + lr][ks + i];
                 b0[i] = sK[ks + i][d0 + wn + lr];
                 b1[i] = sK[ks + i][d0 + wn + 16 + lr];
             }
@@ -292,14 +288,10 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
         }
         __syncthreads();
         for (int ks = 0; ks < 64; ks += 16) {
-            f16x16 a0, a1, b0, b1;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = sAf[wm + lr][ks + i];
-                a1[i] = sAf[wm + 16 + lr][ks + i];
-                b0[i] = sK[wn + lr][d0 + ks + i];
-                b1[i] = sK[wn + 16 + lr][d0 + ks + i];
-            }
+            const f16x16 a0 = ld_f16x16(&sAf[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&sAf[wm + 16 + lr][ks]);
+            const f16x16 b0 = ld_f16x16(&sK[wn + lr][d0 + ks]);
+            const f16x16 b1 = ld_f16x16(&sK[wn + 16 + lr][d0 + ks]);
             p00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, p00);
             p01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, p01);
             p10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, p10);
@@ -371,9 +363,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
         }
     }
 
-    __shared__ _Float16 sS[32][gdn::D + 8];   // 8.7 KB: S_tile in fp16
-    __shared__ _Float16 sA[GDN_C][64 + 8];    // 9.2 KB: tile of W, Q, P, or K_sc
-    __shared__ _Float16 sU[GDN_C][32 + 8];    // 5.1 KB: U_tile [64, 32] in fp16
+    __shared__ alignas(16) _Float16 sS[32][gdn::D + 8];   // 8.7 KB: S_tile in fp16
+    __shared__ alignas(16) _Float16 sA[GDN_C][64 + 8];    // 9.2 KB: tile of W, Q, P, or K_sc
+    __shared__ alignas(16) _Float16 sU[GDN_C][32 + 8];    // 5.1 KB: U_tile [64, 32] in fp16
     __shared__ float sG[GDN_C];               // 0.25 KB
 
     for (int ck = 0; ck < n_chunks; ++ck) {
@@ -403,13 +395,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
             }
             __syncthreads();
             for (int ks = 0; ks < 64; ks += 16) {
-                f16x16 a0, a1, b;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    a0[i] = sA[wm + lr][ks + i];
-                    a1[i] = sA[wm + 16 + lr][ks + i];
-                    b[i]  = sS[wn + lr][d0 + ks + i];
-                }
+                const f16x16 a0 = ld_f16x16(&sA[wm + lr][ks]);
+                const f16x16 a1 = ld_f16x16(&sA[wm + 16 + lr][ks]);
+                const f16x16 b  = ld_f16x16(&sS[wn + lr][d0 + ks]);
                 ws0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, ws0);
                 ws1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, ws1);
             }
@@ -434,13 +422,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
             }
             __syncthreads();
             for (int ks = 0; ks < 64; ks += 16) {
-                f16x16 a0, a1, b;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    a0[i] = sA[wm + lr][ks + i];
-                    a1[i] = sA[wm + 16 + lr][ks + i];
-                    b[i]  = sS[wn + lr][d0 + ks + i];
-                }
+                const f16x16 a0 = ld_f16x16(&sA[wm + lr][ks]);
+                const f16x16 a1 = ld_f16x16(&sA[wm + 16 + lr][ks]);
+                const f16x16 b  = ld_f16x16(&sS[wn + lr][d0 + ks]);
                 qs0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, qs0);
                 qs1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, qs1);
             }

@@ -52,7 +52,7 @@ public:
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
     // argmax of every position to out[M]; batch_logits(m) gives position m's logits. Bit-identical to M step() calls.
     static constexpr int MMAX = 8;
-    static constexpr int PMAX = 256;
+    static constexpr int PMAX = 512;
     void step_batch(const int* tokens, int M, int pos0, int* out);
     const std::vector<float>& batch_logits(int m);
     // Chunked prefill for n (1..PMAX) tokens at pos0..pos0+n-1 using WMMA GEMMs, grouped MoE, and chunked GDN.
@@ -102,7 +102,7 @@ private:
     void run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::function<void()>& fn);
     void load_mtp();
     void gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M);
-    void ple_embed_to(int pos, float* dst);
+    void ple_embed_to(int pos, float* dst, int seg = -1);
 
     Pack pack_;
     ModelOptions opt_;

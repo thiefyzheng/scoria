@@ -3,6 +3,7 @@
 #include <chrono>
 #include <algorithm>
 #include <atomic>
+#include <thread>
 #include "model.h"
 
 #include <cmath>
@@ -158,7 +159,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         // Allocated after this decision, so budget them here: one recurrent-state copy for the server's prompt
         // snapshot (allocated lazily on the first request) and one per verify position for rollback.
         const size_t state = ((size_t)n_gdn * (gdn::NV * gdn::D * gdn::D + gdn::CONV * 3) + (size_t)hc::HD * ple::ST) * 4;
-        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX)) + (96ull << 20);
+        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX)) + (144ull << 20);
         kv8_ = kv16 + later + (600ull << 20) > vfree;
     } else {
         kv8_ = opt_.kv_bits == 8;
@@ -626,10 +627,12 @@ void Model::gemv(const Mat& m, const float* x, float* y) {
 // host: hashed n-gram rows for the token at pos -> emb_h_ (f32 [16 heads x 128]) -> emb_d_
 void Model::ple_embed(int pos) { ple_embed_to(pos, ple_pin_); }
 
-void Model::ple_embed_to(int pos, float* dst) {
-    int seg = 0;
-    for (int j = pos - 1; j >= 0; --j)
-        if (tokens_[j] == eos_) { seg = j + 1; break; }
+void Model::ple_embed_to(int pos, float* dst, int seg) {
+    if (seg < 0) {
+        seg = 0;
+        for (int j = pos - 1; j >= 0; --j)
+            if (tokens_[j] == eos_) { seg = j + 1; break; }
+    }
     auto sh = [&](int s) -> int64_t { const int i = pos - s; return (i >= 0 && i >= seg) ? tokens_[i] : eos_; };
     const int64_t m2 = (sh(0) * ple_mult_[0]) ^ (sh(1) * ple_mult_[1]);
     const int64_t m3 = m2 ^ (sh(2) * ple_mult_[2]);
@@ -1378,19 +1381,17 @@ const std::vector<float>& Model::logits() {
 struct Model::PrefillBuf {
     static constexpr int TS = 12288;   // max dense projection output width (qkvz = 12288)
     static constexpr int MAX_TILES = (PMAX * 8) / 16 + 256;
+    static constexpr size_t SCRATCH_FLOATS = 8ull * 1024 * 1024;  // 32 MB shared scratch (moe_y fp16, GDN chunks, QSA scores)
     float *res, *xn, *mixed, *blk, *tmp, *tmp2, *lo_raw, *lo, *inject;
     float *emb, *ple_dev, *ple_val;
     float *ab, *rlogits, *w, *sgate;
     int *ids, *pos;
-    // MoE grouped buffers (moe_y is 16 MB; also aliased for GDN chunk intermediates and QSA score sub-batches)
     int *sorted_tok, *sorted_slot, *n_tiles;
-    float *sorted_w, *moe_y;
+    float *sorted_w, *scratch;
     __half *moe_eh;
     pf::MoETile *tiles;
-    // QSA buffers
     float *iq;
     int *selg, *nsel;
-    // Host pinned staging
     float *emb_pin, *ple_pin;
     int *pos_pin;
 };
@@ -1398,33 +1399,33 @@ struct Model::PrefillBuf {
 void Model::alloc_prefill() {
     if (pf_) return;
     auto* p = new PrefillBuf{};
-    p->res     = dalloc<float>((size_t)PMAX * hc::HD);          // 8 MB
-    p->xn      = dalloc<float>((size_t)PMAX * hc::HD);          // 8 MB (also aliases GDN q/k/v, QSA qf/qgate)
-    p->mixed   = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
-    p->blk     = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
-    p->tmp     = dalloc<float>((size_t)PMAX * PrefillBuf::TS);  // 12 MB
-    p->tmp2    = dalloc<float>((size_t)PMAX * 8192);            // 8 MB
-    p->lo_raw  = dalloc<float>((size_t)PMAX * hc::NOP);         // 0.28 MB
-    p->lo      = dalloc<float>((size_t)PMAX * hc::LR);          // 0.26 MB
-    p->inject  = dalloc<float>((size_t)PMAX * 4);               // 4 KB
-    p->emb     = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
-    p->ple_dev = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
-    p->ple_val = dalloc<float>((size_t)PMAX * hc::NE);          // 2 MB
-    p->ab      = dalloc<float>((size_t)PMAX * 2 * gdn::NV);     // 64 KB
-    p->rlogits = dalloc<float>((size_t)PMAX * 256);             // 256 KB
-    p->w       = dalloc<float>((size_t)PMAX * 8);               // 8 KB
-    p->sgate   = dalloc<float>(PMAX);                           // 1 KB
-    p->ids     = dalloc<int>((size_t)PMAX * 8);                 // 8 KB
-    p->pos     = dalloc<int>(PMAX);                             // 1 KB
+    p->res     = dalloc<float>((size_t)PMAX * hc::HD);          // 16 MB
+    p->xn      = dalloc<float>((size_t)PMAX * hc::HD);          // 16 MB (aliases GDN q/k/v, QSA qf/qgate)
+    p->mixed   = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
+    p->blk     = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
+    p->tmp     = dalloc<float>((size_t)PMAX * PrefillBuf::TS);  // 24 MB
+    p->tmp2    = dalloc<float>((size_t)PMAX * 8192);            // 16 MB
+    p->lo_raw  = dalloc<float>((size_t)PMAX * hc::NOP);
+    p->lo      = dalloc<float>((size_t)PMAX * hc::LR);
+    p->inject  = dalloc<float>((size_t)PMAX * 4);
+    p->emb     = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
+    p->ple_dev = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
+    p->ple_val = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
+    p->ab      = dalloc<float>((size_t)PMAX * 2 * gdn::NV);
+    p->rlogits = dalloc<float>((size_t)PMAX * 256);
+    p->w       = dalloc<float>((size_t)PMAX * 8);
+    p->sgate   = dalloc<float>(PMAX);
+    p->ids     = dalloc<int>((size_t)PMAX * 8);
+    p->pos     = dalloc<int>(PMAX);
     p->sorted_tok  = dalloc<int>((size_t)PMAX * 8);
     p->sorted_slot = dalloc<int>((size_t)PMAX * 8);
     p->sorted_w    = dalloc<float>((size_t)PMAX * 8);
     p->tiles       = dalloc<pf::MoETile>(PrefillBuf::MAX_TILES);
     p->n_tiles     = dalloc<int>(1);
-    p->moe_eh      = dalloc<__half>((size_t)PMAX * 8 * moe::F); // 2 MB
-    p->moe_y       = dalloc<float>((size_t)PMAX * 8 * moe::H);  // 16 MB
-    p->iq          = dalloc<float>((size_t)PMAX * qsa::IH * qsa::ID); // 512 KB
-    p->selg        = dalloc<int>((size_t)PMAX * qsa::BUDGET_G); // 512 KB
+    p->moe_eh      = dalloc<__half>((size_t)PMAX * 8 * moe::F); // 4 MB
+    p->scratch     = dalloc<float>(PrefillBuf::SCRATCH_FLOATS); // 32 MB
+    p->iq          = dalloc<float>((size_t)PMAX * qsa::IH * qsa::ID);
+    p->selg        = dalloc<int>((size_t)PMAX * qsa::BUDGET_G);
     p->nsel        = dalloc<int>(PMAX);
     HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)PMAX * hc::NE * 4));
     HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)PMAX * hc::NE * 4));
@@ -1433,7 +1434,7 @@ void Model::alloc_prefill() {
 }
 
 void Model::gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int M) {
-    pf::gemm_i8g64<<<dim3((m.N + 63) / 64, (M + 63) / 64), 128, 0, st_>>>(
+    pf::gemm_i8g64<<<dim3((m.N + 63) / 64, (M + 127) / 128), 256, 0, st_>>>(
         m.codes, m.scales, x, xs, y, ys, M, m.N, m.K);
 }
 
@@ -1459,11 +1460,32 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     logits_valid_ = false;
     blogits_m_ = -1;
 
-    // Host staging: token embeddings, PLE n-gram rows (all n tokens in one CPU pass), positions
+    // Host staging: token embeddings + PLE n-gram rows (O(1) seg tracking, multi-threaded for large chunks)
     stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, n, p->emb_pin);
-    for (int t = 0; t < n; ++t) {
-        if (has_ple_) ple_embed_to(pos0 + t, p->ple_pin + (size_t)t * hc::NE);
-        p->pos_pin[t] = pos0 + t;
+    for (int t = 0; t < n; ++t) p->pos_pin[t] = pos0 + t;
+    if (has_ple_) {
+        std::vector<int> segs(n);
+        int seg = 0;
+        for (int j = pos0 - 1; j >= 0; --j)
+            if (tokens_[j] == eos_) { seg = j + 1; break; }
+        for (int t = 0; t < n; ++t) {
+            segs[t] = seg;
+            if (tokens_[pos0 + t] == eos_) seg = pos0 + t + 1;
+        }
+        if (n >= 64) {
+            constexpr int NT = 4;
+            std::thread th[NT];
+            for (int w = 0; w < NT; ++w) {
+                const int t0 = n * w / NT, t1 = n * (w + 1) / NT;
+                th[w] = std::thread([&, t0, t1]() {
+                    for (int t = t0; t < t1; ++t)
+                        ple_embed_to(pos0 + t, p->ple_pin + (size_t)t * hc::NE, segs[t]);
+                });
+            }
+            for (int w = 0; w < NT; ++w) th[w].join();
+        } else {
+            for (int t = 0; t < n; ++t) ple_embed_to(pos0 + t, p->ple_pin + (size_t)t * hc::NE, segs[t]);
+        }
     }
 
     pn_ = 0;
@@ -1477,7 +1499,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     const int par_in = pos0 & 1;
     const int par_out = (pos0 + n) & 1;
     const int n_chunks = (n + pf::GDN_C - 1) / pf::GDN_C;
-    const int max_tiles = (n * 8 + 15) / 16 + 256;
+    const int max_tiles = (n * 8 + 31) / 32 + 256;
     bool pending = false;
 
     for (int l = 0; l < n_layers_; ++l) {
@@ -1503,11 +1525,11 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
                 w->pa, p->mixed, hc::NE, p->ab, 2 * gdn::NV, n, 2 * gdn::NV, hc::NE);
             mark("pf gdn in");
 
-            // Alias GDN scratch inside xn (8 MB) and moe_y (16 MB) — neither is live here
+            // Alias GDN scratch inside xn (16 MB) and scratch (32 MB) — neither is live here
             float* gq = p->xn;
             float* gk = gq + (size_t)n * gdn::KD;
             float* gv = gk + (size_t)n * gdn::KD;
-            float* gW = p->moe_y;
+            float* gW = p->scratch;
             float* gU = gW + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
             float* gKsc = gU + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
             float* gP = gKsc + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
@@ -1553,16 +1575,16 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
 
             const int max_ng = (pos0 + n) / qsa::GS;
             const int ss = max_ng + 1;
-            const int sb = std::max(1, std::min(n, (int)((size_t)PMAX * 8 * moe::H / std::max(1, ss))));
+            const int sb = std::max(1, std::min(n, (int)(PrefillBuf::SCRATCH_FLOATS / std::max(1, ss))));
             for (int off = 0; off < n; off += sb) {
                 const int m_sub = std::min(sb, n - off);
                 if (max_ng > qsa::BUDGET_G) {
                     const int sblk = (max_ng + 7) / 8;
                     qsa::index_scores<<<dim3(sblk, m_sub), 256, 0, st_>>>(
-                        p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, p->pos + off, p->moe_y, ss);
+                        p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, p->pos + off, p->scratch, ss);
                 }
                 qsa::select_topk2<<<dim3(1, m_sub), 1024, 0, st_>>>(
-                    p->moe_y, p->pos + off, p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss);
+                    p->scratch, p->pos + off, p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss);
             }
             mark("pf qsa select");
 
@@ -1597,11 +1619,12 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
                 w->ew_g, w->ew_u, p->mixed, hc::NE, p->sorted_tok, p->tiles, p->n_tiles, p->moe_eh);
         });
         mark("pf moe gateup");
+        __half* moe_y = reinterpret_cast<__half*>(p->scratch);
         moe2::dn_fmt(w->df, [&](auto D) {
             pf::moe_down_pf<decltype(D)::value><<<dim3(moe::H / 64, max_tiles), 128, 0, st_>>>(
-                w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, p->moe_y);
+                w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, moe_y);
         });
-        pf::moe_reduce_pf<<<dim3(moe::H / 256, n), 256, 0, st_>>>(p->moe_y, p->tmp, hc::NE, p->sgate, p->blk);
+        pf::moe_reduce_pf<<<dim3(moe::H / 256, n), 256, 0, st_>>>(moe_y, p->tmp, hc::NE, p->sgate, p->blk);
         mark("pf moe down");
         pending = true;
     }

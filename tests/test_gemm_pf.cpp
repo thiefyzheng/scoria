@@ -50,7 +50,7 @@ int main() {
         int8_t* dW = dcopy(W);
         __half* dS = dcopy(S);
         float* dY; CK(hipMalloc(&dY, M * N * 4));
-        scoria::pf::gemm_i8g64<<<dim3((N + 63) / 64, (M + 63) / 64), 128>>>(dW, dS, dX, K, dY, N, M, N, K);
+        scoria::pf::gemm_i8g64<<<dim3((N + 63) / 64, (M + 127) / 128), 256>>>(dW, dS, dX, K, dY, N, M, N, K);
         CK(hipDeviceSynchronize());
         std::vector<float> Y(M * N);
         CK(hipMemcpy(Y.data(), dY, M * N * 4, hipMemcpyDeviceToHost));
@@ -132,11 +132,11 @@ int main() {
         CK(hipMemset(dW, 1, (size_t)N * K));
         CK(hipMemset(dS, 0, (size_t)N * (K / 64) * 2));
         for (int i = 0; i < 5; ++i)
-            scoria::pf::gemm_i8g64<<<dim3((N + 63) / 64, (M + 63) / 64), 128>>>(dW, dS, dX, K, dY, N, M, N, K);
+            scoria::pf::gemm_i8g64<<<dim3((N + 63) / 64, (M + 127) / 128), 256>>>(dW, dS, dX, K, dY, N, M, N, K);
         hipEvent_t t0, t1; CK(hipEventCreate(&t0)); CK(hipEventCreate(&t1));
         CK(hipEventRecord(t0));
         for (int i = 0; i < 50; ++i)
-            scoria::pf::gemm_i8g64<<<dim3((N + 63) / 64, (M + 63) / 64), 128>>>(dW, dS, dX, K, dY, N, M, N, K);
+            scoria::pf::gemm_i8g64<<<dim3((N + 63) / 64, (M + 127) / 128), 256>>>(dW, dS, dX, K, dY, N, M, N, K);
         CK(hipEventRecord(t1)); CK(hipEventSynchronize(t1));
         float ms; CK(hipEventElapsedTime(&ms, t0, t1));
         double us = ms * 1000.0 / 50.0;
