@@ -1,0 +1,31 @@
+# Prototype: Host-RAM QSA KV Streaming up to 1M Context (`exp-kv-stream`)
+
+## Architecture
+Exploits Qwen4-35B-A3B's QSA (Indexed Sparse Attention, 10 QSA layers + optional 1 MTP layer, top-512 groups = 2,048 tokens attended per step):
+
+- **Mapped Pinned Host RAM (`hipHostMallocMapped`):** Stores the full INT8 KV cache (`H_K8`, `H_V8`, `H_Ks`, `H_Vs`) for up to **1,048,576 (1M) tokens** (~10.6 GiB for 10 QSA layers, ~11.7 GiB with MTP).
+- **XTX VRAM:**
+  - `Ik` indexer keys stay 100% resident in VRAM (`640 MiB` at 1M ctx across 10 QSA layers) so `index_scores` and `select_topk2` stay fully on-GPU.
+  - A **direct-mapped GPU hot-group cache** (`SCORIA_KV_CACHE_G`, default `8,192` groups = `32,768` tokens/layer, ~350 MiB total across 10 QSA layers) with a race-free `tag[cache_g]` array (`atomicExch(-2)` claim protocol).
+  - `qsa::cache_fetch` / `qsa::cache_fetch_pf` runs right after `select_topk2` (100% HIP-graph compatible, zero CPU-GPU sync). Any slot collision seamlessly falls back to mapped host RAM in `attn_partial` / `qsa_attn_pf` — **bit-for-bit exact**.
+- **1M `select_topk2`:** Added a streaming radix-select path inside `qsa::select_topk2` for `ng > 65,536` groups (> 256K tokens), removing the 256K context cap.
+- **Activation:** Automatic for `--ctx > 131072`, or opt-in via `SCORIA_KV_STREAM=1`.
+
+## Measured Results (`qwen4-35b-a3b-g4u5d5-i8g64.scoria`, RX 7900 XTX 24 GiB)
+
+### 1. Real 8K Prompt (`--ctx 16384 --kv 8 --prefill --gen 64`)
+| Mode | VRAM Used | Prefill (8K) | Decode (64 tok) | Logits Max Diff | 64-Tok Match |
+|---|---:|---:|---:|---:|---|
+| VRAM-only INT8 KV | 21.46 GiB | 4,539.6 tok/s | 156.2 tok/s | — | — |
+| **Host-RAM Streaming** | 21.63 GiB | 3,705.7 tok/s | **152.0 tok/s (97.3%)** | **`0.000000e+00`** | **64 / 64 exact** |
+
+### 2. Context Scaling up to 1,048,576 (1M) Tokens (`--seek`, 64 single-token decode steps, no MTP)
+*(Note: `--seek` fills `Ik` with pseudo-random noise, causing worst-case random top-512 group churn every step; real text has ~98% step-to-step group locality.)*
+
+| Context (`--ctx`) | Position (`--seek`) | Mode | XTX VRAM Used | Decode (single-tok, no MTP) |
+|---:|---:|---|---:|---:|
+| 65,536 | 65,000 | VRAM-only INT8 | 22.01 / 23.98 GiB | 137.5 tok/s |
+| 65,536 | 65,000 | **Host-RAM Stream** | **21.68 / 23.98 GiB** | 116.8 tok/s |
+| 262,144 (256K) | 260,000 | **Host-RAM Stream** | **21.80 / 23.98 GiB** | 103.2 tok/s |
+| 524,288 (512K) | 520,000 | **Host-RAM Stream** | **21.96 / 23.98 GiB** | 86.8 tok/s |
+| **1,048,576 (1M)** | **1,000,000** | **Host-RAM Stream** | **22.28 / 23.98 GiB** | **74.8 tok/s** |

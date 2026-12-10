@@ -28,12 +28,19 @@ struct Params {
 struct Cache {
     __half* K;      // [T][2][256]   (fp16 cache; null when int8)
     __half* V;      // [T][2][256]
-    __half* Ik;     // [T/4][128]
+    __half* Ik;     // [T/4][128]    (always in VRAM)
     float* tail;    // [4][128]
-    int8_t* K8 = nullptr;   // int8 cache: [T][2][256] codes, fp16 scale per 32 dims = absmax / 127
+    int8_t* K8 = nullptr;   // int8 cache: [T][2][256] (or [cache_g*4][2][256] GPU hot-group cache when streaming)
     int8_t* V8 = nullptr;
     __half* Ks = nullptr;   // [T][2][8]
     __half* Vs = nullptr;
+    // Host-RAM KV streaming (active when H_K8 != nullptr): mapped pinned host backing store + direct-mapped GPU cache
+    int8_t* H_K8 = nullptr;
+    int8_t* H_V8 = nullptr;
+    __half* H_Ks = nullptr;
+    __half* H_Vs = nullptr;
+    int*    tag  = nullptr; // [cache_g] in VRAM (-1 = empty, -2 = busy, >= 0 = resident group id)
+    int     cache_mask = 0; // cache_g - 1 (power-of-2 - 1; 0 when not streaming)
 };
 constexpr int KVG = 32, KVNG = HD / KVG;   // int8 KV scale group
 
@@ -48,7 +55,7 @@ __device__ __forceinline__ float block_max(float v, float* red) {
     return s;
 }
 
-// store one 256-dim k or v head row (one value per thread) into the fp16 or int8 cache
+// store one 256-dim k or v head row (one value per thread) into the fp16 or int8 cache (or mapped host store)
 __device__ __forceinline__ void store_kv(const Cache& C, bool is_k, size_t row, float y, float* red) {
     const int t = threadIdx.x;
     if (!C.K8) { (is_k ? C.K : C.V)[row * HD + t] = __float2half(y); return; }
@@ -57,8 +64,11 @@ __device__ __forceinline__ void store_kv(const Cache& C, bool is_k, size_t row, 
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
     const __half sh = __float2half(amax > 0.f ? amax / 127.f : 1.f);
     const float sc = __half2float(sh);
-    (is_k ? C.K8 : C.V8)[row * HD + t] = (int8_t)max(-127, min(127, __float2int_rn(y / sc)));
-    if ((t & 31) == 0) (is_k ? C.Ks : C.Vs)[row * KVNG + (t >> 5)] = sh;
+    const int8_t q = (int8_t)max(-127, min(127, __float2int_rn(y / sc)));
+    int8_t* dst8 = C.H_K8 ? (is_k ? C.H_K8 : C.H_V8) : (is_k ? C.K8 : C.V8);
+    __half* dsts = C.H_K8 ? (is_k ? C.H_Ks : C.H_Vs) : (is_k ? C.Ks : C.Vs);
+    dst8[row * HD + t] = q;
+    if ((t & 31) == 0) dsts[row * KVNG + (t >> 5)] = sh;
 }
 
 __device__ __forceinline__ float block_sum(float v, float* red) {
@@ -244,6 +254,60 @@ __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ s
     __shared__ uint32_t wh[32][256];
     __shared__ uint32_t tot[256];
     __shared__ uint32_t s_prefix, s_want;
+    if (ng > KPT * 1024) {
+        // Streaming path for > 256K tokens (supports up to 1M+ tokens with the same fast per-wave histogram)
+        uint32_t prefix = 0, want = BUDGET_G, mask = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = t; i < 32 * 256; i += 1024) (&wh[0][0])[i] = 0;
+            __syncthreads();
+            for (int g = t; g < ng; g += 1024) {
+                const uint32_t k = fkey(score[g]);
+                if ((k & mask) == prefix) atomicAdd(&wh[wv][(k >> shift) & 255], 1u);
+            }
+            __syncthreads();
+            if (t < 256) {
+                uint32_t c = 0;
+#pragma unroll 8
+                for (int w = 0; w < 32; ++w) c += wh[w][t];
+                tot[t] = c;
+            }
+            __syncthreads();
+            if (t < 256) {
+                uint32_t v = tot[t];
+                for (int o = 1; o < 32; o <<= 1) { const uint32_t u = __shfl_down(v, o, 32); if ((t & 31) + o < 32) v += u; }
+                wh[0][t] = v;
+            }
+            __syncthreads();
+            if (t < 256) {
+                uint32_t v = wh[0][t];
+                for (int w = (t >> 5) + 1; w < 8; ++w) v += wh[0][w * 32];
+                tot[t] = v;
+            }
+            __syncthreads();
+            if (t < 256) {
+                const uint32_t above = t < 255 ? tot[t + 1] : 0u;
+                if (tot[t] >= want && above < want) { s_prefix = prefix | ((uint32_t)t << shift); s_want = want - above; }
+            }
+            __syncthreads();
+            prefix = s_prefix; want = s_want;
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        __shared__ uint32_t c_gt, c_eq;
+        if (t == 0) { c_gt = 0; c_eq = 0; }
+        __syncthreads();
+        const uint32_t n_gt = BUDGET_G - want;
+        for (int g = t; g < ng; g += 1024) {
+            const uint32_t k = fkey(score[g]);
+            if (k > prefix) sel_groups[atomicAdd(&c_gt, 1u)] = g;
+            else if (k == prefix) {
+                const uint32_t e = atomicAdd(&c_eq, 1u);
+                if (e < want) sel_groups[n_gt + e] = g;
+            }
+        }
+        if (t == 0) *nsel = BUDGET_G;
+        return;
+    }
     uint32_t key[KPT];
 #pragma unroll
     for (int i = 0; i < KPT; ++i) {
@@ -319,6 +383,69 @@ __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ s
     if (t == 0) *nsel = BUDGET_G;
 }
 
+// Populate GPU hot-group cache slots for the top-512 selected groups of M tokens from mapped pinned host RAM.
+// Grid: (BUDGET_G, M), Block: 256. 98%+ of blocks hit C.tag[slot] == g and exit in 1 instruction.
+// Uses atomicExch(-2) to guarantee race-free fills even if two selected groups collide on the same slot.
+__global__ void __launch_bounds__(256) cache_fetch(Cache C, const int* __restrict__ sel_groups,
+                                                   const int* __restrict__ nsel) {
+    const int b = blockIdx.x, m = blockIdx.y, t = threadIdx.x;
+    if (b >= nsel[m]) return;
+    const int g = sel_groups[m * BUDGET_G + b];
+    const int slot = g & C.cache_mask;
+    if (C.tag[slot] == g) return;
+    __shared__ int claimed;
+    if (t == 0) {
+        int old = atomicExch(&C.tag[slot], -2);
+        claimed = (old == -2) ? 0 : 1;
+    }
+    __syncthreads();
+    if (!claimed) return;
+    // Copy 4 tokens x 2 KV heads = 8 rows: 8*256=2048B K8, 2048B V8, 8*8=64 __half Ks, 64 __half Vs.
+    // 256 threads x uint2 (8 bytes) = 2048B per pass!
+    const size_t src_r0 = (size_t)g * GS * NKV;
+    const size_t dst_r0 = (size_t)slot * GS * NKV;
+    reinterpret_cast<uint2*>(C.K8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_K8 + src_r0 * HD)[t];
+    reinterpret_cast<uint2*>(C.V8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_V8 + src_r0 * HD)[t];
+    if (t < GS * NKV * KVNG) {
+        C.Ks[dst_r0 * KVNG + t] = C.H_Ks[src_r0 * KVNG + t];
+        C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
+    }
+    __syncthreads();
+    __threadfence();
+    if (t == 0) C.tag[slot] = g;
+}
+
+// Prefill version of cache_fetch: fixed 512 blocks (one per sel slot b=0..511), looping over m=0..M-1.
+// Eliminates 524K block launch overhead on C=1024 chunks while keeping the exact same race-free fill.
+__global__ void __launch_bounds__(256) cache_fetch_pf(Cache C, const int* __restrict__ sel_groups,
+                                                      const int* __restrict__ nsel, int M) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    __shared__ int claimed;
+    for (int m = 0; m < M; ++m) {
+        if (b >= nsel[m]) continue;
+        const int g = sel_groups[m * BUDGET_G + b];
+        const int slot = g & C.cache_mask;
+        if (C.tag[slot] == g) continue;
+        if (t == 0) {
+            int old = atomicExch(&C.tag[slot], -2);
+            claimed = (old == -2) ? 0 : 1;
+        }
+        __syncthreads();
+        if (!claimed) continue;
+        const size_t src_r0 = (size_t)g * GS * NKV;
+        const size_t dst_r0 = (size_t)slot * GS * NKV;
+        reinterpret_cast<uint2*>(C.K8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_K8 + src_r0 * HD)[t];
+        reinterpret_cast<uint2*>(C.V8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_V8 + src_r0 * HD)[t];
+        if (t < GS * NKV * KVNG) {
+            C.Ks[dst_r0 * KVNG + t] = C.H_Ks[src_r0 * KVNG + t];
+            C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
+        }
+        __syncthreads();
+        __threadfence();
+        if (t == 0) C.tag[slot] = g;
+    }
+}
+
 // Sparse attention over the selected groups' tokens + the open group's tokens (4*ng .. pos).
 // grid (NKV, S), block 256 = 8 waves; wave handles tokens j = wave, wave+8, ... of its block's slice.
 // Lane owns 8 dims of the 256; the 8 q heads of the kv head are in registers.
@@ -354,9 +481,23 @@ __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf
         float kf[8], vf[8];
         const size_t row = (size_t)tok * NKV + kvh;
         if constexpr (I8) {
-            const uint2 kr = *reinterpret_cast<const uint2*>(C.K8 + row * HD + lane * 8);
-            const uint2 vr = *reinterpret_cast<const uint2*>(C.V8 + row * HD + lane * 8);
-            const float ks = __half2float(C.Ks[row * KVNG + lane / 4]), vs = __half2float(C.Vs[row * KVNG + lane / 4]);
+            size_t r = row;
+            const int8_t* kp = C.K8;
+            const int8_t* vp = C.V8;
+            const __half* ksp = C.Ks;
+            const __half* vsp = C.Vs;
+            if (C.H_K8) {
+                const int g = tok >> 2;
+                const int slot = g & C.cache_mask;
+                if (j < n_sel_tok && C.tag[slot] == g) {
+                    r = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
+                } else {
+                    kp = C.H_K8; vp = C.H_V8; ksp = C.H_Ks; vsp = C.H_Vs;
+                }
+            }
+            const uint2 kr = *reinterpret_cast<const uint2*>(kp + r * HD + lane * 8);
+            const uint2 vr = *reinterpret_cast<const uint2*>(vp + r * HD + lane * 8);
+            const float ks = __half2float(ksp[r * KVNG + lane / 4]), vs = __half2float(vsp[r * KVNG + lane / 4]);
             const int8_t* kb = reinterpret_cast<const int8_t*>(&kr);
             const int8_t* vb = reinterpret_cast<const int8_t*>(&vr);
 #pragma unroll

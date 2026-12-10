@@ -57,10 +57,24 @@ __global__ void __launch_bounds__(256) qsa_attn_pf(
         float kf[8], vf[8];
         const size_t row = (size_t)tok * NKV + kvh;
         if constexpr (I8) {
-            const uint2 kr = *reinterpret_cast<const uint2*>(C.K8 + row * HD + lane * 8);
-            const uint2 vr = *reinterpret_cast<const uint2*>(C.V8 + row * HD + lane * 8);
-            const float ks = __half2float(C.Ks[row * KVNG + (lane >> 2)]);
-            const float vs = __half2float(C.Vs[row * KVNG + (lane >> 2)]);
+            size_t r = row;
+            const int8_t* kp = C.K8;
+            const int8_t* vp = C.V8;
+            const __half* ksp = C.Ks;
+            const __half* vsp = C.Vs;
+            if (C.H_K8) {
+                const int g = tok >> 2;
+                const int slot = g & C.cache_mask;
+                if (j < n_sel_tok && C.tag[slot] == g) {
+                    r = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
+                } else {
+                    kp = C.H_K8; vp = C.H_V8; ksp = C.H_Ks; vsp = C.H_Vs;
+                }
+            }
+            const uint2 kr = *reinterpret_cast<const uint2*>(kp + r * HD + lane * 8);
+            const uint2 vr = *reinterpret_cast<const uint2*>(vp + r * HD + lane * 8);
+            const float ks = __half2float(ksp[r * KVNG + (lane >> 2)]);
+            const float vs = __half2float(vsp[r * KVNG + (lane >> 2)]);
             const int8_t* kb = reinterpret_cast<const int8_t*>(&kr);
             const int8_t* vb = reinterpret_cast<const int8_t*>(&vr);
 #pragma unroll

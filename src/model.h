@@ -49,6 +49,7 @@ public:
     double upload_seconds() const { return upload_s_; }
     int vocab() const { return vocab_; }
     bool kv_int8() const { return kv8_; }
+    bool kv_stream() const { return kv_stream_; }
     void reset();
     int pos() const { return (int)tokens_.size(); }
     const std::vector<int>& tokens() const { return tokens_; }
@@ -159,6 +160,8 @@ private:
     FILE* ids_dump_ = nullptr;
     int* ids_pin_ = nullptr;
     bool kv8_ = true;
+    bool kv_stream_ = false;
+    int kv_cache_g_ = 8192;   // GPU hot-group cache per QSA layer (power of 2; 8192 = 32K tokens)
     int* route_cnt_ = nullptr;
     float* gdn_ssq_ = nullptr;
     int* gdn_cnt_ = nullptr;
