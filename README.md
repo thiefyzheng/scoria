@@ -10,7 +10,9 @@ which has no FP8/FP4 units.
 - **Context:** 64K with int8 KV.
 - **Formats:** int8 dense layers; q4/q5 or llama.cpp K-quant (Q4_K/Q5_K/Q6_K) experts; the 20 GB PLE n-gram table
   in host RAM.
-- **Not yet fast:** prefill (~450 tok/s), which is being worked on.
+- **Prefill is a work in progress and currently slow:** prompts go through the batched decode path at ~450 tok/s,
+  so a long prompt takes a long time before the first token (about 1 minute for 32K tokens; llama.cpp does several
+  thousand tok/s on the same card). A proper prefill path is being built.
 
 ## Layout
 
