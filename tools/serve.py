@@ -8,7 +8,7 @@ file with its prompt reuse, prefill time and decode speed.
 
 usage: serve.py PACK [--port 8080] [--ctx 65536] [--model-dir DIR] [--log FILE] [--effort high]
 """
-import argparse, json, os, subprocess, sys, threading, time, uuid
+import argparse, json, os, queue, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +29,7 @@ ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serv
 ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
 ap.add_argument("--cache-mb", type=int, default=4096, help="host-RAM prefix cache budget in MiB (0 disables)")
 ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
+ap.add_argument("--slots", type=int, default=1, help="concurrent decode slots (>1 enables continuous batching)")
 A = ap.parse_args()
 
 from transformers import AutoTokenizer  # noqa: E402
@@ -55,14 +56,69 @@ class Engine:
             cmd += ["--cache-mb", str(A.cache_mb)]
         if "--cache-ttl" not in extra:
             cmd += ["--cache-ttl", str(A.cache_ttl)]
+        if A.slots > 1 and "--slots" not in extra:
+            cmd += ["--slots", str(A.slots)]
         cmd += extra
+        self.concurrent = A.slots > 1
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         line = self.p.stdout.readline()
         if not line.startswith("READY"):
             raise RuntimeError("engine failed to start: " + line)
         self.lock = threading.Lock()
+        if self.concurrent:
+            self._queues = {}
+            self._stats_q = queue.Queue()
+            self._dead = False
+            threading.Thread(target=self._reader_loop, daemon=True).start()
+
+    def _reader_loop(self):
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                with self.lock:
+                    self._dead = True
+                    qs = list(self._queues.values())
+                for q in qs:
+                    q.put(("E", "engine exited"))
+                self._stats_q.put("")
+                return
+            f = line.split()
+            if not f:
+                continue
+            cmd = f[0]
+            if cmd == "S":
+                self._stats_q.put(line)
+                continue
+            if cmd in ("NR", "NT", "ND", "NE") and len(f) >= 2:
+                with self.lock:
+                    q = self._queues.get(f[1])
+                if q is None:
+                    continue
+                if cmd == "NT":
+                    q.put(("T", [int(x) for x in f[2:]]))
+                elif cmd == "NR":
+                    q.put(("R", {"reused": int(f[2]), "prefilled": int(f[3]), "prefill_ms": float(f[4])}))
+                elif cmd == "ND":
+                    d = {"reason": f[2], "n_gen": int(f[3]), "decode_ms": float(f[4]), "steps": int(f[5])}
+                    if len(f) > 7:
+                        d["drafted"], d["accepted"] = int(f[6]), int(f[7])
+                    q.put(("D", d))
+                elif cmd == "NE":
+                    q.put(("E", " ".join(f[2:])))
 
     def cache_stats(self):
+        if self.concurrent:
+            with self.lock:
+                if self._dead:
+                    return {"error": "engine exited"}
+                self.p.stdin.write("S\n")
+                self.p.stdin.flush()
+            line = self._stats_q.get()
+            if not line or not line.startswith("S "):
+                return {"error": line.strip() if line else "engine exited"}
+            f = line.split()
+            return {"entries": int(f[1]), "used_mb": float(f[2]), "budget_mb": float(f[3]),
+                    "ttl_s": int(f[4]), "hits": int(f[5]), "reused_tokens": int(f[6])}
         with self.lock:
             self.p.stdin.write("S\n")
             self.p.stdin.flush()
@@ -73,8 +129,31 @@ class Engine:
             return {"entries": int(f[1]), "used_mb": float(f[2]), "budget_mb": float(f[3]),
                     "ttl_s": int(f[4]), "hits": int(f[5]), "reused_tokens": int(f[6])}
 
-    def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=()):
+    def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=(), req_id=None):
         """yields ('R', dict) once, then ('T', [ids]) ..., then ('D', dict)"""
+        if self.concurrent:
+            rid = req_id or uuid.uuid4().hex[:16]
+            q = queue.Queue()
+            with self.lock:
+                if self._dead:
+                    raise RuntimeError("engine exited")
+                self._queues[rid] = q
+                if prefix_hints:
+                    self.p.stdin.write("P " + str(len(prefix_hints)) + " " + " ".join(str(x) for x in prefix_hints) + "\n")
+                req = [rid, max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
+                self.p.stdin.write("N " + " ".join(str(x) for x in req) + "\n")
+                self.p.stdin.flush()
+            try:
+                while True:
+                    kind, val = q.get()
+                    if kind == "E":
+                        raise RuntimeError("engine: " + val)
+                    yield kind, val
+                    if kind == "D":
+                        return
+            finally:
+                with self.lock:
+                    self._queues.pop(rid, None)
         if prefix_hints:
             self.p.stdin.write("P " + str(len(prefix_hints)) + " " + " ".join(str(x) for x in prefix_hints) + "\n")
         req = [max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
@@ -174,9 +253,13 @@ class Stream:
         return out
 
 
+LOG_LOCK = threading.Lock()
+
+
 def log(rec):
-    with open(A.log, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+    with LOG_LOCK:
+        with open(A.log, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 
 
 class H(BaseHTTPRequestHandler):
@@ -247,8 +330,11 @@ class H(BaseHTTPRequestHandler):
         seed = int(body.get("seed", time.time_ns() & 0xffffffff))
         stream = bool(body.get("stream"))
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
-        with ENGINE.lock:
+        if ENGINE.concurrent:
             self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints)
+        else:
+            with ENGINE.lock:
+                self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints)
 
     def _chunk(self, rid, created, delta, finish=None, usage=None):
         obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.model_id,
@@ -272,7 +358,7 @@ class H(BaseHTTPRequestHandler):
             self._chunk(rid, created, {"role": "assistant", "content": ""})
         text = {"reasoning_content": "", "content": ""}
         try:
-            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints):
+            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints, req_id=rid):
                 if kind == "R":
                     info = val
                 elif kind == "T":

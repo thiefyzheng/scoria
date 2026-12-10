@@ -59,6 +59,14 @@ float* dupload(const std::vector<float>& v) {
 }
 }  // namespace
 
+struct Model::SlotState {
+    std::vector<float*> rec;
+    std::vector<float*> conv[2];
+    std::vector<qsa::Cache> qc;
+    float* ple_state = nullptr;
+    std::vector<int> tokens;
+};
+
 struct Model::LayerW {
     bool gdn = false, ple = false;
     // hyper-connections
@@ -152,8 +160,12 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* ec = getenv("SCORIA_KV_CACHE_G")) {
         int cg = atoi(ec);
         if (cg >= 512 && (cg & (cg - 1)) == 0) kv_cache_g_ = cg;
+    } else if (opt_.n_slots > 1) {
+        int cg = 8192 / opt_.n_slots;
+        int p2 = 512; while (p2 * 2 <= cg) p2 *= 2;
+        kv_cache_g_ = p2;
     }
-    kv_stream_ = (getenv("SCORIA_KV_STREAM") != nullptr && atoi(getenv("SCORIA_KV_STREAM")) != 0) || (T > 131072);
+    kv_stream_ = (getenv("SCORIA_KV_STREAM") != nullptr && atoi(getenv("SCORIA_KV_STREAM")) != 0) || (T > 131072) || (opt_.n_slots > 1);
     if (kv_stream_) {
         // In streaming mode: respect explicit --kv 8|16; auto defaults to fp16 for <= 512K ctx, int8 above (1M fp16 = 22 GiB RAM)
         kv8_ = (opt_.kv_bits == 8) || (opt_.kv_bits == 0 && T > 524288);
@@ -498,6 +510,102 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     logits_h_.resize(vocab_);
     alloc_batch(b_);
     if (mtp_) alloc_batch(mb_);
+
+    // Build qsa_index_ and multi-slot states (slot 0 aliases L_[l]/ple_state_; slots 1..n_slots-1 own separate states)
+    qsa_index_.assign(n_layers_, -1);
+    int n_gdn_l = 0, n_qsa_l = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (L_[l]->gdn) ++n_gdn_l;
+        else qsa_index_[l] = n_qsa_l++;
+    }
+    const int ns = std::max(1, std::min((int)MMAX, opt_.n_slots));
+    slots_.resize(ns);
+    // Slot 0: alias existing buffers
+    slots_[0] = new SlotState();
+    slots_[0]->ple_state = ple_state_;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (L_[l]->gdn) {
+            slots_[0]->rec.push_back(L_[l]->rec);
+            slots_[0]->conv[0].push_back(L_[l]->conv[0]);
+            slots_[0]->conv[1].push_back(L_[l]->conv[1]);
+        } else {
+            slots_[0]->qc.push_back(L_[l]->qc);
+        }
+    }
+    auto halloc_mapped_s = [](auto*& dev_ptr, size_t count) {
+        void* h = nullptr;
+        HIPCHECK(hipHostMalloc(&h, count * sizeof(*dev_ptr), hipHostMallocMapped));
+        std::memset(h, 0, count * sizeof(*dev_ptr));
+        HIPCHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_ptr), h, 0));
+    };
+    for (int s = 1; s < ns; ++s) {
+        auto* st = new SlotState();
+        st->ple_state = dalloc<float>((size_t)hc::HD * ple::ST);
+        for (int g = 0; g < n_gdn_l; ++g) {
+            st->rec.push_back(dalloc<float>((size_t)gdn::NV * gdn::D * gdn::D));
+            st->conv[0].push_back(dalloc<float>(gdn::CONV * 3));
+            st->conv[1].push_back(dalloc<float>(gdn::CONV * 3));
+        }
+        for (int q = 0; q < n_qsa_l; ++q) {
+            qsa::Cache c{};
+            if (kv_stream_) {
+                const int CT = kv_cache_g_ * qsa::GS;
+                c.tag = dalloc<int>(kv_cache_g_);
+                HIPCHECK(hipMemset(c.tag, -1, (size_t)kv_cache_g_ * 4));
+                c.cache_mask = kv_cache_g_ - 1;
+                if (kv8_) {
+                    c.K8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
+                    c.V8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
+                    c.Ks = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
+                    c.Vs = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
+                    halloc_mapped_s(c.H_K8, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped_s(c.H_V8, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped_s(c.H_Ks, (size_t)T * qsa::NKV * qsa::KVNG);
+                    halloc_mapped_s(c.H_Vs, (size_t)T * qsa::NKV * qsa::KVNG);
+                } else {
+                    c.K = dalloc<__half>((size_t)CT * qsa::NKV * qsa::HD);
+                    c.V = dalloc<__half>((size_t)CT * qsa::NKV * qsa::HD);
+                    halloc_mapped_s(c.H_K, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped_s(c.H_V, (size_t)T * qsa::NKV * qsa::HD);
+                }
+            } else if (kv8_) {
+                c.K8 = dalloc<int8_t>((size_t)T * qsa::NKV * qsa::HD);
+                c.V8 = dalloc<int8_t>((size_t)T * qsa::NKV * qsa::HD);
+                c.Ks = dalloc<__half>((size_t)T * qsa::NKV * qsa::KVNG);
+                c.Vs = dalloc<__half>((size_t)T * qsa::NKV * qsa::KVNG);
+            } else {
+                c.K = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
+                c.V = dalloc<__half>((size_t)T * qsa::NKV * qsa::HD);
+            }
+            c.Ik = dalloc<__half>((size_t)(T / qsa::GS + 1) * qsa::ID);
+            c.tail = dalloc<float>(qsa::GS * qsa::ID);
+            st->qc.push_back(c);
+        }
+        slots_[s] = st;
+    }
+    if (ns > 1) fprintf(stderr, "Multi-slot concurrent engine: %d active slots allocated\n", ns);
+}
+
+void Model::select_slot(int s) {
+    if (s < 0 || s >= (int)slots_.size()) throw std::runtime_error("select_slot: out of range");
+    if (s == cur_slot_) return;
+    slots_[cur_slot_]->tokens = tokens_;
+    cur_slot_ = s;
+    auto* st = slots_[s];
+    tokens_ = st->tokens;
+    ple_state_ = st->ple_state;
+    int gi = 0, qi = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (L_[l]->gdn) {
+            L_[l]->rec = st->rec[gi];
+            L_[l]->conv[0] = st->conv[0][gi];
+            L_[l]->conv[1] = st->conv[1][gi];
+            ++gi;
+        } else {
+            L_[l]->qc = st->qc[qi++];
+        }
+    }
+    logits_valid_ = false;
 }
 
 Model::~Model() {
@@ -806,13 +914,14 @@ void Model::gemv(const Mat& m, const float* x, float* y) {
 // host: hashed n-gram rows for the token at pos -> emb_h_ (f32 [16 heads x 128]) -> emb_d_
 void Model::ple_embed(int pos) { ple_embed_to(pos, ple_pin_); }
 
-void Model::ple_embed_to(int pos, float* dst, int seg) {
+void Model::ple_embed_to(int pos, float* dst, int seg, const std::vector<int>* toks) {
+    const auto& tv = toks ? *toks : tokens_;
     if (seg < 0) {
         seg = 0;
         for (int j = pos - 1; j >= 0; --j)
-            if (tokens_[j] == eos_) { seg = j + 1; break; }
+            if (tv[j] == eos_) { seg = j + 1; break; }
     }
-    auto sh = [&](int s) -> int64_t { const int i = pos - s; return (i >= 0 && i >= seg) ? tokens_[i] : eos_; };
+    auto sh = [&](int s) -> int64_t { const int i = pos - s; return (i >= 0 && i >= seg) ? tv[i] : eos_; };
     const int64_t m2 = (sh(0) * ple_mult_[0]) ^ (sh(1) * ple_mult_[1]);
     const int64_t m3 = m2 ^ (sh(2) * ple_mult_[2]);
     const Tensor& tab = pack_.t("layers.1.ple.ple_embedding.table");
@@ -1239,7 +1348,8 @@ void Model::hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, cons
 // One decoder layer over M tokens. Weight-streaming stages run once for all M; stages that carry state from token to
 // token (PLE conv, GDN recurrence + conv, QSA caches) run per token in order. keep: token t's GDN state / conv go to
 // slot t (gi = the layer's GDN ordinal) and the PLE state is copied to its slot after token t.
-void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi) {
+void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi,
+                    const int* slot_ids, const int* parities, int qi) {
     constexpr int TS = 16384;
     const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
     auto R = [&](int t) { return B.res + (size_t)t * hc::HD; };
@@ -1256,8 +1366,9 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         gemv_m(w->pk, B.ple_dev, hc::NE, B.ple_key, hc::HD, M);
         gemv_m(w->pv, B.ple_dev, hc::NE, B.ple_val, hc::NE, M);
         for (int t = 0; t < M; ++t) {
+            float* ps = slot_ids ? slots_[slot_ids[t]]->ple_state : ple_state_;
             ple::mix<<<ple::HC, 1024, 0, st_>>>(B.ple_key + (size_t)t * hc::HD, B.ple_val + (size_t)t * hc::NE, R(t),
-                                                w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
+                                                w->p_wk, w->p_wq, w->p_wc, w->p_cw, ps);
             if (keep) HIPCHECK(hipMemcpyAsync(pslot_[t], ple_state_, (size_t)hc::HD * ple::ST * 4, hipMemcpyDeviceToDevice, st_));
         }
         mark("ple");
@@ -1278,12 +1389,15 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
                                                               TMP2(0) + 4096, gdn_ssq_, gdn_cnt_);
         } else
         for (int t = 0; t < M; ++t) {
-            const int par = parity0 ^ (t & 1);
+            const int par = slot_ids ? parities[t] : (parity0 ^ (t & 1));
             float *qkv = TMP(t), *z = TMP(t) + gdn::CONV, *ab = TMP2(t) + 8192, *core = TMP2(t), *o = TMP2(t) + 4096;
-            const float* rin = keep && t ? rslot_[gi * spec_m_ + t - 1] : w->rec;
-            float* rout = keep ? rslot_[gi * spec_m_ + t] : w->rec;
-            const float* cin = keep && t ? cslot_[gi * spec_m_ + t - 1] : w->conv[par];
-            float* cout = keep ? cslot_[gi * spec_m_ + t] : w->conv[par ^ 1];
+            float* s_rec = slot_ids ? slots_[slot_ids[t]]->rec[gi] : w->rec;
+            float* s_c0  = slot_ids ? slots_[slot_ids[t]]->conv[par][gi] : w->conv[par];
+            float* s_c1  = slot_ids ? slots_[slot_ids[t]]->conv[par ^ 1][gi] : w->conv[par ^ 1];
+            const float* rin = keep && t ? rslot_[gi * spec_m_ + t - 1] : s_rec;
+            float* rout = keep ? rslot_[gi * spec_m_ + t] : s_rec;
+            const float* cin = keep && t ? cslot_[gi * spec_m_ + t - 1] : s_c0;
+            float* cout = keep ? cslot_[gi * spec_m_ + t] : s_c1;
             if (!skip("gdncore")) gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, cin, cout, rin, rout, w->A_log,
                                                          w->dt_bias, core, z, w->norm_w, o, gdn_ssq_, gdn_cnt_);
         }
@@ -1294,7 +1408,28 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         // per token: q = tmp, k = tmp + 8192, v = k + 512, ix = v + 512; att = tmp2
         gemv_m(w->qkvi, MX(0), hc::NE, TMP(0), TS, M);
         mark("qsa in");
-        if (!skip("qsaattn")) {   // all M tokens per launch; each reads the caches up to its own position only
+        if (!skip("qsaattn") && slot_ids) {
+            const int ss = opt_.max_ctx / qsa::GS + 1;
+            for (int t = 0; t < M; ++t) {
+                const qsa::Cache& qc = slots_[slot_ids[t]]->qc[qi];
+                float *q = TMP(t), *k = q + 8192, *v = k + 512, *ix = v + 512;
+                const int* pp = B.pos + t;
+                float* qf_t = qf_ + (size_t)t * qsa::NH * qsa::HD;
+                float* qg_t = qgate_ + (size_t)t * qsa::NH * qsa::HD;
+                float* iq_t = iq_ + (size_t)t * qsa::IH * qsa::ID;
+                float* sc_t = score_ + (size_t)t * ss;
+                int* sg_t = selg_ + (size_t)t * qsa::BUDGET_G;
+                int* ns_t = nsel_ + t;
+                qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, qc, pp, qf_t, qg_t);
+                qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, qc, pp, iq_t);
+                qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_t, qc.Ik, pp, sc_t);
+                qsa::select_topk2<<<1, 1024, 0, st_>>>(sc_t, pp, sg_t, ns_t);
+                if (kv_stream_) qsa::cache_fetch<<<qsa::BUDGET_G, 256, 0, st_>>>(qc, sg_t, ns_t);
+                if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_t, qc, sg_t, ns_t, pp, pm_, pl_, pacc_);
+                else qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_t, qc, sg_t, ns_t, pp, pm_, pl_, pacc_);
+                qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qg_t, TMP2(t));
+            }
+        } else if (!skip("qsaattn")) {   // all M tokens per launch; each reads the caches up to its own position only
             float *q = TMP(0), *k = q + 8192, *v = k + 512, *ix = v + 512;
             const int* pp = B.pos;
             const int ss = opt_.max_ctx / qsa::GS + 1;
@@ -1400,6 +1535,53 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     gemv::argmax_m<<<M, 1024, 0, st_>>>(B.logits, (size_t)vocab_, vocab_, B.argmax);
     HIPCHECK(hipMemcpyAsync(B.out_pin, B.argmax, M * 4, hipMemcpyDeviceToHost, st_));
     mark("argmax/out");
+}
+
+void Model::step_concurrent(const int* slot_ids, const int* tokens, int B, int* out_argmax) {
+    if (B < 1 || B > MMAX) throw std::runtime_error("step_concurrent: B out of range");
+    // Sync cur_slot_'s token vector before reading all slots
+    slots_[cur_slot_]->tokens = tokens_;
+    int parities[MMAX];
+    for (int t = 0; t < B; ++t) {
+        const int s = slot_ids[t];
+        if (s < 0 || s >= (int)slots_.size()) throw std::runtime_error("step_concurrent: bad slot");
+        auto* st = slots_[s];
+        const int pos = (int)st->tokens.size();
+        if (pos >= opt_.max_ctx) throw std::runtime_error("step_concurrent: context full");
+        parities[t] = pos & 1;
+        st->tokens.push_back(tokens[t]);
+        b_.pos_pin[t] = pos;
+        if (has_ple_) ple_embed_to(pos, b_.ple_pin + (size_t)t * hc::NE, -1, &st->tokens);
+    }
+    tokens_ = slots_[cur_slot_]->tokens;
+    logits_valid_ = false;
+    blogits_m_ = -1;
+    stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, B, b_.emb_pin);
+
+    const int NB = hc_nb();
+    Batch& Bt = b_;
+    auto* A = static_cast<hc::Acc*>(Bt.acc);
+    const int n_mix = 2 * n_layers_;
+    int mix_i = 0;
+    bool pending = false;
+    auto acc_of = [&](int t, int m) { hc::Acc* a = A + 4 * t; return m == n_mix ? a + 2 : m == n_mix + 1 ? a : a + (m & 1); };
+    HIPCHECK(hipMemcpyAsync(Bt.pos, Bt.pos_pin, B * 4, hipMemcpyHostToDevice, st_));
+    HIPCHECK(hipMemcpyAsync(Bt.emb, Bt.emb_pin, (size_t)B * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    if (has_ple_) HIPCHECK(hipMemcpyAsync(Bt.ple_dev, Bt.ple_pin, (size_t)B * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    for (int t = 0; t < B; ++t) bcast4<<<hc::HD / 256, 256, 0, st_>>>(Bt.emb + (size_t)t * hc::NE, Bt.res + (size_t)t * hc::HD);
+    for (int l = 0; l < n_layers_; ++l)
+        layer_b(L_[l], Bt, B, 0, n_mix, mix_i, pending, false, gdn_index_[l], slot_ids, parities, qsa_index_[l]);
+    if (mix_i != n_mix) throw std::runtime_error("hc mix count");
+    const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+    hc::down_partial<<<dim3(NB, B), 272, 0, st_>>>(fin_codes_, fin_scales_, Bt.res, gam_all_, acc_of(0, n_mix),
+                                                    pending ? Bt.blk : nullptr, Bt.inject);
+    hc::up_mix<<<dim3(B <= 3 ? 64 : B <= 7 ? 48 : 40, B), 256, 0, st_>>>(up.codes, up.scales, acc_of(0, n_mix), Bt.res, gam_all_, Bt.mixed, Bt.inject,
+                                             acc_of(0, n_mix + 1), NB);
+    gemv_m(mat("lm_head.weight"), Bt.mixed, hc::NE, Bt.logits, vocab_, B);
+    gemv::argmax_m<<<B, 1024, 0, st_>>>(Bt.logits, (size_t)vocab_, vocab_, Bt.argmax);
+    HIPCHECK(hipMemcpyAsync(Bt.out_pin, Bt.argmax, B * 4, hipMemcpyDeviceToHost, st_));
+    HIPCHECK(hipStreamSynchronize(st_));
+    for (int t = 0; t < B; ++t) out_argmax[t] = Bt.out_pin[t];
 }
 
 // MTP input: en = rmsnorm(e) * we, hn = rmsnorm(h over all 8192) * wh. grid M, block 1024.

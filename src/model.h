@@ -24,6 +24,7 @@ struct ModelOptions {
     std::string draft_vocab;   // MTP draft vocabulary file (Basalt format); empty = whole head
     bool lock_ple = false;     // after upload: page out the gpu-resident parts of the mmap and mlock the PLE table
                                // (decode looks up 16 random table rows per token; a page fault there costs ms)
+    int n_slots = 1;           // concurrent decode slots (1..MMAX); > 1 enables step_concurrent()
 };
 
 struct HostSnapshot {
@@ -72,6 +73,12 @@ public:
     static constexpr int PMAX = 1024;
     void step_batch(const int* tokens, int M, int pos0, int* out);
     const std::vector<float>& batch_logits(int m);
+    // Multi-slot concurrent decode: step B (1..MMAX) independent active slots in one batched forward pass.
+    // Reads dense, MoE, and lm_head weights ONCE for all B slots. topk(true, B, ...) samples each slot independently.
+    int n_slots() const { return (int)slots_.size(); }
+    int cur_slot() const { return cur_slot_; }
+    void select_slot(int s);
+    void step_concurrent(const int* slot_ids, const int* tokens, int B, int* out_argmax);
     // Chunked prefill for n (1..prefill_max()) tokens at pos0..pos0+n-1 using WMMA GEMMs, grouped MoE, and chunked GDN.
     // Copies the last token's residual into b_.res[0] (for MTP). If want_logits, computes lm_head on the last token
     // into logits_d_ (readable via logits() / topk(false, 1, ...)) and returns its argmax; else returns -1.
@@ -116,11 +123,12 @@ private:
     void enqueue_mtp(int M, bool topk, bool staged = true);
     void hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
                   const Mat& up, const float* g);
-    void layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi);
+    void layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi,
+                 const int* slot_ids = nullptr, const int* parities = nullptr, int qi = -1);
     void run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::function<void()>& fn);
     void load_mtp();
     void gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M);
-    void ple_embed_to(int pos, float* dst, int seg = -1);
+    void ple_embed_to(int pos, float* dst, int seg = -1, const std::vector<int>* toks = nullptr);
 
     Pack pack_;
     ModelOptions opt_;
@@ -193,6 +201,10 @@ private:
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;
     std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)
+    std::vector<int> qsa_index_;   // layer -> QSA ordinal (or -1)
+    struct SlotState;
+    std::vector<SlotState*> slots_;
+    int cur_slot_ = 0;
     // MTP
     LayerW* mtp_ = nullptr;
     Mat mtp_fe_{}, mtp_fh_{}, mtp_hc_up_{}, dhead_{};
