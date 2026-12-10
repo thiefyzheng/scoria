@@ -415,6 +415,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     HIPCHECK(hipHostMalloc(&pos_pin_, 4));
     HIPCHECK(hipHostMalloc(&out_pin_, 4));
     pos_d_ = dalloc<int>(1);
+    rope_delta_d_ = dalloc<int>(1);
     ple_dev_ = dalloc<float>(hc::NE);
     if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
@@ -527,6 +528,25 @@ void Model::reset() {
         }
     HIPCHECK(hipMemset(ple_state_, 0, (size_t)hc::HD * ple::ST * 4));
     tokens_.clear();
+    rope_delta_ = 0;
+    HIPCHECK(hipMemset(rope_delta_d_, 0, 4));
+    vis_embeds_.clear();
+    vis_pos3_.clear();
+    vis_cursor_ = 0;
+}
+
+void Model::set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta) {
+    vis_embeds_.assign(img_embeds, img_embeds + (size_t)n_img_tokens * hc::NE);
+    vis_pos3_.assign(pos3, pos3 + (size_t)n_pos3 * 3);
+    vis_cursor_ = 0;
+    rope_delta_ = rope_delta;
+    HIPCHECK(hipMemcpyAsync(rope_delta_d_, &rope_delta_, 4, hipMemcpyHostToDevice, st_));
+}
+
+void Model::clear_vision_input() {
+    vis_embeds_.clear();
+    vis_pos3_.clear();
+    vis_cursor_ = 0;
 }
 
 std::vector<std::pair<float*, size_t>> Model::state_bufs() const {
@@ -614,6 +634,7 @@ void Model::restore(int slot) {
 HostSnapshot Model::save_host() const {
     HostSnapshot snap;
     snap.pos = (int)tokens_.size();
+    snap.rope_delta = rope_delta_;
     snap.kv8 = kv8_;
     snap.has_mtp = (mtp_ != nullptr);
     snap.tokens = tokens_;
@@ -720,6 +741,11 @@ void Model::restore_host(const HostSnapshot& snap) {
     }
     HIPCHECK(hipStreamSynchronize(st_));
     tokens_ = snap.tokens;
+    rope_delta_ = snap.rope_delta;
+    HIPCHECK(hipMemcpy(rope_delta_d_, &rope_delta_, 4, hipMemcpyHostToDevice));
+    vis_embeds_.clear();
+    vis_pos3_.clear();
+    vis_cursor_ = 0;
     logits_valid_ = false;
 }
 
@@ -901,8 +927,8 @@ void Model::enqueue(int parity) {
             if (!skip("qkvi")) gemv(w->qkvi, mixed_, q);
             mark("qsa qkvi gemv");
             if (!skip("qsaattn")) {
-            qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos_d_, qf_, qgate_);
-            qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_);
+            qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos_d_, qf_, qgate_, 0, nullptr, rope_delta_d_);
+            qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_, 0, nullptr, rope_delta_d_);
             mark("qsa prep+prep_index");
             qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_);
             mark("qsa index_scores");
@@ -1230,8 +1256,8 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             float *q = TMP(0), *k = q + 8192, *v = k + 512, *ix = v + 512;
             const int* pp = B.pos;
             const int ss = opt_.max_ctx / qsa::GS + 1;
-            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, M), 256, 0, st_>>>(q, k, v, w->qp, w->qc, pp, qf_, qgate_, TS);
-            qsa::prep_index<<<dim3(qsa::IH + 1, M), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pp, iq_, TS);
+            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, M), 256, 0, st_>>>(q, k, v, w->qp, w->qc, pp, qf_, qgate_, TS, nullptr, rope_delta_d_);
+            qsa::prep_index<<<dim3(qsa::IH + 1, M), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pp, iq_, TS, nullptr, rope_delta_d_);
             mark("qsa prep");
             if (!skip("qsascore")) qsa::index_scores<<<dim3(score_blocks, M), 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss);
             mark("qsa score");
@@ -1508,6 +1534,7 @@ struct Model::PrefillBuf {
     uint16_t *emb_pin;
     float *ple_pin;
     int *pos_pin;
+    int *pos3 = nullptr, *pos3_pin = nullptr;
     hipEvent_t ev_io = nullptr;
     bool io_pending = false;
 };
@@ -1543,6 +1570,7 @@ void Model::alloc_prefill() {
     p->sgate   = dalloc<float>(cap);
     p->ids     = dalloc<int>((size_t)cap * 8);
     p->pos     = dalloc<int>(cap);
+    p->pos3    = dalloc<int>((size_t)cap * 3);
     p->sorted_tok  = dalloc<int>((size_t)cap * 8);
     p->sorted_slot = dalloc<int>((size_t)cap * 8);
     p->sorted_w    = dalloc<float>((size_t)cap * 8);
@@ -1556,6 +1584,7 @@ void Model::alloc_prefill() {
     HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)cap * hc::NE * 2));
     HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)cap * hc::NE * 4));
     HIPCHECK(hipHostMalloc(&p->pos_pin, cap * 4));
+    HIPCHECK(hipHostMalloc(&p->pos3_pin, (size_t)cap * 3 * 4));
     HIPCHECK(hipEventCreateWithFlags(&p->ev_io, hipEventDisableTiming));
     pf_ = p;
 }
@@ -1592,11 +1621,28 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
         p->io_pending = false;
     }
 
-    // Host staging: raw bf16 token embeddings + PLE n-gram rows (O(1) seg tracking, multi-threaded for large chunks)
+    // Host staging: raw bf16 token embeddings (with optional 5060M vision overrides) + PLE n-gram rows
     const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
+    const int n_vis = (int)(vis_embeds_.size() / hc::NE);
+    const bool use_pos3 = (!vis_pos3_.empty() && (pos0 + n) * 3 <= (int)vis_pos3_.size());
     for (int t = 0; t < n; ++t) {
-        std::memcpy(p->emb_pin + (size_t)t * hc::NE, E + (size_t)tokens[t] * hc::NE, hc::NE * 2);
+        if (tokens[t] == IMAGE_TOKEN_ID && vis_cursor_ < n_vis) {
+            const float* src = vis_embeds_.data() + (size_t)(vis_cursor_++) * hc::NE;
+            uint16_t* dst = p->emb_pin + (size_t)t * hc::NE;
+            for (int i = 0; i < hc::NE; ++i) {
+                uint32_t u; std::memcpy(&u, &src[i], 4);
+                u += 0x7fffu + ((u >> 16) & 1u);
+                dst[i] = (uint16_t)(u >> 16);
+            }
+        } else {
+            std::memcpy(p->emb_pin + (size_t)t * hc::NE, E + (size_t)tokens[t] * hc::NE, hc::NE * 2);
+        }
         p->pos_pin[t] = pos0 + t;
+        if (use_pos3) {
+            p->pos3_pin[t * 3 + 0] = vis_pos3_[(pos0 + t) * 3 + 0];
+            p->pos3_pin[t * 3 + 1] = vis_pos3_[(pos0 + t) * 3 + 1];
+            p->pos3_pin[t * 3 + 2] = vis_pos3_[(pos0 + t) * 3 + 2];
+        }
     }
     if (has_ple_) {
         std::vector<int> segs(n);
@@ -1626,6 +1672,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     pn_ = 0;
     mark("(start)");
     HIPCHECK(hipMemcpyAsync(p->pos, p->pos_pin, n * 4, hipMemcpyHostToDevice, st_));
+    if (use_pos3) HIPCHECK(hipMemcpyAsync(p->pos3, p->pos3_pin, (size_t)n * 3 * 4, hipMemcpyHostToDevice, st_));
     HIPCHECK(hipMemcpyAsync(p->emb, p->emb_pin, (size_t)n * hc::NE * 2, hipMemcpyHostToDevice, st_));
     if (has_ple_) HIPCHECK(hipMemcpyAsync(p->ple_dev, p->ple_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
     HIPCHECK(hipEventRecord(p->ev_io, st_));
@@ -1706,8 +1753,10 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
             float* qgate = p->xn + (size_t)n * qsa::NH * qsa::HD;
             float* att = p->tmp2;
 
-            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256, 0, st_>>>(q, k, v, w->qp, w->qc, p->pos, qf, qgate, TS);
-            qsa::prep_index<<<dim3(qsa::IH + 1, n), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, p->pos, p->iq, TS);
+            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256, 0, st_>>>(q, k, v, w->qp, w->qc, p->pos, qf, qgate, TS,
+                                                                        use_pos3 ? p->pos3 : nullptr, rope_delta_d_);
+            qsa::prep_index<<<dim3(qsa::IH + 1, n), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, p->pos, p->iq, TS,
+                                                                       use_pos3 ? p->pos3 : nullptr, rope_delta_d_);
             mark("pf qsa prep");
 
             const int max_ng = (pos0 + n) / qsa::GS;

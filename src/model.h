@@ -28,6 +28,7 @@ struct ModelOptions {
 
 struct HostSnapshot {
     int pos = 0;
+    int rope_delta = 0;
     bool kv8 = false;
     bool has_mtp = false;
     std::vector<int> tokens;
@@ -63,6 +64,10 @@ public:
     // Full host-RAM checkpoint (recurrent state + QSA/MTP KV caches for [0..pos)). Zero VRAM cost.
     HostSnapshot save_host() const;
     void restore_host(const HostSnapshot& snap);
+    // Vision input hooks: override embed_tokens for IMAGE_TOKEN_ID (248056) and supply 3D mRoPE positions.
+    static constexpr int IMAGE_TOKEN_ID = 248056;
+    void set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta);
+    void clear_vision_input();
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
@@ -151,6 +156,11 @@ private:
     __half* fin_scales_ = nullptr;
     float *emb_pin_ = nullptr, *ple_pin_ = nullptr, *ple_dev_ = nullptr;   // pinned host staging, read by the graph's first copies
     int *pos_pin_ = nullptr, *out_pin_ = nullptr, *pos_d_ = nullptr;
+    int rope_delta_ = 0;
+    int* rope_delta_d_ = nullptr;
+    std::vector<float> vis_embeds_;
+    std::vector<int> vis_pos3_;
+    int vis_cursor_ = 0;
     bool use_graph_ = true;
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;

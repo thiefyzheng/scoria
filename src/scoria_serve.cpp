@@ -139,6 +139,8 @@ int main(int argc, char** argv) {
     fflush(stdout);
     std::vector<int> snap_tokens;   // the tokens the GPU checkpoint in slot 0 was taken after
     std::vector<int> pending_hints; // prefix checkpoint hints from P command
+    std::string pending_vis_path;   // optional /dev/shm vision embeddings + 3D pos from V command
+    int pending_vis_delta = 0;
     std::deque<std::vector<int>> recent_prompts;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -151,6 +153,10 @@ int main(int argc, char** argv) {
             in >> nh;
             pending_hints.clear();
             for (int i = 0; i < nh; ++i) { int p = 0; in >> p; if (p > 0) pending_hints.push_back(p); }
+            continue;
+        }
+        if (cmd == "V") {
+            in >> pending_vis_path >> pending_vis_delta;
             continue;
         }
         if (cmd == "S") {
@@ -174,20 +180,52 @@ int main(int argc, char** argv) {
         S.rng.seed(seed);
         std::vector<int> hints;
         hints.swap(pending_hints);
-        if (n_prompt < 1 || n_prompt >= opt.max_ctx) { printf("E prompt length %d\n", n_prompt); fflush(stdout); continue; }
+        std::string vis_path;
+        vis_path.swap(pending_vis_path);
+        const int vis_delta = pending_vis_delta;
+        pending_vis_delta = 0;
+        if (n_prompt < 1 || n_prompt >= opt.max_ctx) {
+            if (!vis_path.empty()) std::remove(vis_path.c_str());
+            printf("E prompt length %d\n", n_prompt); fflush(stdout); continue;
+        }
         try {
+            // Load optional 5060M vision embeddings + 3D mRoPE positions from shm file
+            const bool has_vis = !vis_path.empty();
+            std::vector<float> vis_emb;
+            std::vector<int> vis_pos3;
+            int n_img_tok = 0, n_pos3 = 0;
+            int first_img = n_prompt;
+            if (has_vis) {
+                FILE* vf = fopen(vis_path.c_str(), "rb");
+                if (!vf) throw std::runtime_error("cannot open vision shm: " + vis_path);
+                int hdr[2] = {};
+                if (fread(hdr, 4, 2, vf) != 2) { fclose(vf); std::remove(vis_path.c_str()); throw std::runtime_error("bad vision shm header"); }
+                n_img_tok = hdr[0]; n_pos3 = hdr[1];
+                vis_emb.resize((size_t)n_img_tok * 2048);
+                vis_pos3.resize((size_t)n_pos3 * 3);
+                if (n_img_tok > 0 && fread(vis_emb.data(), 4, vis_emb.size(), vf) != vis_emb.size()) {
+                    fclose(vf); std::remove(vis_path.c_str()); throw std::runtime_error("truncated vision embeds");
+                }
+                if (n_pos3 > 0 && fread(vis_pos3.data(), 4, vis_pos3.size(), vf) != vis_pos3.size()) {
+                    fclose(vf); std::remove(vis_path.c_str()); throw std::runtime_error("truncated vision pos3");
+                }
+                fclose(vf);
+                std::remove(vis_path.c_str());
+                for (int i = 0; i < n_prompt; ++i) if (prompt[i] == scoria::Model::IMAGE_TOKEN_ID) { first_img = i; break; }
+            }
             // ---- prompt ----
             const auto t0 = clk::now();
+            const int max_reuse = has_vis ? std::min(first_img, n_prompt - 1) : (n_prompt - 1);
             const auto& h = m.tokens();
             int lcp = 0;
-            while (lcp < (int)h.size() && lcp < n_prompt && h[lcp] == prompt[lcp]) ++lcp;
-            const int want = std::min(lcp, n_prompt - 1);   // the last prompt token is always fed (its logits)
+            while (lcp < (int)h.size() && lcp < max_reuse && h[lcp] == prompt[lcp]) ++lcp;
+            const int want = lcp;
             if (want != m.pos()) {
                 const int sp = m.snapshot_pos(0);
                 const bool gpu_ok = (sp >= 0 && sp <= want &&
                                      std::equal(snap_tokens.begin(), snap_tokens.begin() + sp, prompt.begin()));
                 const int gpu_pos = gpu_ok ? sp : -1;
-                PrefixCache::Entry* host_hit = cache.enabled() ? cache.find_best(prompt, n_prompt - 1) : nullptr;
+                PrefixCache::Entry* host_hit = cache.enabled() ? cache.find_best(prompt, max_reuse) : nullptr;
                 const int host_pos = host_hit ? host_hit->snap.pos : -1;
                 if (host_pos > gpu_pos) {
                     m.restore_host(host_hit->snap);
@@ -202,34 +240,44 @@ int main(int argc, char** argv) {
                 }
             }
             const int reused = m.pos();
+            if (has_vis) {
+                m.set_vision_input(vis_emb.data(), n_img_tok, vis_pos3.data(), n_pos3, vis_delta);
+            }
             // Build mid-prefill checkpoint positions (explicit harness prefix hints + automatic shared-LCP detection)
             std::vector<int> checkpoints;
             if (cache.enabled()) {
                 for (int hp : hints)
-                    if (hp > reused && hp < n_prompt && hp >= 128 && !cache.has_prefix(prompt, hp))
+                    if (hp > reused && hp <= max_reuse && hp >= 128 && !cache.has_prefix(prompt, hp))
                         checkpoints.push_back(hp);
-                int best_lcp = 0;
-                for (const auto& prev : recent_prompts) {
-                    int k = 0;
-                    const int lim = std::min((int)prev.size(), n_prompt - 1);
-                    while (k < lim && prev[k] == prompt[k]) ++k;
-                    if (k > best_lcp) best_lcp = k;
+                if (!has_vis) {
+                    int best_lcp = 0;
+                    for (const auto& prev : recent_prompts) {
+                        int k = 0;
+                        const int lim = std::min((int)prev.size(), n_prompt - 1);
+                        while (k < lim && prev[k] == prompt[k]) ++k;
+                        if (k > best_lcp) best_lcp = k;
+                    }
+                    if (best_lcp > reused && best_lcp < n_prompt && best_lcp >= 256 && !cache.has_prefix(prompt, best_lcp))
+                        checkpoints.push_back(best_lcp);
                 }
-                if (best_lcp > reused && best_lcp < n_prompt && best_lcp >= 256 && !cache.has_prefix(prompt, best_lcp))
-                    checkpoints.push_back(best_lcp);
                 std::sort(checkpoints.begin(), checkpoints.end());
                 checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end()), checkpoints.end());
             }
             const int first = gen.prefill(prompt, reused, S, checkpoints, [&](int /*cp_pos*/) {
                 cache.put(m.save_host());
             });
-            m.snapshot(0);
-            snap_tokens = prompt;
-            if (cache.enabled() && n_prompt >= 256 && (n_prompt - reused >= 128 || !cache.has_prefix(prompt, n_prompt))) {
-                cache.put(m.save_host());
+            if (has_vis) m.clear_vision_input();
+            if (!has_vis) {
+                m.snapshot(0);
+                snap_tokens = prompt;
+                if (cache.enabled() && n_prompt >= 256 && (n_prompt - reused >= 128 || !cache.has_prefix(prompt, n_prompt))) {
+                    cache.put(m.save_host());
+                }
+                recent_prompts.push_back(prompt);
+                if (recent_prompts.size() > 16) recent_prompts.pop_front();
+            } else {
+                snap_tokens.clear();
             }
-            recent_prompts.push_back(prompt);
-            if (recent_prompts.size() > 16) recent_prompts.pop_front();
             printf("R %d %d %.1f\n", reused, n_prompt - reused, ms_since(t0));
             fflush(stdout);
             scoria::GenStats st;

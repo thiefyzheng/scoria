@@ -8,7 +8,7 @@ file with its prompt reuse, prefill time and decode speed.
 
 usage: serve.py PACK [--port 8080] [--ctx 65536] [--model-dir DIR] [--log FILE] [--effort high]
 """
-import argparse, json, os, subprocess, sys, threading, time, uuid
+import argparse, base64, io, json, os, struct, subprocess, sys, threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +29,9 @@ ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serv
 ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
 ap.add_argument("--cache-mb", type=int, default=4096, help="host-RAM prefix cache budget in MiB (0 disables)")
 ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
+ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True, help="enable 5060M vision encoder if libscoria_vision.so is present")
+ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"], help="5060M vision encoder precision")
+ap.add_argument("--vision-lib", default="", help="path to libscoria_vision.so (default: next to --engine-bin)")
 A = ap.parse_args()
 
 from transformers import AutoTokenizer  # noqa: E402
@@ -73,10 +76,13 @@ class Engine:
             return {"entries": int(f[1]), "used_mb": float(f[2]), "budget_mb": float(f[3]),
                     "ttl_s": int(f[4]), "hits": int(f[5]), "reused_tokens": int(f[6])}
 
-    def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=()):
+    def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=(), vision_arg=None):
         """yields ('R', dict) once, then ('T', [ids]) ..., then ('D', dict)"""
         if prefix_hints:
             self.p.stdin.write("P " + str(len(prefix_hints)) + " " + " ".join(str(x) for x in prefix_hints) + "\n")
+        if vision_arg is not None:
+            shm_path, rope_delta = vision_arg
+            self.p.stdin.write(f"V {shm_path} {rope_delta}\n")
         req = [max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
         self.p.stdin.write("G " + " ".join(str(x) for x in req) + "\n")
         self.p.stdin.flush()
@@ -100,32 +106,66 @@ class Engine:
 
 
 ENGINE = Engine()
+VISION = None
+if A.vision:
+    vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
+    if os.path.exists(vlib):
+        try:
+            sys.path.insert(0, HERE)
+            from vision_5060m import VisionEncoder5060M, compute_mrope_3d
+            VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
+        except Exception as e:
+            print(f"5060M vision encoder unavailable ({e}); running text-only", file=sys.stderr, flush=True)
 
 
-def text_of(content):
-    if content is None:
-        return None
-    if isinstance(content, str):
+def load_pil_image(url: str):
+    from PIL import Image
+    if url.startswith("data:"):
+        _, b64 = url.split(",", 1)
+        return Image.open(io.BytesIO(base64.b64decode(b64)))
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return Image.open(io.BytesIO(r.read()))
+
+
+def extract_content_and_images(content, images_out):
+    if content is None or isinstance(content, str):
         return content
-    parts = []
+    has_img = any(isinstance(c, dict) and c.get("type") in ("image_url", "input_image", "image") for c in content)
+    if not has_img:
+        parts = []
+        for c in content:
+            if isinstance(c, dict) and c.get("type") in ("text", "input_text"):
+                parts.append(c.get("text", ""))
+        return "".join(parts)
+    out_parts = []
     for c in content:
-        if isinstance(c, dict) and c.get("type") in ("text", "input_text"):
-            parts.append(c.get("text", ""))
-    return "".join(parts)
+        if not isinstance(c, dict):
+            continue
+        t = c.get("type")
+        if t in ("text", "input_text"):
+            out_parts.append({"type": "text", "text": c.get("text", "")})
+        elif t in ("image_url", "input_image"):
+            u = c.get("image_url")
+            if isinstance(u, dict):
+                u = u.get("url", "")
+            if u and VISION is not None:
+                images_out.append(load_pil_image(u))
+                out_parts.append({"type": "image"})
+    return out_parts
 
 
 def norm_messages(msgs):
-    out = []
+    out, images = [], []
     for m in msgs:
         m = dict(m)
         if m.get("role") == "developer":
             m["role"] = "system"
         if "content" in m:
-            m["content"] = text_of(m["content"])
+            m["content"] = extract_content_and_images(m["content"], images)
         if m.get("reasoning") and not m.get("reasoning_content"):
             m["reasoning_content"] = m.pop("reasoning")
         out.append(m)
-    return out
+    return out, images
 
 
 def effort_of(body):
@@ -207,13 +247,34 @@ class H(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not found"})
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         try:
-            msgs = norm_messages(body.get("messages", []))
+            msgs, images = norm_messages(body.get("messages", []))
             tools = body.get("tools") or []
             effort = effort_of(body)
             prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
                                              return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
             if prompt and isinstance(prompt[0], list):
                 prompt = prompt[0]
+            vision_arg = None
+            if images and VISION is not None:
+                embeds, grids = VISION.encode_images(images)
+                # Expand each 248056 placeholder to (t * gh * gw) // 4 tokens
+                expanded = []
+                gi = 0
+                for tid in prompt:
+                    if tid == 248056 and gi < len(grids):
+                        t, gh, gw = grids[gi]
+                        expanded.extend([248056] * ((t * gh * gw) // 4))
+                        gi += 1
+                    else:
+                        expanded.append(tid)
+                prompt = expanded
+                pos3, rope_delta = compute_mrope_3d(prompt, grids)
+                shm_path = f"/dev/shm/scoria_vis_{os.getpid()}_{uuid.uuid4().hex[:12]}.bin"
+                with open(shm_path, "wb") as f:
+                    f.write(struct.pack("<ii", embeds.shape[0], len(prompt)))
+                    f.write(embeds.tobytes())
+                    f.write(pos3.tobytes())
+                vision_arg = (shm_path, rope_delta)
             prefix_hints = []
             sys_msgs = []
             for m in msgs:
@@ -248,7 +309,7 @@ class H(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         with ENGINE.lock:
-            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints)
+            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints, vision_arg)
 
     def _chunk(self, rid, created, delta, finish=None, usage=None):
         obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.model_id,
@@ -259,7 +320,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
         self.wfile.flush()
 
-    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=()):
+    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(), vision_arg=None):
         st = Stream(thinking)
         gen, info, done = [], {}, {}
         t0 = time.time()
@@ -272,7 +333,7 @@ class H(BaseHTTPRequestHandler):
             self._chunk(rid, created, {"role": "assistant", "content": ""})
         text = {"reasoning_content": "", "content": ""}
         try:
-            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints):
+            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints, vision_arg):
                 if kind == "R":
                     info = val
                 elif kind == "T":
