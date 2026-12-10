@@ -284,6 +284,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             w->gu_c = (const uint8_t*)gu.part("codes").dev; w->gu_s = (const __half*)gu.part("scales").dev;
             w->ew_g = ew(gu, 2 * moe::F, 0);
             w->ew_u = ew(gu, 2 * moe::F, moe::F);
+            w->gf = w->uf = fmt(gu);
         } else {
             const Tensor &g = pack_.t(Mo + "experts.gate_proj"), &u = pack_.t(Mo + "experts.up_proj");
             w->ew_g = ew(g, moe::F, 0);

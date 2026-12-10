@@ -573,6 +573,7 @@ template <int V> using IC = std::integral_constant<int, V>;
 template <class Fn> inline void gu_fmt(int gf, int uf, Fn&& fn) {
     if (gf == FQ4 && uf == FQ4) fn(IC<FQ4>{}, IC<FQ4>{});
     else if (gf == FQ4 && uf == FQ5) fn(IC<FQ4>{}, IC<FQ5>{});
+    else if (gf == FQ5 && uf == FQ5) fn(IC<FQ5>{}, IC<FQ5>{});
     else if (gf == FK4 && uf == FK4) fn(IC<FK4>{}, IC<FK4>{});
     else if (gf == FK5 && uf == FK5) fn(IC<FK5>{}, IC<FK5>{});
     else if (gf == FK6 && uf == FK6) fn(IC<FK6>{}, IC<FK6>{});
