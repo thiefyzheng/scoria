@@ -31,6 +31,36 @@
   - **End-of-prefill state handoff:** Copy the 9 layers' GDN states (~14 MB) + QSA KV cache (~2 MB per 1K tokens) from 5060M → XTX **once** when prefill finishes, so decode stays 100% on XTX with zero PCIe hops per decoded token.
 - **Projected throughput (prompts ≥ 2K):** `1024 / ~176 ms` ≈ **~5,800 tok/s** (+26% over 4,586 tok/s XTX-only, +68% over llama.cpp Vulkan).
 - **Tradeoffs:**
-  - Keeps a shadow NVFP4+FP8 copy of layers 31..39 on the 5060M (prefill only; decode remains full `g4u5d5`/`i8g64` on XTX).
-  - NVFP4 quantization on 9/40 layers during prefill introduces small KLD on those layers' prompt states (needs KLD check before any mainline adoption).
-  - Only helps prompts ≥ 2 chunks (≥ 1.5–2K tokens) where the 2-stage pipeline fills; single-chunk prompts see ~3 ms transfer overhead vs ~35 ms compute savings (still a net ~18% win even on 1 chunk!).
+  - Keeps a shadow NVFP4+FP8 copy of layers 30..39 on the 5060M (prefill only; decode remains full `g4u5d5`/`i8g64` on XTX).
+  - NVFP4 quantization on 8–10/40 layers during prefill introduces small KLD on those layers' prompt states.
+  - Only helps multi-chunk prompts (≥ 4K tokens) where the 2-stage pipeline amortizes the final chunk drain.
+
+## Measured End-to-End Results (Working Implementation)
+
+Implemented in `src/cuda_stage.{h,cpp}` + `src/kernels/cuda_stage_kernels.h` (opt-in via `SCORIA_5060M_LAYERS=N`, zero `nvcc` dependency — compiled as C++ with `libnvrtc`, `libcublasLt`, and PTX 8.7 `mxf4nvf4` driver JIT).
+
+### Architecture
+- **Stage 1 (RX 7900 XTX):** Runs layers `0 .. (40 - N - 1)` in chunked WMMA (`C = 1024`), converts the `1024 × 8192` residual to fp16 (16 MB), copies to a double-buffered pinned host slot, and hands off asynchronously to a CUDA worker thread.
+- **Stage 2 (RTX 5060M):** Runs the final `N` layers (`(40 - N) .. 39`) overlapped with XTX's next chunk:
+  - Dense projections (`hc`, `qkvz`, `ab`, `gdn_out`, `qkvi`, `qsa_o`, `router`, `shared_expert`): `cuBLASLt` FP8 E4M3 (`alpha = 1 / 448²` to keep FP16 output normalized).
+  - Routed MoE (`gate_up`, `down`): hand-written PTX 8.7 `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` (verified bit-exact `max_err = 0.0` in `tests/test_nvfp4_5060m.cpp`), with `64×` weight / `8×` activation pre-scale so `UE4M3` block scales stay out of subnormals.
+  - Full GDN recurrence + QSA top-512 sparse attention kernels compiled via NVRTC.
+- **End-of-prefill handoff:** On the final chunk, drains the 5060M worker, copies the last token's residual (16 KB) + offloaded layers' GDN states and QSA KV caches back to XTX, and runs `final hc + lm_head` + subsequent decode 100% on XTX.
+
+### Throughput (`qwen4-35b-a3b-g4u5d5-i8g64.scoria`, `C = 1024`, FP16 KV)
+
+| Prompt | llama.cpp Vulkan | XTX-only (`main`) | 5060M 8 layers (`32..39`) | 5060M 9 layers (`31..39`) | 5060M 10 layers (`30..39`) | Gain vs XTX-only | Gain vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **8K** (`8192`) | 3,514 tok/s | 4,586 tok/s (1.79 s) | 5,135 tok/s (1.60 s) | — | **5,302 tok/s (1.55 s)** | **+15.6%** | **+50.9%** |
+| **32K** (`32768`) | 3,455 tok/s | 4,495 tok/s (7.29 s) | 5,235 tok/s (6.26 s) | 5,417 tok/s (6.05 s) | **5,551 tok/s (5.90 s)** | **+23.5%** | **+60.7%** |
+
+- **5060M VRAM free (of 7.56 GiB, at 32K ctx):** 8 layers = 1.02 GiB free; 9 layers = 0.46 GiB free; 10 layers = 0.12 GiB free (after aliasing non-overlapping scratch buffers and shrinking `lt_ws` to 4 MB).
+- **Load time:** ~10–12 s on 16 CPU threads to convert the last 8–10 layers' `q4g32`/`q5g64` experts to NVFP4 and upload to 5060M.
+- **Short prompts (`≤ 2K`):** Pipeline drain overhead exceeds the layer savings (`C=512` 2K = 3,891 tok/s vs 4,492 tok/s XTX-only; 1K single-chunk = 3,252 tok/s vs 3,963 tok/s XTX-only). The 2-stage pipeline is a win for prompts `≥ 4K`.
+
+### Correctness & Decode Handoff
+- **NVFP4 `m16n8k64` unit test (`tests/test_nvfp4_5060m.cpp`):** `max_err = 0.000e+00 (EXACT PASS)`.
+- **96-token logits vs XTX-only:** 1 layer (layer 39) = top-4 exact match, `KLD = 0.035`; 8 layers (`32..39`, with `UE4M3` pre-scale) = top-3 preserved, `KLD = 0.249` (dominated by 4-bit activation quantization across 8 layers).
+- **1024-token prefill + 32-token greedy decode handoff (`--gen 32`):**
+  - **8 layers (`32..39`):** **32 / 32 generated tokens bit-for-bit identical** to XTX-only (158.5 tok/s decode on XTX).
+  - **10 layers (`30..39`):** First 13 tokens identical, one near-tie swap, then reconverges identically (157.7 tok/s decode on XTX).

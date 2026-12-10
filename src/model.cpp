@@ -459,6 +459,12 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     logits_h_.resize(vocab_);
     alloc_batch(b_);
     if (mtp_) alloc_batch(mb_);
+    if (const char* e = getenv("SCORIA_5060M_LAYERS")) {
+        int nl = atoi(e);
+        if (nl > 0 && nl < n_layers_) {
+            cuda_ = std::make_unique<CudaStage>(pack_, n_layers_ - nl, n_layers_, layer_types_, opt_.max_ctx, PMAX);
+        }
+    }
 }
 
 Model::~Model() {
@@ -526,6 +532,7 @@ void Model::reset() {
             HIPCHECK(hipMemset(w->rec, 0, (size_t)gdn::NV * gdn::D * gdn::D * 4));
         }
     HIPCHECK(hipMemset(ple_state_, 0, (size_t)hc::HD * ple::ST * 4));
+    if (cuda_) cuda_->reset();
     tokens_.clear();
 }
 
@@ -1396,6 +1403,8 @@ struct Model::PrefillBuf {
     uint16_t *emb_pin;
     float *ple_pin;
     int *pos_pin;
+    uint16_t *pipe_d = nullptr, *pipe_h[2] = {nullptr, nullptr};
+    int pipe_seq = 0;
     hipEvent_t ev_io = nullptr;
     bool io_pending = false;
 };
@@ -1444,6 +1453,11 @@ void Model::alloc_prefill() {
     HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)cap * hc::NE * 2));
     HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)cap * hc::NE * 4));
     HIPCHECK(hipHostMalloc(&p->pos_pin, cap * 4));
+    if (cuda_) {
+        p->pipe_d = dalloc<uint16_t>((size_t)cap * hc::HD);
+        HIPCHECK(hipHostMalloc(&p->pipe_h[0], (size_t)cap * hc::HD * 2));
+        HIPCHECK(hipHostMalloc(&p->pipe_h[1], (size_t)cap * hc::HD * 2));
+    }
     HIPCHECK(hipEventCreateWithFlags(&p->ev_io, hipEventDisableTiming));
     pf_ = p;
 }
@@ -1527,7 +1541,8 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     const int max_tiles = (n * 8 + 63) / 64 + 256;
     bool pending = false;
 
-    for (int l = 0; l < n_layers_; ++l) {
+    const int end_layer = cuda_ ? cuda_->split_layer() : n_layers_;
+    for (int l = 0; l < end_layer; ++l) {
         LayerW* w = L_[l];
         if (w->ple) {
             if (pending) {
@@ -1654,13 +1669,57 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
         pending = true;
     }
 
-    // Apply final pending residual combine for all n tokens (so pf_.res holds final h for MTP)
+    // Apply final pending residual combine for all n tokens
     if (pending) {
         pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
         pending = false;
     }
-    // Copy last token's res into b_.res[0] so Generator::generate() can draft from it
-    HIPCHECK(hipMemcpyAsync(b_.res, p->res + (size_t)(n - 1) * hc::HD, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+
+    if (cuda_) {
+        // Stage 1 -> Stage 2 handoff: convert res[n, 8192] to fp16, copy 16 MB to pinned host slot, submit async to 5060M!
+        const int slot = (p->pipe_seq++) & 1;
+        const int nel = n * hc::HD;
+        pf::f32_to_fp16_pf<<<(nel + 255) / 256, 256, 0, st_>>>(p->res, p->pipe_d, nel);
+        cuda_->wait_slot_free(slot);
+        HIPCHECK(hipMemcpyAsync(p->pipe_h[slot], p->pipe_d, (size_t)nel * 2, hipMemcpyDeviceToHost, st_));
+        HIPCHECK(hipStreamSynchronize(st_));
+        p->io_pending = false;
+        cuda_->submit_chunk(slot, p->pipe_h[slot], n, pos0);
+
+        if (!want_logits) return -1;
+
+        // Final chunk: wait for 5060M pipeline drain, pull last token res (16 KB) + offloaded states back to XTX!
+        std::vector<float> last_res(hc::HD);
+        cuda_->finish_and_get_last_res(last_res.data());
+        HIPCHECK(hipMemcpyAsync(b_.res, last_res.data(), hc::HD * 4, hipMemcpyHostToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(p->res + (size_t)(n - 1) * hc::HD, last_res.data(), hc::HD * 4, hipMemcpyHostToDevice, st_));
+
+        // Sync offloaded layers' GDN states and QSA KV caches back to XTX so subsequent decode works seamlessly!
+        const int total_pos = pos0 + n;
+        std::vector<float> h_rec(gdn::NV * gdn::D * gdn::D), h_conv(gdn::CONV * 3), h_tail(qsa::GS * qsa::ID);
+        std::vector<uint16_t> h_K, h_V, h_Ik;
+        for (int l = cuda_->split_layer(); l < n_layers_; ++l) {
+            LayerW* w = L_[l];
+            if (w->gdn) {
+                cuda_->export_gdn_state(l, h_rec.data(), h_conv.data());
+                HIPCHECK(hipMemcpyAsync(w->rec, h_rec.data(), h_rec.size() * 4, hipMemcpyHostToDevice, st_));
+                HIPCHECK(hipMemcpyAsync(w->conv[total_pos & 1], h_conv.data(), h_conv.size() * 4, hipMemcpyHostToDevice, st_));
+            } else if (!kv8_) {
+                h_K.resize((size_t)total_pos * qsa::NKV * qsa::HD);
+                h_V.resize((size_t)total_pos * qsa::NKV * qsa::HD);
+                h_Ik.resize((size_t)(total_pos / qsa::GS + 1) * qsa::ID);
+                cuda_->export_qsa_cache(l, total_pos, h_K.data(), h_V.data(), h_Ik.data(), h_tail.data());
+                HIPCHECK(hipMemcpyAsync(w->qc.K, h_K.data(), h_K.size() * 2, hipMemcpyHostToDevice, st_));
+                HIPCHECK(hipMemcpyAsync(w->qc.V, h_V.data(), h_V.size() * 2, hipMemcpyHostToDevice, st_));
+                if (total_pos >= qsa::GS)
+                    HIPCHECK(hipMemcpyAsync(w->qc.Ik, h_Ik.data(), (size_t)(total_pos / qsa::GS) * qsa::ID * 2, hipMemcpyHostToDevice, st_));
+                HIPCHECK(hipMemcpyAsync(w->qc.tail, h_tail.data(), h_tail.size() * 4, hipMemcpyHostToDevice, st_));
+            }
+        }
+    } else {
+        // Copy last token's res into b_.res[0] so Generator::generate() can draft from it
+        HIPCHECK(hipMemcpyAsync(b_.res, p->res + (size_t)(n - 1) * hc::HD, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+    }
 
     int argmax = -1;
     if (want_logits) {

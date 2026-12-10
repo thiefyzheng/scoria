@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "pack.h"
+#include "cuda_stage.h"
 
 namespace scoria {
 
@@ -170,6 +172,7 @@ private:
         int *pos_pin, *out_pin;
     } b_{}, mb_{};
     PrefillBuf* pf_ = nullptr;
+    std::unique_ptr<CudaStage> cuda_;
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;
