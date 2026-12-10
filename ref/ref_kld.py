@@ -22,6 +22,7 @@ from ref_forward import Ckpt, LazyNgram, load_module, LM
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
+WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # repo parent: models, llama.cpp, data
 
 DENSE = re.compile(r"(q_proj|k_proj|v_proj|o_proj|index_qk_proj|in_proj_qkv|in_proj_z|out_proj|"
                    r"shared_expert\.(gate|up|down)_proj|input_mix_weight_up|input_mix_weight_down|"
@@ -101,7 +102,7 @@ def fq_nvfp4(w):
     return (torch.sign(q) * mag * bs).reshape(shp)
 
 
-IMATRIX = "/home/weizhenghuang/qwen4/gguf/imatrix-calv3.gguf"
+IMATRIX = os.path.join(WS, "gguf/imatrix-calv3.gguf")
 _imat = None
 
 
@@ -109,7 +110,7 @@ def imat(layer_idx, which):
     """mean squared expert input [256, K] from llama.cpp's imatrix (which: gate|down)"""
     global _imat
     if _imat is None:
-        sys.path.insert(0, "/home/weizhenghuang/qwen4/llama.cpp/gguf-py")
+        sys.path.insert(0, os.path.join(WS, "llama.cpp/gguf-py"))
         from gguf import GGUFReader
         r = GGUFReader(IMATRIX)
         _imat = {t.name: np.array(t.data) for t in r.tensors if "_exps" in t.name}
@@ -193,7 +194,7 @@ class FQNgram(nn.Module):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/home/weizhenghuang/qwen4/Qwen4-35B-A3B")
+    ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
     ap.add_argument("--text", required=True)
     ap.add_argument("--chunks", type=int, default=1)
     ap.add_argument("--ctx", type=int, default=512)

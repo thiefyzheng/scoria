@@ -13,6 +13,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scoria_pack as SP
+WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # repo parent: models, llama.cpp, data
 
 LM = "model.language_model."
 
@@ -160,7 +161,7 @@ def rel_err(w, enc, parts, shape):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/home/weizhenghuang/qwen4/Qwen4-35B-A3B")
+    ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--layers", type=int, default=None, help="only the first N decoder layers (test packs)")
     ap.add_argument("--experts", default="q4g32", help="default for --expert-gate/--expert-up/--expert-down")
@@ -185,7 +186,7 @@ def main():
     a.n_layers = json.load(open(f"{a.model}/config.json"))["text_config"]["num_hidden_layers"]
     a.gguf_t = {}
     if a.experts_gguf:
-        sys.path.insert(0, "/home/weizhenghuang/qwen4/llama.cpp/gguf-py")
+        sys.path.insert(0, os.path.join(WS, "llama.cpp/gguf-py"))
         from gguf import GGUFReader
         paths = [a.experts_gguf]
         if "-00001-of-" in a.experts_gguf:

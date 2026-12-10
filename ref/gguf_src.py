@@ -10,9 +10,12 @@ import sys
 import numpy as np
 import torch
 
-sys.path.insert(0, "/home/weizhenghuang/qwen4/llama.cpp/gguf-py")
+import os
+WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # repo parent: models, llama.cpp, data
+sys.path.insert(0, os.path.join(WS, "llama.cpp/gguf-py"))
 from gguf import GGUFReader, GGMLQuantizationType as QT  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
+import os
 
 LOSSLESS = {QT.F32, QT.F16, QT.BF16}
 MAX_REL = 0.35

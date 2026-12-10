@@ -15,11 +15,12 @@ from ref_forward import Ckpt, load_module, LM
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 from transformers.cache_utils import DynamicCache
+WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # repo parent: models, llama.cpp, data
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/home/weizhenghuang/qwen4/Qwen4-35B-A3B")
+    ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
     ap.add_argument("--layer", type=int, default=0)
     ap.add_argument("--prefill", type=int, default=8)
     ap.add_argument("--out", required=True)

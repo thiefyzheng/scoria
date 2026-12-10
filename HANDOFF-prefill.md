@@ -9,9 +9,17 @@ speculative decoding). **Prefill is the weak spot. Make it fast.**
 1. Everything from the previous session is committed and pushed on `main` (hc/route fusion, KV budget, K-quant
    experts, chat UI). Start your own branch: `git checkout -b prefill`. Commit there, and **never push and never
    commit to `main`**.
-2. Ignore `build/` (the production binary). Build into `build-pf/`:
+2. **The GitHub repo is public.** Everything you commit may end up visible to anyone, so:
+   - Never commit secrets, tokens, personal data, local logs or large binaries (packs, dumps, `.bin`, `.npz`).
+   - Never hard-code home-directory paths (`/home/<user>/...`) in code or scripts. Python code resolves the workspace
+     (models, llama.cpp, data: the directory above the repo) as
+     `WS = os.environ.get("SCORIA_WORKSPACE", <repo parent>)`, as in `convert/convert.py`. Shell scripts use
+     `S=$(cd "$(dirname "$0")/.." && pwd); WS=${SCORIA_WORKSPACE:-$(dirname "$S")}`. Follow the same pattern.
+   - Your commits stay local on the `prefill` branch (never push). The user reviews them before anything is
+     published.
+3. Ignore `build/` (the production binary). Build into `build-pf/`:
    `cmake -S . -B build-pf -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build-pf -j 12`
-3. The GPU is shared with a production server (`tools/serve.py` on port 8090, which runs `build/scoria-serve`). It
+4. The GPU is shared with a production server (`tools/serve.py` on port 8090, which runs `build/scoria-serve`). It
    holds about 21 GB of VRAM, so you **must stop it** to test:
    `for p in $(pgrep -x python); do tr '\0' ' ' < /proc/$p/cmdline | grep -q tools/serve.py && kill $p; done`
    Do **not** use `pkill -f` or `pgrep -f` with that pattern: it matches your own shell and kills it. At the end of
@@ -19,13 +27,13 @@ speculative decoding). **Prefill is the weak spot. Make it fast.**
    ```
    cd ~/qwen4/scoria && setsid nohup ~/qwen4/venv-conv/bin/python tools/serve.py \
      ~/qwen4/packs/qwen4-35b-a3b-g4u5d5-i8g64.scoria --port 8090 --ctx 65536 \
-     "--engine-args=--mtp 6 --draft-vocab /home/weizhenghuang/qwen4/ref/basalt/data/draft-vocab/qwen4-mtp.txt" \
+     "--engine-args=--mtp 6 --draft-vocab $HOME/qwen4/ref/basalt/data/draft-vocab/qwen4-mtp.txt" \
      > /tmp/scoria-serve.log 2>&1 < /dev/null & disown
    ```
    It keeps using `build/`; do not rebuild `build/` unless you are certain your change is correct.
-4. **Hardware: do not change clocks, voltages or power limits.** The VRAM clock is deliberately at 1350 MHz; leave
+5. **Hardware: do not change clocks, voltages or power limits.** The VRAM clock is deliberately at 1350 MHz; leave
    it alone.
-5. Read `DESIGN.md`, `FORMAT.md` and `MORNING.md` for the architecture. The model code is `src/model.cpp`. The
+6. Read `DESIGN.md`, `FORMAT.md` and `MORNING.md` for the architecture. The model code is `src/model.cpp`. The
    kernels are in `src/kernels/`.
 
 ## 1. Where prefill stands

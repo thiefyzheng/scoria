@@ -5,9 +5,10 @@
 set -u
 OUT=${1:?outdir}; mkdir -p "$OUT"
 [ -n "${2:-}" ] && { t=$(date -d "$2" +%s); while [ "$(date +%s)" -lt "$t" ]; do sleep 10; done; }
-S=/home/weizhenghuang/qwen4/scoria
-PACK=/home/weizhenghuang/qwen4/packs/qwen4-35b-a3b-q4g32-i8g64.scoria
-R=/home/weizhenghuang/qwen4/refout
+S=$(cd "$(dirname "$0")/.." && pwd)
+WS=${SCORIA_WORKSPACE:-$(dirname "$S")}
+PACK=$WS/packs/qwen4-35b-a3b-q4g32-i8g64.scoria
+R=$WS/refout
 DRV=$(ps -eo pid=,args= | awk '$2=="bash" && $3=="'$S'/tools/kld_round2.sh" && NF==3 {print $1}')
 echo "driver pid: ${DRV:-none}  $(date +%T)"
 [ -n "$DRV" ] && kill -STOP $DRV
@@ -23,7 +24,7 @@ run test_qsa  $S/build/test_qsa $PACK $R/fx_qsa_l3
 run mtp_mall  $S/build/mtp_mall_bench
 run engine    $S/build/scoria-run $PACK --ids 760,6511,314,9338,369 --gen 64 --dump $OUT/paris-logits.bin
 for ref in paris-fq paris; do
-  echo "=== compare vs $ref"; /home/weizhenghuang/qwen4/venv-conv/bin/python $S/tools/compare_logits.py $OUT/paris-logits.bin $R/$ref.npz
+  echo "=== compare vs $ref"; $WS/venv-conv/bin/python $S/tools/compare_logits.py $OUT/paris-logits.bin $R/$ref.npz
 done
 [ -n "$DRV" ] && kill -CONT $DRV
 echo "resumed driver $(date +%T)"
