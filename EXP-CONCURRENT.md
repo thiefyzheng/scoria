@@ -51,6 +51,23 @@ Prototype continuous batching (`--slots N`) built on top of `exp-kv-stream` (Hos
 - **Why `N=4` scales ~2.06× instead of 4×:** Qwen4-35B-A3B routes 8 of 256 MoE experts per token. Four independent sessions activate ~30 unique experts per layer (~3.7× more MoE weight bytes per step than `N=1`), making `B=4` decode MoE-bandwidth-bound at ~72.5 tok/s/session (290 tok/s aggregate).
 - **Prefill above 8K in multi-slot streaming:** With 4 slots, each slot gets a 2,048-group (8,192-token) GPU hot KV cache. Prompts ≤8K prefill at full speed (~3,650 tok/s), while cold prefills >8K (such as the 33.6K × 4 test) thrash the 2,048-group direct-mapped cache during `qsa::cache_fetch_pf` (~530 tok/s). A shared 32K GPU prefill scratch cache (since prefill runs on one slot at a time) would restore full ~4,000 tok/s cold prefill at 32K–128K.
 
+## Concurrent MTP Sweep Experiment (Why `mtp=0` Wins at 4 Slots)
+
+We prototyped batched speculative verify (`MMAX=16`, per-slot MTP KV caches) and swept `mtp = 0..4` across 2 and 4 concurrent 128K sessions (`g4u5d5-i8g64`, 128 tokens/slot):
+
+| Config | Verify Batch (`B`) | VRAM (128K ctx) | Acceptance | Tok / Round | Aggregate | Per-Slot | vs `mtp=0` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`slots=4, mtp=0`** | 4 | **22.33 GiB** | — | 1.00 | **279.7 tok/s** | **69.9 tok/s** | 1.00× |
+| `slots=4, mtp=1` | 8 | 23.68 GiB | 81.8% | 1.83 | 284.2 tok/s | 71.0 tok/s | +1.6% (+1.35 GiB) |
+| `slots=4, mtp=2` | 12 | 23.74 GiB | 66.9% | 2.34 | 260.8 tok/s | 65.2 tok/s | **-6.8%** |
+| `slots=2, mtp=0` | 2 | 22.01 GiB | — | 1.00 | 221.3 tok/s | 110.7 tok/s | 1.00× |
+| **`slots=2, mtp=1`** | 4 | **23.09 GiB** | **91.0%** | **1.92** | **264.5 tok/s** | **132.2 tok/s** | **+19.5%** |
+| `slots=2, mtp=2` | 6 | 23.21 GiB | 75.5% | 2.51 | 260.0 tok/s | 130.0 tok/s | +17.5% |
+| `slots=2, mtp=3` | 8 | 23.34 GiB | 68.7% | 3.05 | 259.9 tok/s | 130.0 tok/s | +17.4% |
+| `slots=2, mtp=4` | 10 | 23.46 GiB | 56.7% | 3.28 | 256.9 tok/s | 128.4 tok/s | +16.1% |
+
+**Takeaway:** Across every regime (`1 slot + MTP-6`, `2 slots + MTP-1`, `4 slots + MTP-0`), Qwen4-35B-A3B hits the same **~280–295 tok/s aggregate MoE-bandwidth ceiling** on the RX 7900 XTX. At 4 slots, `mtp=0` already saturates that ceiling with 1.35 GiB less VRAM and 100% bit-exactness, so `exp-concurrent` keeps `--mtp` disabled for `--slots > 1`.
+
 ## Usage
 
 ```bash
