@@ -34,7 +34,9 @@ struct Cache {
     int8_t* V8 = nullptr;
     __half* Ks = nullptr;   // [T][2][8]
     __half* Vs = nullptr;
-    // Host-RAM KV streaming (active when H_K8 != nullptr): mapped pinned host backing store + direct-mapped GPU cache
+    // Host-RAM KV streaming (active when H_K != nullptr or H_K8 != nullptr): mapped pinned host backing store + GPU cache
+    __half* H_K  = nullptr;
+    __half* H_V  = nullptr;
     int8_t* H_K8 = nullptr;
     int8_t* H_V8 = nullptr;
     __half* H_Ks = nullptr;
@@ -58,7 +60,7 @@ __device__ __forceinline__ float block_max(float v, float* red) {
 // store one 256-dim k or v head row (one value per thread) into the fp16 or int8 cache (or mapped host store)
 __device__ __forceinline__ void store_kv(const Cache& C, bool is_k, size_t row, float y, float* red) {
     const int t = threadIdx.x;
-    if (!C.K8) { (is_k ? C.K : C.V)[row * HD + t] = __float2half(y); return; }
+    if (!C.K8) { (C.H_K ? (is_k ? C.H_K : C.H_V) : (is_k ? C.K : C.V))[row * HD + t] = __float2half(y); return; }
     // one wave = one 32-dim group (block 256 = 8 waves)
     float amax = fabsf(y);
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
@@ -392,23 +394,29 @@ __global__ void __launch_bounds__(256) cache_fetch(Cache C, const int* __restric
     if (b >= nsel[m]) return;
     const int g = sel_groups[m * BUDGET_G + b];
     const int slot = g & C.cache_mask;
-    if (C.tag[slot] == g) return;
     __shared__ int claimed;
     if (t == 0) {
-        int old = atomicExch(&C.tag[slot], -2);
-        claimed = (old == -2) ? 0 : 1;
+        int cur = __hip_atomic_load(&C.tag[slot], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (cur == g || cur == -2) claimed = 0;
+        else claimed = (atomicCAS(&C.tag[slot], cur, -2) == cur) ? 1 : 0;
     }
     __syncthreads();
     if (!claimed) return;
-    // Copy 4 tokens x 2 KV heads = 8 rows: 8*256=2048B K8, 2048B V8, 8*8=64 __half Ks, 64 __half Vs.
-    // 256 threads x uint2 (8 bytes) = 2048B per pass!
+    // Copy 4 tokens x 2 KV heads = 8 rows:
+    //   FP16: 8*256*2B = 4096B K, 4096B V (256 threads x uint4 = 4096B per pass)
+    //   INT8: 8*256*1B = 2048B K8, 2048B V8 (256 threads x uint2 = 2048B) + 64 __half Ks/Vs
     const size_t src_r0 = (size_t)g * GS * NKV;
     const size_t dst_r0 = (size_t)slot * GS * NKV;
-    reinterpret_cast<uint2*>(C.K8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_K8 + src_r0 * HD)[t];
-    reinterpret_cast<uint2*>(C.V8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_V8 + src_r0 * HD)[t];
-    if (t < GS * NKV * KVNG) {
-        C.Ks[dst_r0 * KVNG + t] = C.H_Ks[src_r0 * KVNG + t];
-        C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
+    if (C.H_K) {
+        reinterpret_cast<uint4*>(C.K + dst_r0 * HD)[t] = reinterpret_cast<const uint4*>(C.H_K + src_r0 * HD)[t];
+        reinterpret_cast<uint4*>(C.V + dst_r0 * HD)[t] = reinterpret_cast<const uint4*>(C.H_V + src_r0 * HD)[t];
+    } else {
+        reinterpret_cast<uint2*>(C.K8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_K8 + src_r0 * HD)[t];
+        reinterpret_cast<uint2*>(C.V8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_V8 + src_r0 * HD)[t];
+        if (t < GS * NKV * KVNG) {
+            C.Ks[dst_r0 * KVNG + t] = C.H_Ks[src_r0 * KVNG + t];
+            C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
+        }
     }
     __syncthreads();
     __threadfence();
@@ -425,20 +433,25 @@ __global__ void __launch_bounds__(256) cache_fetch_pf(Cache C, const int* __rest
         if (b >= nsel[m]) continue;
         const int g = sel_groups[m * BUDGET_G + b];
         const int slot = g & C.cache_mask;
-        if (C.tag[slot] == g) continue;
         if (t == 0) {
-            int old = atomicExch(&C.tag[slot], -2);
-            claimed = (old == -2) ? 0 : 1;
+            int cur = __hip_atomic_load(&C.tag[slot], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (cur == g || cur == -2) claimed = 0;
+            else claimed = (atomicCAS(&C.tag[slot], cur, -2) == cur) ? 1 : 0;
         }
         __syncthreads();
         if (!claimed) continue;
         const size_t src_r0 = (size_t)g * GS * NKV;
         const size_t dst_r0 = (size_t)slot * GS * NKV;
-        reinterpret_cast<uint2*>(C.K8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_K8 + src_r0 * HD)[t];
-        reinterpret_cast<uint2*>(C.V8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_V8 + src_r0 * HD)[t];
-        if (t < GS * NKV * KVNG) {
-            C.Ks[dst_r0 * KVNG + t] = C.H_Ks[src_r0 * KVNG + t];
-            C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
+        if (C.H_K) {
+            reinterpret_cast<uint4*>(C.K + dst_r0 * HD)[t] = reinterpret_cast<const uint4*>(C.H_K + src_r0 * HD)[t];
+            reinterpret_cast<uint4*>(C.V + dst_r0 * HD)[t] = reinterpret_cast<const uint4*>(C.H_V + src_r0 * HD)[t];
+        } else {
+            reinterpret_cast<uint2*>(C.K8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_K8 + src_r0 * HD)[t];
+            reinterpret_cast<uint2*>(C.V8 + dst_r0 * HD)[t] = reinterpret_cast<const uint2*>(C.H_V8 + src_r0 * HD)[t];
+            if (t < GS * NKV * KVNG) {
+                C.Ks[dst_r0 * KVNG + t] = C.H_Ks[src_r0 * KVNG + t];
+                C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
+            }
         }
         __syncthreads();
         __threadfence();
@@ -503,8 +516,20 @@ __global__ void __launch_bounds__(256) attn_partial(const float* __restrict__ qf
 #pragma unroll
             for (int i = 0; i < 8; ++i) { kf[i] = kb[i] * ks; vf[i] = vb[i] * vs; }
         } else {
-            const uint4 kr = *reinterpret_cast<const uint4*>(C.K + row * HD + lane * 8);
-            const uint4 vr = *reinterpret_cast<const uint4*>(C.V + row * HD + lane * 8);
+            size_t r = row;
+            const __half* kp = C.K;
+            const __half* vp = C.V;
+            if (C.H_K) {
+                const int g = tok >> 2;
+                const int slot = g & C.cache_mask;
+                if (j < n_sel_tok && C.tag[slot] == g) {
+                    r = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
+                } else {
+                    kp = C.H_K; vp = C.H_V;
+                }
+            }
+            const uint4 kr = *reinterpret_cast<const uint4*>(kp + r * HD + lane * 8);
+            const uint4 vr = *reinterpret_cast<const uint4*>(vp + r * HD + lane * 8);
             const __half* kh = reinterpret_cast<const __half*>(&kr);
             const __half* vh = reinterpret_cast<const __half*>(&vr);
 #pragma unroll

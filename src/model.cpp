@@ -155,7 +155,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     }
     kv_stream_ = (getenv("SCORIA_KV_STREAM") != nullptr && atoi(getenv("SCORIA_KV_STREAM")) != 0) || (T > 131072);
     if (kv_stream_) {
-        kv8_ = true;
+        // In streaming mode: respect explicit --kv 8|16; auto defaults to fp16 for <= 512K ctx, int8 above (1M fp16 = 22 GiB RAM)
+        kv8_ = (opt_.kv_bits == 8) || (opt_.kv_bits == 0 && T > 524288);
     } else if (opt_.kv_bits == 0) {   // auto: fp16 K/V if it fits next to the weights (0.6 GiB kept for scratch), else int8
         size_t vfree = 0, vtot = 0;
         HIPCHECK(hipMemGetInfo(&vfree, &vtot));
@@ -172,8 +173,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         kv8_ = opt_.kv_bits == 8;
     }
     if (kv_stream_)
-        fprintf(stderr, "K/V streaming enabled: %d ctx in mapped host RAM + %d-group (%d tok) GPU cache per layer\n",
-                T, kv_cache_g_, kv_cache_g_ * qsa::GS);
+        fprintf(stderr, "K/V streaming enabled: %d ctx (%s) in mapped host RAM + %d-group (%d tok) GPU cache per layer\n",
+                T, kv8_ ? "int8" : "fp16", kv_cache_g_, kv_cache_g_ * qsa::GS);
     else if (getenv("SCORIA_VERBOSE")) fprintf(stderr, "K/V cache: %s\n", kv8_ ? "int8" : "fp16");
     auto make_layer = [&](const std::string& P, bool is_gdn) -> LayerW* {
         auto* w = new LayerW();
@@ -214,12 +215,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             w->qp = qsa::Params{f32(A + "q_norm.weight"), f32(A + "k_norm.weight"), f32(A + "indexer.q_layernorm.weight"),
                                 f32(A + "indexer.k_layernorm.weight"), nullptr};
             if (kv_stream_) {
-                w->qc.K = w->qc.V = nullptr;
                 const int CT = kv_cache_g_ * qsa::GS;
-                w->qc.K8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
-                w->qc.V8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
-                w->qc.Ks = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
-                w->qc.Vs = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
                 w->qc.tag = dalloc<int>(kv_cache_g_);
                 HIPCHECK(hipMemset(w->qc.tag, -1, (size_t)kv_cache_g_ * 4));
                 w->qc.cache_mask = kv_cache_g_ - 1;
@@ -229,10 +225,22 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
                     std::memset(h, 0, count * sizeof(*dev_ptr));
                     HIPCHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_ptr), h, 0));
                 };
-                halloc_mapped(w->qc.H_K8, (size_t)T * qsa::NKV * qsa::HD);
-                halloc_mapped(w->qc.H_V8, (size_t)T * qsa::NKV * qsa::HD);
-                halloc_mapped(w->qc.H_Ks, (size_t)T * qsa::NKV * qsa::KVNG);
-                halloc_mapped(w->qc.H_Vs, (size_t)T * qsa::NKV * qsa::KVNG);
+                if (kv8_) {
+                    w->qc.K = w->qc.V = nullptr;
+                    w->qc.K8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
+                    w->qc.V8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
+                    w->qc.Ks = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
+                    w->qc.Vs = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
+                    halloc_mapped(w->qc.H_K8, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped(w->qc.H_V8, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped(w->qc.H_Ks, (size_t)T * qsa::NKV * qsa::KVNG);
+                    halloc_mapped(w->qc.H_Vs, (size_t)T * qsa::NKV * qsa::KVNG);
+                } else {
+                    w->qc.K = dalloc<__half>((size_t)CT * qsa::NKV * qsa::HD);
+                    w->qc.V = dalloc<__half>((size_t)CT * qsa::NKV * qsa::HD);
+                    halloc_mapped(w->qc.H_K, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped(w->qc.H_V, (size_t)T * qsa::NKV * qsa::HD);
+                }
             } else if (kv8_) {
                 w->qc.K = w->qc.V = nullptr;
                 w->qc.K8 = dalloc<int8_t>((size_t)T * qsa::NKV * qsa::HD);
@@ -534,10 +542,15 @@ void Model::seek(int pos) {
     for (auto* w : L_) {
         if (w->gdn) continue;
         if (kv_stream_) {
-            fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.H_K8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
-            fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.H_V8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
-            fill_rand<<<1024, 256, 0, st_>>>(w->qc.H_Ks, (size_t)pos * qsa::NKV * qsa::KVNG, seed++);
-            fill_rand<<<1024, 256, 0, st_>>>(w->qc.H_Vs, (size_t)pos * qsa::NKV * qsa::KVNG, seed++);
+            if (kv8_) {
+                fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.H_K8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
+                fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.H_V8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
+                fill_rand<<<1024, 256, 0, st_>>>(w->qc.H_Ks, (size_t)pos * qsa::NKV * qsa::KVNG, seed++);
+                fill_rand<<<1024, 256, 0, st_>>>(w->qc.H_Vs, (size_t)pos * qsa::NKV * qsa::KVNG, seed++);
+            } else {
+                fill_rand<<<1024, 256, 0, st_>>>(w->qc.H_K, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+                fill_rand<<<1024, 256, 0, st_>>>(w->qc.H_V, (size_t)pos * qsa::NKV * qsa::HD, seed++);
+            }
             HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
         } else if (kv8_) {   // random codes and scales (timing only)
             fill_rand<<<1024, 256, 0, st_>>>(reinterpret_cast<__half*>(w->qc.K8), (size_t)pos * qsa::NKV * qsa::HD / 2, seed++);
@@ -703,8 +716,10 @@ HostSnapshot Model::save_host() const {
             }
         } else {
             if (kv_bytes) {
-                HIPCHECK(hipMemcpyAsync(dst, w->qc.K, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(dst, w->qc.V, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                const __half* kf = kv_stream_ ? w->qc.H_K : w->qc.K;
+                const __half* vf = kv_stream_ ? w->qc.H_V : w->qc.V;
+                HIPCHECK(hipMemcpyAsync(dst, kf, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(dst, vf, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
             }
         }
         if (ik_bytes) {
@@ -757,9 +772,12 @@ void Model::restore_host(const HostSnapshot& snap) {
             if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
         } else {
             if (kv_bytes) {
-                HIPCHECK(hipMemcpyAsync(w->qc.K, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(w->qc.V, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                __half* kf = kv_stream_ ? w->qc.H_K : w->qc.K;
+                __half* vf = kv_stream_ ? w->qc.H_V : w->qc.V;
+                HIPCHECK(hipMemcpyAsync(kf, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                HIPCHECK(hipMemcpyAsync(vf, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
             }
+            if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
         }
         if (ik_bytes) {
             HIPCHECK(hipMemcpyAsync(w->qc.Ik, src, ik_bytes, hipMemcpyHostToDevice, st_)); src += ik_bytes;

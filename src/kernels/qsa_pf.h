@@ -80,8 +80,20 @@ __global__ void __launch_bounds__(256) qsa_attn_pf(
 #pragma unroll
             for (int i = 0; i < 8; ++i) { kf[i] = kb[i] * ks; vf[i] = vb[i] * vs; }
         } else {
-            const uint4 kr = *reinterpret_cast<const uint4*>(C.K + row * HD + lane * 8);
-            const uint4 vr = *reinterpret_cast<const uint4*>(C.V + row * HD + lane * 8);
+            size_t r = row;
+            const __half* kp = C.K;
+            const __half* vp = C.V;
+            if (C.H_K) {
+                const int g = tok >> 2;
+                const int slot = g & C.cache_mask;
+                if (j < n_sel_tok && C.tag[slot] == g) {
+                    r = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
+                } else {
+                    kp = C.H_K; vp = C.H_V;
+                }
+            }
+            const uint4 kr = *reinterpret_cast<const uint4*>(kp + r * HD + lane * 8);
+            const uint4 vr = *reinterpret_cast<const uint4*>(vp + r * HD + lane * 8);
             const __half* kh = reinterpret_cast<const __half*>(&kr);
             const __half* vh = reinterpret_cast<const __half*>(&vr);
 #pragma unroll
