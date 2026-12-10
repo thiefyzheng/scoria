@@ -5,6 +5,7 @@
 #include <atomic>
 #include <thread>
 #include "model.h"
+#include "cuda_stage.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -460,6 +461,12 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     logits_h_.resize(vocab_);
     alloc_batch(b_);
     if (mtp_) alloc_batch(mb_);
+    if (const char* env_nl = getenv("SCORIA_5060M_LAYERS")) {
+        int nl = atoi(env_nl);
+        if (nl > 0 && nl < n_layers_) {
+            cuda_ = std::make_unique<CudaStage>(pack_, n_layers_ - nl, n_layers_, layer_types_, opt_.max_ctx, PMAX);
+        }
+    }
 }
 
 Model::~Model() {
@@ -533,6 +540,16 @@ void Model::reset() {
     vis_embeds_.clear();
     vis_pos3_.clear();
     vis_cursor_ = 0;
+    cuda_pipe_active_ = false;
+    if (cuda_) cuda_->reset();
+}
+
+void Model::suspend_5060m(int k) {
+    if (cuda_) cuda_->suspend_for_vision(k);
+}
+
+void Model::resume_5060m() {
+    if (cuda_) cuda_->resume_after_vision();
 }
 
 void Model::set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta) {
@@ -1535,6 +1552,9 @@ struct Model::PrefillBuf {
     float *ple_pin;
     int *pos_pin;
     int *pos3 = nullptr, *pos3_pin = nullptr;
+    uint16_t* pipe_d = nullptr;
+    uint16_t* pipe_h[2] = {nullptr, nullptr};
+    int pipe_seq = 0;
     hipEvent_t ev_io = nullptr;
     bool io_pending = false;
 };
@@ -1585,6 +1605,11 @@ void Model::alloc_prefill() {
     HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)cap * hc::NE * 4));
     HIPCHECK(hipHostMalloc(&p->pos_pin, cap * 4));
     HIPCHECK(hipHostMalloc(&p->pos3_pin, (size_t)cap * 3 * 4));
+    if (cuda_) {
+        p->pipe_d = dalloc<uint16_t>((size_t)cap * hc::HD);
+        HIPCHECK(hipHostMalloc(&p->pipe_h[0], (size_t)cap * hc::HD * 2));
+        HIPCHECK(hipHostMalloc(&p->pipe_h[1], (size_t)cap * hc::HD * 2));
+    }
     HIPCHECK(hipEventCreateWithFlags(&p->ev_io, hipEventDisableTiming));
     pf_ = p;
 }
@@ -1686,7 +1711,12 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     const int max_tiles = (n * 8 + 63) / 64 + 256;
     bool pending = false;
 
-    for (int l = 0; l < n_layers_; ++l) {
+    // Engage 5060M 2-stage pipeline only for prefills starting from pos 0 (cold prefill or multi-chunk continuation).
+    // Prefix-cache tail resumes (pos0 > 0 with !cuda_pipe_active_) run directly on XTX with zero state sync!
+    if (pos0 == 0) cuda_pipe_active_ = (cuda_ != nullptr);
+    const bool use_cuda = cuda_ && cuda_pipe_active_;
+    const int end_layer = use_cuda ? cuda_->split_layer() : n_layers_;
+    for (int l = 0; l < end_layer; ++l) {
         LayerW* w = L_[l];
         if (w->ple) {
             if (pending) {
@@ -1820,8 +1850,85 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
         pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
         pending = false;
     }
-    // Copy last token's res into b_.res[0] so Generator::generate() can draft from it
-    HIPCHECK(hipMemcpyAsync(b_.res, p->res + (size_t)(n - 1) * hc::HD, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+
+    if (use_cuda) {
+        // Stage 1 -> Stage 2 handoff: convert res[n, 8192] to fp16, copy to pinned host slot, submit async to 5060M
+        const int slot = (p->pipe_seq++) & 1;
+        const int nel = n * hc::HD;
+        pf::f32_to_fp16_pf<<<(nel + 255) / 256, 256, 0, st_>>>(p->res, p->pipe_d, nel);
+        cuda_->wait_slot_free(slot);
+        HIPCHECK(hipMemcpyAsync(p->pipe_h[slot], p->pipe_d, (size_t)nel * 2, hipMemcpyDeviceToHost, st_));
+        HIPCHECK(hipStreamSynchronize(st_));
+        p->io_pending = false;
+        cuda_->submit_chunk(slot, p->pipe_h[slot], n, pos0, use_pos3 ? p->pos3_pin : nullptr, rope_delta_);
+
+        if (!want_logits) return -1;
+
+        // Final chunk: drain 5060M, pull last token res + offloaded GDN/QSA states back to XTX
+        std::vector<float> last_res(hc::HD);
+        cuda_->finish_and_get_last_res(last_res.data());
+        HIPCHECK(hipMemcpyAsync(b_.res, last_res.data(), hc::HD * 4, hipMemcpyHostToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(p->res + (size_t)(n - 1) * hc::HD, last_res.data(), hc::HD * 4, hipMemcpyHostToDevice, st_));
+
+        const int total_pos = pos0 + n;
+        std::vector<float> h_rec(gdn::NV * gdn::D * gdn::D), h_conv(gdn::CONV * 3), h_tail(qsa::GS * qsa::ID);
+        std::vector<uint16_t> h_K, h_V, h_Ik;
+        std::vector<int8_t> h_K8, h_V8;
+        std::vector<__half> h_Ks, h_Vs;
+        auto quant_kv_f16_to_i8 = [](const uint16_t* src, int rows, int8_t* dst, __half* sc) {
+            for (int r = 0; r < rows; ++r) {
+                for (int g = 0; g < qsa::KVNG; ++g) {
+                    float buf[qsa::KVG], am = 0.f;
+                    for (int j = 0; j < qsa::KVG; ++j) {
+                        __half hh; std::memcpy(&hh, src + (size_t)r * qsa::HD + g * qsa::KVG + j, 2);
+                        buf[j] = __half2float(hh);
+                        am = std::max(am, fabsf(buf[j]));
+                    }
+                    __half sh = __float2half(am > 0.f ? am / 127.f : 1.f);
+                    float s = __half2float(sh);
+                    sc[(size_t)r * qsa::KVNG + g] = sh;
+                    for (int j = 0; j < qsa::KVG; ++j) {
+                        int q = (int)std::lrintf(buf[j] / s);
+                        dst[(size_t)r * qsa::HD + g * qsa::KVG + j] = (int8_t)std::max(-127, std::min(127, q));
+                    }
+                }
+            }
+        };
+        for (int l = cuda_->split_layer(); l < n_layers_; ++l) {
+            LayerW* w = L_[l];
+            if (w->gdn) {
+                cuda_->export_gdn_state(l, h_rec.data(), h_conv.data());
+                HIPCHECK(hipMemcpyAsync(w->rec, h_rec.data(), h_rec.size() * 4, hipMemcpyHostToDevice, st_));
+                HIPCHECK(hipMemcpyAsync(w->conv[total_pos & 1], h_conv.data(), h_conv.size() * 4, hipMemcpyHostToDevice, st_));
+            } else {
+                h_K.resize((size_t)total_pos * qsa::NKV * qsa::HD);
+                h_V.resize((size_t)total_pos * qsa::NKV * qsa::HD);
+                h_Ik.resize((size_t)(total_pos / qsa::GS + 1) * qsa::ID);
+                cuda_->export_qsa_cache(l, total_pos, h_K.data(), h_V.data(), h_Ik.data(), h_tail.data());
+                if (!kv8_) {
+                    HIPCHECK(hipMemcpyAsync(w->qc.K, h_K.data(), h_K.size() * 2, hipMemcpyHostToDevice, st_));
+                    HIPCHECK(hipMemcpyAsync(w->qc.V, h_V.data(), h_V.size() * 2, hipMemcpyHostToDevice, st_));
+                } else {
+                    const int rows = total_pos * qsa::NKV;
+                    h_K8.resize((size_t)rows * qsa::HD); h_V8.resize((size_t)rows * qsa::HD);
+                    h_Ks.resize((size_t)rows * qsa::KVNG); h_Vs.resize((size_t)rows * qsa::KVNG);
+                    quant_kv_f16_to_i8(h_K.data(), rows, h_K8.data(), h_Ks.data());
+                    quant_kv_f16_to_i8(h_V.data(), rows, h_V8.data(), h_Vs.data());
+                    HIPCHECK(hipMemcpyAsync(w->qc.K8, h_K8.data(), h_K8.size(), hipMemcpyHostToDevice, st_));
+                    HIPCHECK(hipMemcpyAsync(w->qc.V8, h_V8.data(), h_V8.size(), hipMemcpyHostToDevice, st_));
+                    HIPCHECK(hipMemcpyAsync(w->qc.Ks, h_Ks.data(), h_Ks.size() * 2, hipMemcpyHostToDevice, st_));
+                    HIPCHECK(hipMemcpyAsync(w->qc.Vs, h_Vs.data(), h_Vs.size() * 2, hipMemcpyHostToDevice, st_));
+                }
+                if (total_pos >= qsa::GS)
+                    HIPCHECK(hipMemcpyAsync(w->qc.Ik, h_Ik.data(), (size_t)(total_pos / qsa::GS) * qsa::ID * 2, hipMemcpyHostToDevice, st_));
+                HIPCHECK(hipMemcpyAsync(w->qc.tail, h_tail.data(), h_tail.size() * 4, hipMemcpyHostToDevice, st_));
+            }
+        }
+        cuda_pipe_active_ = false;
+    } else {
+        // Copy last token's res into b_.res[0] so Generator::generate() can draft from it
+        HIPCHECK(hipMemcpyAsync(b_.res, p->res + (size_t)(n - 1) * hc::HD, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+    }
 
     int argmax = -1;
     if (want_logits) {

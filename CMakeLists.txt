@@ -10,11 +10,12 @@ endif()
 
 find_package(hip REQUIRED)
 
-add_library(scoria_core STATIC src/pack.cpp src/model.cpp)
+add_library(scoria_core STATIC src/pack.cpp src/model.cpp src/cuda_stage.cpp)
+set_target_properties(scoria_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(src/pack.cpp src/model.cpp PROPERTIES LANGUAGE HIP)
 set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS -munsafe-fp-atomics)
-target_include_directories(scoria_core PUBLIC src third_party)
-target_link_libraries(scoria_core PUBLIC hip::host)
+target_include_directories(scoria_core PUBLIC src third_party /usr/local/cuda/include)
+target_link_libraries(scoria_core PUBLIC hip::host /usr/local/cuda/lib64/libcudart.so /usr/local/cuda/lib64/libcublasLt.so /usr/local/cuda/lib64/libnvrtc.so cuda)
 
 add_executable(scoria-info src/scoria_info.cpp)
 set_source_files_properties(src/scoria_info.cpp PROPERTIES LANGUAGE HIP)

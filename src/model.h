@@ -8,12 +8,15 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "pack.h"
 
 namespace scoria {
+
+class CudaStage;
 
 struct ModelOptions {
     int max_ctx = 8192;
@@ -68,6 +71,9 @@ public:
     static constexpr int IMAGE_TOKEN_ID = 248056;
     void set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta);
     void clear_vision_input();
+    // 5060M prefill offload dynamic-swap controls (no-op if SCORIA_5060M_LAYERS is not set)
+    void suspend_5060m(int k = 3);
+    void resume_5060m();
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
@@ -196,6 +202,8 @@ private:
         int *pos_pin, *out_pin;
     } b_{}, mb_{};
     PrefillBuf* pf_ = nullptr;
+    std::unique_ptr<CudaStage> cuda_;
+    bool cuda_pipe_active_ = false;
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;

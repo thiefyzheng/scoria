@@ -598,14 +598,21 @@ struct VisionCtx {
     uint16_t* d_x16 = nullptr;
     uint8_t *d_x8 = nullptr, *d_x4 = nullptr, *d_sx4 = nullptr;
 
-    void ensure_scratch(int N) {
-        if (N <= cap_N) return;
-        int np = (N + 15) & ~15;
+    void trim_scratch() {
+        if (!cap_N) return;
+        cuCtxSetCurrent(cu_ctx);
         auto free_if = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         free_if(d_pix); free_if(d_pos); free_if(d_cos); free_if(d_sin);
         free_if(d_x); free_if(d_xn); free_if(d_qkv); free_if(d_Q); free_if(d_K); free_if(d_V);
         free_if(d_att); free_if(d_mlp); free_if(d_m1); free_if(d_out); free_if(d_sx);
         free_if(d_lt_out); free_if(d_x16); free_if(d_x8); free_if(d_x4); free_if(d_sx4);
+        cap_N = 0;
+    }
+
+    void ensure_scratch(int N) {
+        if (N <= cap_N) return;
+        trim_scratch();
+        int np = (N + 15) & ~15;
 
         d_pix    = cdalloc<float>((size_t)np * 1536);
         d_pos    = cdalloc<float>((size_t)np * 1152);
@@ -910,7 +917,40 @@ void* scoria_vision_create(int mode) {
     }
 }
 
-void scoria_vision_destroy(void* p) { delete static_cast<VisionCtx*>(p); }
+void scoria_vision_trim_scratch(void* p) {
+    if (p) static_cast<VisionCtx*>(p)->trim_scratch();
+}
+
+void scoria_vision_destroy(void* p) {
+    auto* ctx = static_cast<VisionCtx*>(p);
+    if (!ctx) return;
+    cuCtxSetCurrent(ctx->cu_ctx);
+    ctx->trim_scratch();
+    auto fp = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
+    auto flin = [&](BF16Linear& f16, FP8Linear& f8, NVFP4Linear& f4) {
+        fp(f16.w); fp(f8.w); fp(f8.sw); fp(f4.w); fp(f4.sw);
+        if (f16.bias) { cudaFree(f16.bias); f16.bias = f8.bias = f4.bias = nullptr; }
+    };
+    NVFP4Linear dummy;
+    flin(ctx->patch_16, ctx->patch_embed, dummy);
+    flin(ctx->merger_fc1_16, ctx->merger_fc1, dummy);
+    flin(ctx->merger_fc2_16, ctx->merger_fc2, dummy);
+    fp(ctx->merger_norm.w); fp(ctx->merger_norm.b);
+    for (int l = 0; l < VisionCtx::DEPTH; ++l) {
+        auto& b = ctx->blk[l];
+        fp(b.norm1.w); fp(b.norm1.b); fp(b.norm2.w); fp(b.norm2.b);
+        flin(b.qkv_16, b.qkv_f8, b.qkv_f4);
+        flin(b.proj_16, b.proj_f8, b.proj_f4);
+        flin(b.fc1_16, b.fc1_f8, b.fc1_f4);
+        flin(b.fc2_16, b.fc2_f8, b.fc2_f4);
+    }
+    fp(ctx->lt_ws);
+    if (ctx->lt) cublasLtDestroy(ctx->lt);
+    if (ctx->st) cudaStreamDestroy(ctx->st);
+    if (ctx->mod_nvrtc) cuModuleUnload(ctx->mod_nvrtc);
+    if (ctx->mod_ptx) cuModuleUnload(ctx->mod_ptx);
+    delete ctx;
+}
 
 int scoria_vision_load_bf16(void* p, const char* name_c, const uint16_t* data, int n0, int n1) {
     try {

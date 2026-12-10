@@ -94,6 +94,7 @@ class VisionEncoder5060M:
         self.lib.scoria_vision_create.argtypes = [ctypes.c_int]
         self.lib.scoria_vision_create.restype = ctypes.c_void_p
         self.lib.scoria_vision_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.scoria_vision_trim_scratch.argtypes = [ctypes.c_void_p]
         self.lib.scoria_vision_load_bf16.argtypes = [
             ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int
         ]
@@ -194,6 +195,10 @@ class VisionEncoder5060M:
             grids.append(g)
         embeds = self.encode_patches(patches_list, grids)
         return embeds, grids
+
+    def trim_scratch(self):
+        if getattr(self, "ctx", None):
+            self.lib.scoria_vision_trim_scratch(self.ctx)
 
     def close(self):
         if getattr(self, "ctx", None):

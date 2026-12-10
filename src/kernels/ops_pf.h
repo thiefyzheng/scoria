@@ -28,6 +28,15 @@ __global__ void __launch_bounds__(256) hc_combine_pf(
     if (k < hc::HD) res[(size_t)m * hc::HD + k] += blk[(size_t)m * hc::NE + (k % hc::NE)] * inject[(size_t)m * 4 + (k / hc::NE)];
 }
 
+// Convert f32[n] -> fp16[n] for 5060M pipeline handoff. Grid: (n + 255) / 256, Block: 256.
+__global__ void __launch_bounds__(256) f32_to_fp16_pf(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) {
+        __half h = __float2half(src[i]);
+        dst[i] = *reinterpret_cast<uint16_t*>(&h);
+    }
+}
+
 // Pending residual combine (if blk != nullptr): res[m, s, i] += blk[m, i] * inject[m, s].
 // Then per-stream RMSNorm: xn[m, s, i] = res[m, s, i] * rsqrt(mean(res^2) + eps) * gam[s, i].
 // Grid: (HC=4, M), Block: 256 (8 elements per thread).

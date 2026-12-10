@@ -159,6 +159,20 @@ int main(int argc, char** argv) {
             in >> pending_vis_path >> pending_vis_delta;
             continue;
         }
+        if (cmd == "VS") {
+            int k = 3;
+            in >> k;
+            m.suspend_5060m(k);
+            printf("OK\n");
+            fflush(stdout);
+            continue;
+        }
+        if (cmd == "VR") {
+            m.resume_5060m();
+            printf("OK\n");
+            fflush(stdout);
+            continue;
+        }
         if (cmd == "S") {
             cache.purge_expired();
             printf("S %zu %.1f %.1f %d %llu %llu\n",

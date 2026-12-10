@@ -32,6 +32,7 @@ ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry 
 ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True, help="enable 5060M vision encoder if libscoria_vision.so is present")
 ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"], help="5060M vision encoder precision")
 ap.add_argument("--vision-lib", default="", help="path to libscoria_vision.so (default: next to --engine-bin)")
+ap.add_argument("--vision-swap", type=int, default=0, help="Path B dynamic swap: suspend K prefill layers on 5060M and load vision on-demand (0 = resident Path A)")
 A = ap.parse_args()
 
 from transformers import AutoTokenizer  # noqa: E402
@@ -76,6 +77,20 @@ class Engine:
             return {"entries": int(f[1]), "used_mb": float(f[2]), "budget_mb": float(f[3]),
                     "ttl_s": int(f[4]), "hits": int(f[5]), "reused_tokens": int(f[6])}
 
+    def suspend_5060m(self, k: int):
+        self.p.stdin.write(f"VS {k}\n")
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line or not line.startswith("OK"):
+            raise RuntimeError("VS failed: " + (line or "eof"))
+
+    def resume_5060m(self):
+        self.p.stdin.write("VR\n")
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line or not line.startswith("OK"):
+            raise RuntimeError("VR failed: " + (line or "eof"))
+
     def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=(), vision_arg=None):
         """yields ('R', dict) once, then ('T', [ids]) ..., then ('D', dict)"""
         if prefix_hints:
@@ -107,15 +122,21 @@ class Engine:
 
 ENGINE = Engine()
 VISION = None
+VISION_LIB = ""
+VISION_SWAP = A.vision_swap
 if A.vision:
     vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
     if os.path.exists(vlib):
-        try:
-            sys.path.insert(0, HERE)
-            from vision_5060m import VisionEncoder5060M, compute_mrope_3d
-            VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
-        except Exception as e:
-            print(f"5060M vision encoder unavailable ({e}); running text-only", file=sys.stderr, flush=True)
+        VISION_LIB = vlib
+        sys.path.insert(0, HERE)
+        from vision_5060m import VisionEncoder5060M, compute_mrope_3d
+        if VISION_SWAP <= 0:
+            try:
+                VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
+            except Exception as e:
+                print(f"5060M vision encoder unavailable ({e}); running text-only", file=sys.stderr, flush=True)
+        else:
+            print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
 
 
 def load_pil_image(url: str):
@@ -148,7 +169,7 @@ def extract_content_and_images(content, images_out):
             u = c.get("image_url")
             if isinstance(u, dict):
                 u = u.get("url", "")
-            if u and VISION is not None:
+            if u and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
                 images_out.append(load_pil_image(u))
                 out_parts.append({"type": "image"})
     return out_parts
@@ -255,8 +276,22 @@ class H(BaseHTTPRequestHandler):
             if prompt and isinstance(prompt[0], list):
                 prompt = prompt[0]
             vision_arg = None
-            if images and VISION is not None:
-                embeds, grids = VISION.encode_images(images)
+            vision_ms = 0.0
+            if images and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
+                tv0 = time.time()
+                if VISION is not None:
+                    embeds, grids = VISION.encode_images(images)
+                    VISION.trim_scratch()
+                else:
+                    with ENGINE.lock:
+                        ENGINE.suspend_5060m(VISION_SWAP)
+                        enc = VisionEncoder5060M(A.model_dir, VISION_LIB, mode=A.vision_mode)
+                        try:
+                            embeds, grids = enc.encode_images(images)
+                        finally:
+                            enc.close()
+                        ENGINE.resume_5060m()
+                vision_ms = (time.time() - tv0) * 1000.0
                 # Expand each 248056 placeholder to (t * gh * gw) // 4 tokens
                 expanded = []
                 gi = 0
@@ -309,7 +344,7 @@ class H(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         with ENGINE.lock:
-            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints, vision_arg)
+            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints, vision_arg, vision_ms)
 
     def _chunk(self, rid, created, delta, finish=None, usage=None):
         obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.model_id,
@@ -320,7 +355,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
         self.wfile.flush()
 
-    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(), vision_arg=None):
+    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(), vision_arg=None, vision_ms=0.0):
         st = Stream(thinking)
         gen, info, done = [], {}, {}
         t0 = time.time()
@@ -368,6 +403,7 @@ class H(BaseHTTPRequestHandler):
                  "prompt_tokens_details": {"cached_tokens": info.get("reused", 0)}}
         dec_s = max(done.get("decode_ms", 0), 1e-3) / 1000
         timings = {"prompt_n": info.get("prefilled", 0), "prompt_ms": info.get("prefill_ms", 0),
+                   "vision_ms": round(vision_ms, 1),
                    "predicted_n": n_gen, "predicted_ms": done.get("decode_ms", 0),
                    "predicted_per_second": n_gen / dec_s, "steps": done.get("steps", 0)}
         log({"t": time.time(), "prompt": len(prompt), **info, **done, "tok_s": round(n_gen / dec_s, 1),
