@@ -10,11 +10,14 @@
 
 namespace scoria::pf {
 
-// Broadcast emb[M, NE] -> res[M, HD] (4 streams). Grid: (HD / 256, M), Block: 256.
-__global__ void __launch_bounds__(256) bcast4_pf(const float* __restrict__ emb, float* __restrict__ res) {
+// Broadcast bf16 emb[M, NE] -> f32 res[M, HD] (4 streams). Grid: (HD / 256, M), Block: 256.
+__global__ void __launch_bounds__(256) bcast4_pf(const uint16_t* __restrict__ emb, float* __restrict__ res) {
     const int m = blockIdx.y;
     const int k = blockIdx.x * 256 + threadIdx.x;
-    if (k < hc::HD) res[(size_t)m * hc::HD + k] = emb[(size_t)m * hc::NE + (k % hc::NE)];
+    if (k < hc::HD) {
+        const uint16_t h = emb[(size_t)m * hc::NE + (k % hc::NE)];
+        res[(size_t)m * hc::HD + k] = __uint_as_float((uint32_t)h << 16);
+    }
 }
 
 // Residual combine with stride-4 inject: res[m, s, i] += blk[m, i] * inject[m, s]. Grid: (HD / 256, M), Block: 256.

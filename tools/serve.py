@@ -25,6 +25,7 @@ ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"))
 ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b")
 ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"))
 ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
+ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
 ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
 A = ap.parse_args()
 
@@ -44,7 +45,7 @@ STOPS = [IM_END, EOT]
 
 class Engine:
     def __init__(self):
-        cmd = [os.path.join(ROOT, "build", "scoria-serve"), A.pack, "--ctx", str(A.ctx)]
+        cmd = [A.engine_bin, A.pack, "--ctx", str(A.ctx)]
         if A.kv:
             cmd += ["--kv", str(A.kv)]
         cmd += A.engine_args.split()

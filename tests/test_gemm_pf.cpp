@@ -80,7 +80,7 @@ int main() {
         int8_t* dW = dcopy(Wt);
         __half* dS = dcopy(St);
         float* dY; CK(hipMalloc(&dY, M * N * 4));
-        scoria::pf::gemm_i8g64_t<<<dim3((N + 31) / 32, (M + 31) / 32), 128>>>(dW, dS, Np, dX, K, dY, N, M, N, K, 0.25f);
+        scoria::pf::gemm_i8g64_t<<<dim3((N + 31) / 32, (M + 63) / 64), 128>>>(dW, dS, Np, dX, K, dY, N, M, N, K, 0.25f);
         CK(hipDeviceSynchronize());
         std::vector<float> Y(M * N);
         CK(hipMemcpy(Y.data(), dY, M * N * 4, hipMemcpyDeviceToHost));

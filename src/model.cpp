@@ -1383,7 +1383,8 @@ struct Model::PrefillBuf {
     static constexpr int MAX_TILES = (PMAX * 8) / 16 + 256;
     static constexpr size_t SCRATCH_FLOATS = 8ull * 1024 * 1024;  // 32 MB shared scratch (moe_y fp16, GDN chunks, QSA scores)
     float *res, *xn, *mixed, *blk, *tmp, *tmp2, *lo_raw, *lo, *inject;
-    float *emb, *ple_dev, *ple_val;
+    uint16_t *emb;
+    float *ple_dev, *ple_val;
     float *ab, *rlogits, *w, *sgate;
     int *ids, *pos;
     int *sorted_tok, *sorted_slot, *n_tiles;
@@ -1392,8 +1393,11 @@ struct Model::PrefillBuf {
     pf::MoETile *tiles;
     float *iq;
     int *selg, *nsel;
-    float *emb_pin, *ple_pin;
+    uint16_t *emb_pin;
+    float *ple_pin;
     int *pos_pin;
+    hipEvent_t ev_io = nullptr;
+    bool io_pending = false;
 };
 
 void Model::alloc_prefill() {
@@ -1408,7 +1412,7 @@ void Model::alloc_prefill() {
     p->lo_raw  = dalloc<float>((size_t)PMAX * hc::NOP);
     p->lo      = dalloc<float>((size_t)PMAX * hc::LR);
     p->inject  = dalloc<float>((size_t)PMAX * 4);
-    p->emb     = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
+    p->emb     = dalloc<uint16_t>((size_t)PMAX * hc::NE);       // 2 MB (bf16)
     p->ple_dev = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
     p->ple_val = dalloc<float>((size_t)PMAX * hc::NE);          // 4 MB
     p->ab      = dalloc<float>((size_t)PMAX * 2 * gdn::NV);
@@ -1427,9 +1431,10 @@ void Model::alloc_prefill() {
     p->iq          = dalloc<float>((size_t)PMAX * qsa::IH * qsa::ID);
     p->selg        = dalloc<int>((size_t)PMAX * qsa::BUDGET_G);
     p->nsel        = dalloc<int>(PMAX);
-    HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)PMAX * hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)PMAX * hc::NE * 2));
     HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)PMAX * hc::NE * 4));
     HIPCHECK(hipHostMalloc(&p->pos_pin, PMAX * 4));
+    HIPCHECK(hipEventCreateWithFlags(&p->ev_io, hipEventDisableTiming));
     pf_ = p;
 }
 
@@ -1442,7 +1447,7 @@ void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, 
     PrefillBuf* p = pf_;
     pf::hc_norm_combine_pf<<<dim3(hc::HC, M), 256, 0, st_>>>(
         p->res, g, p->xn, pending ? p->blk : nullptr, p->inject);
-    pf::gemm_i8g64_t<<<dim3((hc::NO + 31) / 32, (M + 31) / 32), 128, 0, st_>>>(
+    pf::gemm_i8g64_t<<<dim3((hc::NO + 31) / 32, (M + 63) / 64), 128, 0, st_>>>(
         dc, ds, hc::NOP, p->xn, hc::HD, p->lo_raw, hc::NOP, M, hc::NO, hc::HD, 1.f / hc::HC);
     pf::hc_lo_inject_pf<<<M, 288, 0, st_>>>(p->lo_raw, hc::NOP, p->lo, p->inject);
     gemm_pf(up, p->lo, hc::LR, p->tmp, hc::HD, M);
@@ -1460,9 +1465,18 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     logits_valid_ = false;
     blogits_m_ = -1;
 
-    // Host staging: token embeddings + PLE n-gram rows (O(1) seg tracking, multi-threaded for large chunks)
-    stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, n, p->emb_pin);
-    for (int t = 0; t < n; ++t) p->pos_pin[t] = pos0 + t;
+    // Wait only for previous chunk's H2D copies so CPU staging overlaps with GPU compute of previous chunk!
+    if (p->io_pending) {
+        HIPCHECK(hipEventSynchronize(p->ev_io));
+        p->io_pending = false;
+    }
+
+    // Host staging: raw bf16 token embeddings + PLE n-gram rows (O(1) seg tracking, multi-threaded for large chunks)
+    const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
+    for (int t = 0; t < n; ++t) {
+        std::memcpy(p->emb_pin + (size_t)t * hc::NE, E + (size_t)tokens[t] * hc::NE, hc::NE * 2);
+        p->pos_pin[t] = pos0 + t;
+    }
     if (has_ple_) {
         std::vector<int> segs(n);
         int seg = 0;
@@ -1473,7 +1487,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
             if (tokens_[pos0 + t] == eos_) seg = pos0 + t + 1;
         }
         if (n >= 64) {
-            constexpr int NT = 4;
+            constexpr int NT = 8;
             std::thread th[NT];
             for (int w = 0; w < NT; ++w) {
                 const int t0 = n * w / NT, t1 = n * (w + 1) / NT;
@@ -1491,15 +1505,17 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
     pn_ = 0;
     mark("(start)");
     HIPCHECK(hipMemcpyAsync(p->pos, p->pos_pin, n * 4, hipMemcpyHostToDevice, st_));
-    HIPCHECK(hipMemcpyAsync(p->emb, p->emb_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    HIPCHECK(hipMemcpyAsync(p->emb, p->emb_pin, (size_t)n * hc::NE * 2, hipMemcpyHostToDevice, st_));
     if (has_ple_) HIPCHECK(hipMemcpyAsync(p->ple_dev, p->ple_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    HIPCHECK(hipEventRecord(p->ev_io, st_));
+    p->io_pending = true;
     pf::bcast4_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->emb, p->res);
     mark("pf io/embed");
 
     const int par_in = pos0 & 1;
     const int par_out = (pos0 + n) & 1;
     const int n_chunks = (n + pf::GDN_C - 1) / pf::GDN_C;
-    const int max_tiles = (n * 8 + 31) / 32 + 256;
+    const int max_tiles = (n * 8 + 63) / 64 + 256;
     bool pending = false;
 
     for (int l = 0; l < n_layers_; ++l) {
@@ -1548,7 +1564,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
                 gq, gk, p->ab, 2 * gdn::NV, w->A_log, w->dt_bias, gg, gb);
             pf::gdn_chunk_prep_pf<<<dim3(gdn::NV, n_chunks), 128, 0, st_>>>(
                 n, gq, gk, gv, gg, gb, gP, gW, gU, gKsc, gG);
-            pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 4), 128, 0, st_>>>(
+            pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 2), 256, 0, st_>>>(
                 n, n_chunks, gq, gP, gW, gU, gKsc, gG, w->rec, go);
             pf::gdn_norm_gate_pf<<<dim3(gdn::NV, n), 128, 0, st_>>>(
                 go, p->tmp + gdn::CONV, TS, w->norm_w, gy, gdn::VD);
@@ -1615,13 +1631,13 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
 
         // Routed experts grouped WMMA GEMM
         moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) {
-            pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 64, max_tiles), 128, 0, st_>>>(
+            pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 64, max_tiles), 256, 0, st_>>>(
                 w->ew_g, w->ew_u, p->mixed, hc::NE, p->sorted_tok, p->tiles, p->n_tiles, p->moe_eh);
         });
         mark("pf moe gateup");
         __half* moe_y = reinterpret_cast<__half*>(p->scratch);
         moe2::dn_fmt(w->df, [&](auto D) {
-            pf::moe_down_pf<decltype(D)::value><<<dim3(moe::H / 64, max_tiles), 128, 0, st_>>>(
+            pf::moe_down_pf<decltype(D)::value><<<dim3(moe::H / 128, max_tiles), 256, 0, st_>>>(
                 w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, moe_y);
         });
         pf::moe_reduce_pf<<<dim3(moe::H / 256, n), 256, 0, st_>>>(moe_y, p->tmp, hc::NE, p->sgate, p->blk);
@@ -1653,7 +1669,10 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits) {
         HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
         mark("pf final+head");
     }
-    HIPCHECK(hipStreamSynchronize(st_));
+    if (want_logits || prof_) {
+        HIPCHECK(hipStreamSynchronize(st_));
+        p->io_pending = false;
+    }
     if (prof_) {
         for (int i = 1; i < pn_; ++i) {
             float ms; HIPCHECK(hipEventElapsedTime(&ms, pev_[i - 1], pev_[i]));

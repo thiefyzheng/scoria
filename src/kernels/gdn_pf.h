@@ -313,18 +313,12 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
 }
 
 // 3. State recurrence over chunks c = 0..n_chunks-1, parallel across (vh=0..31, v_half=0..1) -> 64 blocks!
-//    Each block owns 64 dv-rows of S[vh, dv_off..dv_off+63, 0..127] (64 x 128 floats = 32 KB -> fits in registers/LDS!)
-//    Wait: 64 x 128 = 8192 floats, 128 threads -> 64 floats per thread in registers!
-//    Even better: 4 quarters per head (grid 128 = 32 heads x 4 quarters of 32 dv-rows)!
-//    Each block owns 32 dv-rows of S[vh, dv0..dv0+31, 0..127] = 4096 floats -> 32 floats/thread in registers,
-//    AND 128 blocks saturate all 96 CUs!
-//    Inside each chunk:
-//      - S_tile (32 x 128) is converted to fp16 in LDS sS[32][136] (8.7 KB)
-//      - W[64, 128] * S_tile^T [32, 128]^T -> U_tile[64, 32] = U_raw_tile - W * S_tile^T (WMMA!)
-//      - Q[64, 128] * S_tile^T [32, 128]^T -> O_tile[64, 32] = diag(exp(G)) * Q * S_tile^T + P * U_tile (WMMA!)
-//      - S_tile = exp(G_{len-1}) * S_tile + U_tile^T * K_sc (WMMA!)
-//    Grid: (NV=32, 4), Block: 128 (4 waves).
-__global__ void __launch_bounds__(128) gdn_chunk_state_pf(
+//    64 blocks fit in ONE wave on 96 CUs (zero tail wave!). 256 threads = 8 waves:
+//      - For S [64 dv, 128 dk]: 4 (dv: 16 each) x 2 (dk: 64 each = 4 WMMA tiles) -> 32 VGPRs/thread.
+//      - For [64 M, 64 dv] outputs (U, O): 2 (M: 32 each) x 4 (dv: 16 each) -> 2 WMMA tiles/wave.
+//      - Step 3 loads all 128 cols of K_sc transposed into sS -> all 8 waves update S simultaneously!
+//    Grid: (NV=32, 2), Block: 256 (8 waves).
+__global__ void __launch_bounds__(256) gdn_chunk_state_pf(
     int M, int n_chunks,
     const float* __restrict__ Q,
     const float* __restrict__ P_in,
@@ -336,21 +330,21 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
     float* __restrict__ O_out) // [M, VD]
 {
     const int vh = blockIdx.x;
-    const int qtr = blockIdx.y;
+    const int half_v = blockIdx.y;
     const int kh = vh >> 1;
-    const int dv0 = qtr * 32;
+    const int dv0 = half_v * 64;
     const int tid = threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31;
     const int lr = lane & 15, lc = lane & 15, lh = lane >> 4;
-    // 4 waves cover [64 (M) x 32 (dv)] as 2 (M: 32 each) x 2 (dv: 16 each):
-    const int wm = (wave >> 1) * 32;   // 0 or 32
-    const int wn = (wave & 1) * 16;    // 0 or 16
 
-    // Load S_tile [32 dv, 128 dk] into registers (32 floats per thread: 16 rows? No: tid maps to 32 elements)
-    // Map: 4 waves cover [32 dv x 128 dk] for WMMA update S += U^T * K_sc:
-    //   wave_m = (wave >> 1) * 16 (dv 0..15 or 16..31), wave_n = (wave & 1) * 64 (dk 0..63 or 64..127 -> 4 tiles of 16)
-    const int sm0 = (wave >> 1) * 16;
-    const int sn0 = (wave & 1) * 64;
+    // 8 waves cover [64 (M) x 64 (dv)] as 2 (M: 32 each) x 4 (dv: 16 each)
+    const int wm = (wave >> 2) * 32;   // 0 or 32
+    const int wn = (wave & 3) * 16;    // 0, 16, 32, 48
+
+    // 8 waves cover [64 (dv) x 128 (dk)] as 4 (dv: 16 each) x 2 (dk: 64 each)
+    const int sm0 = (wave >> 1) * 16;  // 0, 16, 32, 48
+    const int sn0 = (wave & 1) * 64;   // 0 or 64
+
     f32x8 s_reg[4];
     float* rec_vh = rec + (size_t)(vh * gdn::D + dv0) * gdn::D;
 #pragma unroll
@@ -363,10 +357,10 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
         }
     }
 
-    __shared__ alignas(16) _Float16 sS[32][gdn::D + 8];   // 8.7 KB: S_tile in fp16
-    __shared__ alignas(16) _Float16 sA[GDN_C][64 + 8];    // 9.2 KB: tile of W, Q, P, or K_sc
-    __shared__ alignas(16) _Float16 sU[GDN_C][32 + 8];    // 5.1 KB: U_tile [64, 32] in fp16
-    __shared__ float sG[GDN_C];               // 0.25 KB
+    __shared__ alignas(16) _Float16 sS[64][gdn::D + 8];   // 17.4 KB: S_tile (and reused for transposed K_sc [128][64]!)
+    __shared__ alignas(16) _Float16 sA[GDN_C][64 + 8];    // 9.2 KB: tile of W, Q, P
+    __shared__ alignas(16) _Float16 sU[64][GDN_C + 8];    // 9.2 KB: U_tile TRANSPOSED [64 dv][64 t] -> 128b LDS reads!
+    __shared__ float sG[GDN_C];                           // 0.25 KB
 
     for (int ck = 0; ck < n_chunks; ++ck) {
         const int m0 = ck * GDN_C;
@@ -385,11 +379,11 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
         }
         __syncthreads();
 
-        // 1) U_tile[64, 32] = U_raw[64, 32] - W[64, 128] * S_tile^T[32, 128]^T
+        // 1) U_tile[64, 64] = U_raw[64, 64] - W[64, 128] * S_tile^T[64, 128]^T
         const float* Wp = W_in + h_idx * GDN_C * gdn::D;
         f32x8 ws0 = {}, ws1 = {};
         for (int d0 = 0; d0 < gdn::D; d0 += 64) {
-            for (int idx = tid; idx < GDN_C * 64; idx += 128) {
+            for (int idx = tid; idx < GDN_C * 64; idx += 256) {
                 const int r = idx >> 6, d = idx & 63;
                 sA[r][d] = (_Float16)Wp[r * gdn::D + d0 + d];
             }
@@ -408,15 +402,15 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
         for (int i = 0; i < 8; ++i) {
             const int r0 = wm + 2 * i + lh, r1 = r0 + 16;
             const int c = wn + lc;
-            sU[r0][c] = (r0 < len) ? (_Float16)(Up[r0 * gdn::D + dv0 + c] - ws0[i]) : (_Float16)0.f;
-            sU[r1][c] = (r1 < len) ? (_Float16)(Up[r1 * gdn::D + dv0 + c] - ws1[i]) : (_Float16)0.f;
+            sU[c][r0] = (r0 < len) ? (_Float16)(Up[r0 * gdn::D + dv0 + c] - ws0[i]) : (_Float16)0.f;
+            sU[c][r1] = (r1 < len) ? (_Float16)(Up[r1 * gdn::D + dv0 + c] - ws1[i]) : (_Float16)0.f;
         }
         __syncthreads();
 
-        // 2) O_tile[64, 32] = diag(exp(G)) * Q[64, 128] * S_tile^T + P[64, 64] * U_tile[64, 32]
+        // 2) O_tile[64, 64] = diag(exp(G)) * Q[64, 128] * S_tile^T + P[64, 64] * U_tile[64, 64]
         f32x8 qs0 = {}, qs1 = {};
         for (int d0 = 0; d0 < gdn::D; d0 += 64) {
-            for (int idx = tid; idx < GDN_C * 64; idx += 128) {
+            for (int idx = tid; idx < GDN_C * 64; idx += 256) {
                 const int r = idx >> 6, d = idx & 63;
                 sA[r][d] = (r < len) ? (_Float16)Q[(size_t)(m0 + r) * gdn::KD + kh * gdn::D + d0 + d] : (_Float16)0.f;
             }
@@ -430,22 +424,17 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
             }
             __syncthreads();
         }
-        // Load P[64, 64] into sA -> multiply P * U_tile
         const float* Pp = P_in + h_idx * GDN_C * GDN_C;
-        for (int idx = tid; idx < GDN_C * GDN_C; idx += 128) {
+        for (int idx = tid; idx < GDN_C * GDN_C; idx += 256) {
             const int r = idx >> 6, c = idx & 63;
             sA[r][c] = (_Float16)Pp[r * GDN_C + c];
         }
         __syncthreads();
         f32x8 pu0 = {}, pu1 = {};
         for (int ks = 0; ks < GDN_C; ks += 16) {
-            f16x16 a0, a1, b;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                a0[i] = sA[wm + lr][ks + i];
-                a1[i] = sA[wm + 16 + lr][ks + i];
-                b[i]  = sU[ks + i][wn + lr];
-            }
+            const f16x16 a0 = ld_f16x16(&sA[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&sA[wm + 16 + lr][ks]);
+            const f16x16 b  = ld_f16x16(&sU[wn + lr][ks]);
             pu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, pu0);
             pu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, pu1);
         }
@@ -458,42 +447,31 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
         }
         __syncthreads();
 
-        // 3) S_tile = exp(G_{len-1}) * S_tile + U_tile^T [32, 64] * K_sc [64, 128]
+        // 3) S_tile = exp(G_{len-1}) * S_tile + U_tile^T [64, 64] * K_sc [64, 128]
+        // Reuse sS (17.4 KB) as sKT[128][64] (16.4 KB, 16-byte aligned!) -> ALL 8 WAVES run simultaneously!
         const float decay = __expf(sG[len - 1]);
 #pragma unroll
         for (int t = 0; t < 4; ++t)
 #pragma unroll
             for (int i = 0; i < 8; ++i) s_reg[t][i] *= decay;
 
+        auto* sKT = reinterpret_cast<_Float16(*)[64]>(&sS[0][0]);
         const float* Ksc = K_sc_in + h_idx * GDN_C * gdn::D;
-        // Two halves of dk: d0 = 0 (waves 0,2) and d0 = 64 (waves 1,3) — load K_sc[64, 64] into sA per half!
-        // Actually waves 0,2 need d0=0 and waves 1,3 need d0=64! So do 2 passes: pass h=0 loads K_sc[:, 0..63] into sA
-        // and updates waves with sn0==0; pass h=1 loads K_sc[:, 64..127] into sA and updates waves with sn0==64!
-        // Even better: transpose U_tile into sS[32][64] (already free!) and all 4 waves work on K_sc[:, d0..d0+63]
-        // Wait: waves 0,2 have sn0=0, waves 1,3 have sn0=64.
-        for (int half = 0; half < 2; ++half) {
-            const int d0 = half * 64;
-            for (int idx = tid; idx < GDN_C * 64; idx += 128) {
-                const int r = idx >> 6, d = idx & 63;
-                sA[r][d] = (_Float16)Ksc[r * gdn::D + d0 + d];
-            }
-            __syncthreads();
-            if (sn0 == d0) {
-                for (int ks = 0; ks < GDN_C; ks += 16) {
-                    f16x16 a;
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) a[i] = sU[ks + i][sm0 + lr];
-#pragma unroll
-                    for (int t = 0; t < 4; ++t) {
-                        f16x16 b;
-#pragma unroll
-                        for (int i = 0; i < 16; ++i) b[i] = sA[ks + i][t * 16 + lr];
-                        s_reg[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, s_reg[t]);
-                    }
-                }
-            }
-            __syncthreads();
+        for (int idx = tid; idx < GDN_C * gdn::D; idx += 256) {
+            const int r = idx >> 7, d = idx & 127;
+            sKT[d][r] = (_Float16)Ksc[idx];
         }
+        __syncthreads();
+
+        for (int ks = 0; ks < GDN_C; ks += 16) {
+            const f16x16 a = ld_f16x16(&sU[sm0 + lr][ks]);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const f16x16 b = ld_f16x16(&sKT[sn0 + t * 16 + lr][ks]);
+                s_reg[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, s_reg[t]);
+            }
+        }
+        __syncthreads();
     }
 
     // Store final S_tile back to rec

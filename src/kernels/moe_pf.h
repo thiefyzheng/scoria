@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(256) bucket_experts_pf(
     __syncthreads();
 
     const int cnt = s_cnt[e];
-    s_tcnt[e] = (cnt + 31) >> 5;
+    s_tcnt[e] = (cnt + 63) >> 6;
     __syncthreads();
 
     if (e == 0) {
@@ -66,8 +66,8 @@ __global__ void __launch_bounds__(256) bucket_experts_pf(
     const int t0 = s_toff[e];
     const int base = s_off[e];
     for (int t = 0; t < nt; ++t) {
-        const int c = min(32, cnt - t * 32);
-        tiles[t0 + t] = MoETile{e, base + t * 32, c};
+        const int c = min(64, cnt - t * 64);
+        tiles[t0 + t] = MoETile{e, base + t * 64, c};
     }
 }
 
@@ -183,10 +183,11 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
 }
 
 // Grouped MoE gate+up+SiLU WMMA kernel.
-// Tile: BM=32 (1 or 2 M-tiles of 16), BN=64 (4 waves x 16 cols), BK=64.
-// Grid: (F / 64 = 8, max_tiles), Block: 128.
+// Tile: BM=64 (2 M-waves x up to 2 M-subtiles of 16), BN=64 (4 N-waves of 16), BK=64. 256 threads = 8 waves (2x4).
+// Threads 0..127 dequantize wg into Bg while threads 128..255 dequantize wu into Bu simultaneously -> 1 barrier/K-step!
+// Grid: (F / 64 = 8, max_tiles), Block: 256.
 template <int FG, int FU>
-__global__ void __launch_bounds__(128) moe_gateup_pf(
+__global__ void __launch_bounds__(256) moe_gateup_pf(
     moe2::EW wg, moe2::EW wu,
     const float* __restrict__ X, int xs,
     const int* __restrict__ sorted_tok,
@@ -199,27 +200,35 @@ __global__ void __launch_bounds__(128) moe_gateup_pf(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wn = wave * 16;
-    const bool has_m1 = tile.count > 16;
+    const int wm0 = (wave >> 2) * 16;   // 0 or 16
+    const int wm1 = wm0 + 32;           // 32 or 48
+    const int wn = (wave & 3) * 16;     // 0, 16, 32, 48
+    const bool act0 = (wm0 == 0) || (tile.count > 16);
+    const bool act1 = tile.count > wm1;
+    const bool has_hi = tile.count > 32;
 
     constexpr int PAD = 8;
-    __shared__ alignas(16) _Float16 As[32][64 + PAD];
-    __shared__ alignas(16) _Float16 Bs[64][64 + PAD];
-    __shared__ int tok_s[32];
+    __shared__ alignas(16) _Float16 As[64][64 + PAD];   // 9.2 KB
+    __shared__ alignas(16) _Float16 Bg[64][64 + PAD];   // 9.2 KB
+    __shared__ alignas(16) _Float16 Bu[64][64 + PAD];   // 9.2 KB  -> total 27.6 KB LDS
+    __shared__ int tok_s[64];
 
-    if (tid < 32) tok_s[tid] = (tid < tile.count) ? sorted_tok[tile.start + tid] : -1;
+    if (tid < 64) tok_s[tid] = (tid < tile.count) ? sorted_tok[tile.start + tid] : -1;
     __syncthreads();
 
-    f32x8 cg0 = {}, cg1 = {}, cu0 = {}, cu1 = {};
+    f32x8 cg0 = {}, cu0 = {}, cg1 = {}, cu1 = {};
     const size_t g_base = (size_t)tile.exp * wg.stride + n0;
     const size_t u_base = (size_t)tile.exp * wu.stride + n0;
 
-    const int a_row0 = tid >> 3;         // 0..15
+    // As: 2 passes of 32x64 floats (256 threads -> 8 threads/row, 8 floats/thread)
+    const int a_row0 = tid >> 3;         // 0..31
     const int a_col  = (tid & 7) << 3;   // 0, 8, ..., 56
     const int tok0 = tok_s[a_row0];
-    const int tok1 = tok_s[a_row0 + 16];
-    const int b_row = tid >> 1;          // 0..63
-    const int b_half = tid & 1;          // 0 or 1
+    const int tok1 = tok_s[a_row0 + 32];
+    const int b_tid = tid & 127;
+    const int b_row = b_tid >> 1;        // 0..63
+    const int b_half = b_tid & 1;        // 0 or 1
+    const bool is_up = tid >= 128;
 
     for (int k0 = 0; k0 < moe::H; k0 += 64) {
         if (tok0 >= 0) {
@@ -231,76 +240,69 @@ __global__ void __launch_bounds__(128) moe_gateup_pf(
         } else {
             st_f16x8(&As[a_row0][a_col], f16x8{});
         }
-        if (has_m1) {
+        if (has_hi) {
             if (tok1 >= 0) {
                 const float4* xp = reinterpret_cast<const float4*>(X + (size_t)tok1 * xs + k0 + a_col);
                 const float4 v0 = xp[0], v1 = xp[1];
-                st_f16x8(&As[a_row0 + 16][a_col],
+                st_f16x8(&As[a_row0 + 32][a_col],
                          f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
                                (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
             } else {
-                st_f16x8(&As[a_row0 + 16][a_col], f16x8{});
+                st_f16x8(&As[a_row0 + 32][a_col], f16x8{});
             }
         }
 
         const int g = (k0 >> 5) + b_half;
-        dequant32_to_f16<FG, moe::H>(wg, g_base + b_row, g, &Bs[b_row][b_half * 32]);
+        if (!is_up) dequant32_to_f16<FG, moe::H>(wg, g_base + b_row, g, &Bg[b_row][b_half * 32]);
+        else        dequant32_to_f16<FU, moe::H>(wu, u_base + b_row, g, &Bu[b_row][b_half * 32]);
         __syncthreads();
 
-        const int lr = lane & 15;
+        if (act0) {
+            const int lr = lane & 15;
 #pragma unroll
-        for (int ks = 0; ks < 64; ks += 16) {
-            const f16x16 bg = ld_f16x16(&Bs[wn + lr][ks]);
-            const f16x16 a0 = ld_f16x16(&As[lr][ks]);
-            cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
-            if (has_m1) {
-                const f16x16 a1 = ld_f16x16(&As[16 + lr][ks]);
-                cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
-            }
-        }
-        __syncthreads();
-
-        dequant32_to_f16<FU, moe::H>(wu, u_base + b_row, g, &Bs[b_row][b_half * 32]);
-        __syncthreads();
-
-#pragma unroll
-        for (int ks = 0; ks < 64; ks += 16) {
-            const f16x16 bu = ld_f16x16(&Bs[wn + lr][ks]);
-            const f16x16 a0 = ld_f16x16(&As[lr][ks]);
-            cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
-            if (has_m1) {
-                const f16x16 a1 = ld_f16x16(&As[16 + lr][ks]);
-                cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
+            for (int ks = 0; ks < 64; ks += 16) {
+                const f16x16 bg = ld_f16x16(&Bg[wn + lr][ks]);
+                const f16x16 bu = ld_f16x16(&Bu[wn + lr][ks]);
+                const f16x16 a0 = ld_f16x16(&As[wm0 + lr][ks]);
+                cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
+                cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
+                if (act1) {
+                    const f16x16 a1 = ld_f16x16(&As[wm1 + lr][ks]);
+                    cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
+                    cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
+                }
             }
         }
         __syncthreads();
     }
 
-    const int lc = lane & 15;
-    const int lh = lane >> 4;
-    const int cn = n0 + wn + lc;
+    if (act0) {
+        const int lc = lane & 15;
+        const int lh = lane >> 4;
+        const int cn = n0 + wn + lc;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int rm0 = 2 * i + lh;
-        if (rm0 < tile.count) {
-            const float gv = cg0[i];
-            eh[(size_t)(tile.start + rm0) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu0[i]);
-        }
-        if (has_m1) {
-            const int rm1 = 16 + rm0;
-            if (rm1 < tile.count) {
-                const float gv = cg1[i];
-                eh[(size_t)(tile.start + rm1) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu1[i]);
+        for (int i = 0; i < 8; ++i) {
+            const int rm0 = wm0 + 2 * i + lh;
+            if (rm0 < tile.count) {
+                const float gv = cg0[i];
+                eh[(size_t)(tile.start + rm0) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu0[i]);
+            }
+            if (act1) {
+                const int rm1 = wm1 + 2 * i + lh;
+                if (rm1 < tile.count) {
+                    const float gv = cg1[i];
+                    eh[(size_t)(tile.start + rm1) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu1[i]);
+                }
             }
         }
     }
 }
 
 // Grouped MoE down WMMA kernel: eh[pair, 512] * W_down[exp, 2048, 512]^T * sorted_w[pair] -> fp16 moe_y[(tok*8+slot), 2048].
-// Tile: BM=32 (1 or 2 M-tiles of 16), BN=64, BK=64.
-// Grid: (H / 64 = 32, max_tiles), Block: 128.
+// Tile: BM=64 (up to 4 M-subtiles of 16), BN=128 (8 N-waves of 16), BK=64. 256 threads = 8 waves.
+// Grid: (H / 128 = 16, max_tiles), Block: 256.
 template <int FD>
-__global__ void __launch_bounds__(128) moe_down_pf(
+__global__ void __launch_bounds__(256) moe_down_pf(
     moe2::EW wd,
     const __half* __restrict__ eh,
     const int* __restrict__ sorted_tok, const int* __restrict__ sorted_slot, const float* __restrict__ sorted_w,
@@ -309,37 +311,35 @@ __global__ void __launch_bounds__(128) moe_down_pf(
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
     const MoETile tile = tiles[tidx];
-    const int n0 = blockIdx.x * 64;
+    const int n0 = blockIdx.x * 128;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int wn = wave * 16;
-    const bool has_m1 = tile.count > 16;
+    const int n_mt = (tile.count + 15) >> 4;   // 1..4
 
     constexpr int PAD = 8;
-    __shared__ alignas(16) _Float16 As[32][64 + PAD];
-    __shared__ alignas(16) _Float16 Bs[64][64 + PAD];
+    __shared__ alignas(16) _Float16 As[64][64 + PAD];   // 9.2 KB
+    __shared__ alignas(16) _Float16 Bs[128][64 + PAD];  // 18.4 KB -> total 27.6 KB LDS
 
-    f32x8 c0 = {}, c1 = {};
+    f32x8 c[4] = {};
     const size_t d_base = (size_t)tile.exp * wd.stride + n0;
 
-    const int a_row0 = tid >> 3;         // 0..15
+    const int a_row0 = tid >> 3;         // 0..31
     const int a_col  = (tid & 7) << 3;   // 0, 8, ..., 56
-    const int b_row = tid >> 1;          // 0..63
+    const int b_row = tid >> 1;          // 0..127
     const int b_half = tid & 1;          // 0 or 1
 
     for (int k0 = 0; k0 < moe::F; k0 += 64) {
-        if (a_row0 < tile.count) {
+        if (a_row0 < tile.count)
             st_f16x8(&As[a_row0][a_col], *reinterpret_cast<const f16x8*>(eh + (size_t)(tile.start + a_row0) * moe::F + k0 + a_col));
-        } else {
+        else
             st_f16x8(&As[a_row0][a_col], f16x8{});
-        }
-        if (has_m1) {
-            if (a_row0 + 16 < tile.count) {
-                st_f16x8(&As[a_row0 + 16][a_col], *reinterpret_cast<const f16x8*>(eh + (size_t)(tile.start + a_row0 + 16) * moe::F + k0 + a_col));
-            } else {
-                st_f16x8(&As[a_row0 + 16][a_col], f16x8{});
-            }
+        if (tile.count > 32) {
+            if (a_row0 + 32 < tile.count)
+                st_f16x8(&As[a_row0 + 32][a_col], *reinterpret_cast<const f16x8*>(eh + (size_t)(tile.start + a_row0 + 32) * moe::F + k0 + a_col));
+            else
+                st_f16x8(&As[a_row0 + 32][a_col], f16x8{});
         }
         const int g = (k0 >> 5) + b_half;
         dequant32_to_f16<FD, moe::F>(wd, d_base + b_row, g, &Bs[b_row][b_half * 32]);
@@ -350,10 +350,18 @@ __global__ void __launch_bounds__(128) moe_down_pf(
         for (int ks = 0; ks < 64; ks += 16) {
             const f16x16 b = ld_f16x16(&Bs[wn + lr][ks]);
             const f16x16 a0 = ld_f16x16(&As[lr][ks]);
-            c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, c0);
-            if (has_m1) {
+            c[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, c[0]);
+            if (n_mt > 1) {
                 const f16x16 a1 = ld_f16x16(&As[16 + lr][ks]);
-                c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, c1);
+                c[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, c[1]);
+            }
+            if (n_mt > 2) {
+                const f16x16 a2 = ld_f16x16(&As[32 + lr][ks]);
+                c[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, c[2]);
+            }
+            if (n_mt > 3) {
+                const f16x16 a3 = ld_f16x16(&As[48 + lr][ks]);
+                c[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b, c[3]);
             }
         }
         __syncthreads();
@@ -362,18 +370,13 @@ __global__ void __launch_bounds__(128) moe_down_pf(
     const int lc = lane & 15;
     const int lh = lane >> 4;
     const int cn = n0 + wn + lc;
+    for (int mt = 0; mt < n_mt; ++mt) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int rm0 = 2 * i + lh;
-        if (rm0 < tile.count) {
-            const int p = tile.start + rm0;
-            moe_y[(size_t)(sorted_tok[p] * 8 + sorted_slot[p]) * moe::H + cn] = __float2half(c0[i] * sorted_w[p]);
-        }
-        if (has_m1) {
-            const int rm1 = 16 + rm0;
-            if (rm1 < tile.count) {
-                const int p = tile.start + rm1;
-                moe_y[(size_t)(sorted_tok[p] * 8 + sorted_slot[p]) * moe::H + cn] = __float2half(c1[i] * sorted_w[p]);
+        for (int i = 0; i < 8; ++i) {
+            const int rm = mt * 16 + 2 * i + lh;
+            if (rm < tile.count) {
+                const int p = tile.start + rm;
+                moe_y[(size_t)(sorted_tok[p] * 8 + sorted_slot[p]) * moe::H + cn] = __float2half(c[mt][i] * sorted_w[p]);
             }
         }
     }

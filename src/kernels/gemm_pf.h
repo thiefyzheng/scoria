@@ -140,13 +140,14 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
 }
 
 // Transposed i8g64_t GEMM: Y[M, N] = X[M, K] * Wt[K, Np] (Wt: [K, Np] int8, St: [K/64, Np] f16).
-// Block tile: BM=32, BN=32, BK=64. Grid: ((N + 31) / 32, (M + 31) / 32), Block: 128.
+// Block tile: BM=64, BN=32, BK=64. 128 threads = 4 waves (2x2), each wave computes 32x16 (2x1 WMMA tiles).
+// Grid: ((N + 31) / 32, (M + 63) / 64), Block: 128.
 __global__ void __launch_bounds__(128) gemm_i8g64_t(
     const int8_t* __restrict__ Wt, const __half* __restrict__ St, int Np,
     const float* __restrict__ X, int xs,
     float* __restrict__ Y, int ys,
     int M, int N, int K, float alpha = 1.f) {
-    constexpr int BM = 32, BN = 32, BK = 64, PAD = 8;
+    constexpr int BM = 64, BN = 32, BK = 64, PAD = 8;
     __shared__ alignas(16) _Float16 As[BM][BK + PAD];
     __shared__ alignas(16) _Float16 Bs[BN][BK + PAD];
 
@@ -155,14 +156,15 @@ __global__ void __launch_bounds__(128) gemm_i8g64_t(
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wm = (wave >> 1) * 16;
-    const int wn = (wave & 1) * 16;
+    const int wm = (wave >> 1) * 32;   // 0 or 32
+    const int wn = (wave & 1) * 16;    // 0 or 16
 
-    f32x8 c = {};
+    f32x8 c0 = {}, c1 = {};
     const int k_groups = K >> 6;
 
-    const int a_row = tid >> 2;          // 0..31
-    const int a_col = (tid & 3) << 4;    // 0, 16, 32, 48
+    // As: 64x64 floats -> 128 threads, 2 threads/row, 32 floats/thread (1 pass!)
+    const int a_row = tid >> 1;          // 0..63
+    const int a_col = (tid & 1) << 5;    // 0 or 32
     const int gm = m0 + a_row;
     const bool m_ok = gm < M;
 
@@ -174,7 +176,7 @@ __global__ void __launch_bounds__(128) gemm_i8g64_t(
         if (m_ok) {
             const float4* xp = reinterpret_cast<const float4*>(X + (size_t)gm * xs + k0 + a_col);
 #pragma unroll
-            for (int q = 0; q < 2; ++q) {
+            for (int q = 0; q < 4; ++q) {
                 const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
                 st_f16x8(&As[a_row][a_col + q * 8],
                          f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
@@ -182,8 +184,8 @@ __global__ void __launch_bounds__(128) gemm_i8g64_t(
             }
         } else {
             const f16x8 z = {};
-            st_f16x8(&As[a_row][a_col], z);
-            st_f16x8(&As[a_row][a_col + 8], z);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
         }
         const int gn0 = n0 + b_n;
         if (gn0 + 15 < Np) {
@@ -211,9 +213,11 @@ __global__ void __launch_bounds__(128) gemm_i8g64_t(
         const int lr = lane & 15;
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
-            const f16x16 a = ld_f16x16(&As[wm + lr][ks]);
-            const f16x16 b = ld_f16x16(&Bs[wn + lr][ks]);
-            c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+            const f16x16 b  = ld_f16x16(&Bs[wn + lr][ks]);
+            const f16x16 a0 = ld_f16x16(&As[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&As[wm + 16 + lr][ks]);
+            c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, c0);
+            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, c1);
         }
         __syncthreads();
     }
@@ -224,8 +228,10 @@ __global__ void __launch_bounds__(128) gemm_i8g64_t(
     if (cn < N) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int rm = m0 + wm + 2 * i + lh;
-            if (rm < M) Y[(size_t)rm * ys + cn] = c[i] * alpha;
+            const int rm0 = m0 + wm + 2 * i + lh;
+            const int rm1 = rm0 + 16;
+            if (rm0 < M) Y[(size_t)rm0 * ys + cn] = c0[i] * alpha;
+            if (rm1 < M) Y[(size_t)rm1 * ys + cn] = c1[i] * alpha;
         }
     }
 }

@@ -10,9 +10,8 @@ which has no FP8/FP4 units.
 - **Context:** 64K with int8 KV.
 - **Formats:** int8 dense layers; q4/q5 or llama.cpp K-quant (Q4_K/Q5_K/Q6_K) experts; the 20 GB PLE n-gram table
   in host RAM.
-- **Prefill is a work in progress and currently slow:** prompts go through the batched decode path at ~450 tok/s,
-  so a long prompt takes a long time before the first token (about 1 minute for 32K tokens; llama.cpp does several
-  thousand tok/s on the same card). A proper prefill path is being built.
+- **Prefill:** **2.9K–3.5K tok/s** (2,880 tok/s at 512, 3,442 at 2K, 3,456 at 8K, 3,431 at 32K — ~9.6 s for 32K tokens)
+  via chunked WMMA GEMMs, grouped MoE, and chunked WY/UT GDN, matching llama.cpp Vulkan on the same card (2,791 / 3,514 / 3,455 tok/s at 512 / 2K / 8K with UD-Q4_K_XL).
 
 ## Layout
 
