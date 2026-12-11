@@ -309,9 +309,11 @@ def load_pil_image(url: str):
 
 
 _VIS_EMB_CACHE = {}  # sha256(url) -> (np.ndarray [n_tok, 2048], (t, gh, gw))
+_VIS_CPU_FALLBACK = None
 
 
 def encode_images_cached(urls):
+    global _VIS_CPU_FALLBACK
     import numpy as np
     out_emb, out_grids, miss_idx, miss_imgs = [None] * len(urls), [None] * len(urls), [], []
     keys = [hashlib.sha256(u.encode("utf-8", "ignore")).hexdigest() for u in urls]
@@ -323,27 +325,45 @@ def encode_images_cached(urls):
             miss_idx.append(i)
             miss_imgs.append(load_pil_image(u))
     if miss_imgs:
+        # Encode one image at a time (ViT attention is strictly per-image via cu_seqlens) so multi-image
+        # conversations never blow past 5060M scratch VRAM; fall back to CPU encoder if CUDA OOMs.
+        def _encode_one(enc, img):
+            try:
+                e, g = enc.encode_images([img])
+                enc.trim_scratch()
+                return e, g[0]
+            except Exception as ex:
+                if "out of memory" in str(ex).lower() or "scoria_vision_forward" in str(ex):
+                    enc.trim_scratch()
+                    print(f"5060M vision OOM ({ex}); falling back to CPU vision for this image", file=sys.stderr, flush=True)
+                    global _VIS_CPU_FALLBACK
+                    if _VIS_CPU_FALLBACK is None:
+                        _VIS_CPU_FALLBACK = VisionEncoderCPU(A.model_dir)
+                    e, g = _VIS_CPU_FALLBACK.encode_images([img])
+                    return e, g[0]
+                raise
+
         if VISION is not None:
-            embs, grids = VISION.encode_images(miss_imgs)
-            VISION.trim_scratch()
+            for idx, img in zip(miss_idx, miss_imgs):
+                sl, grid = _encode_one(VISION, img)
+                out_emb[idx], out_grids[idx] = sl.copy(), grid
+                if len(_VIS_EMB_CACHE) >= 64:
+                    _VIS_EMB_CACHE.pop(next(iter(_VIS_EMB_CACHE)))
+                _VIS_EMB_CACHE[keys[idx]] = (out_emb[idx], grid)
         else:
             with ENGINE.lock:
                 ENGINE.suspend_5060m(VISION_SWAP)
                 enc = VisionEncoder5060M(A.model_dir, VISION_LIB, mode=A.vision_mode)
                 try:
-                    embs, grids = enc.encode_images(miss_imgs)
+                    for idx, img in zip(miss_idx, miss_imgs):
+                        sl, grid = _encode_one(enc, img)
+                        out_emb[idx], out_grids[idx] = sl.copy(), grid
+                        if len(_VIS_EMB_CACHE) >= 64:
+                            _VIS_EMB_CACHE.pop(next(iter(_VIS_EMB_CACHE)))
+                        _VIS_EMB_CACHE[keys[idx]] = (out_emb[idx], grid)
                 finally:
                     enc.close()
                 ENGINE.resume_5060m()
-        off = 0
-        for idx, grid in zip(miss_idx, grids):
-            nt = (grid[0] * grid[1] * grid[2]) // 4
-            sl = embs[off:off + nt].copy()
-            off += nt
-            out_emb[idx], out_grids[idx] = sl, grid
-            if len(_VIS_EMB_CACHE) >= 32:
-                _VIS_EMB_CACHE.pop(next(iter(_VIS_EMB_CACHE)))
-            _VIS_EMB_CACHE[keys[idx]] = (sl, grid)
     return np.concatenate(out_emb, axis=0), out_grids
 
 
