@@ -313,6 +313,7 @@ def test_engine_generate_early_close_drains():
     g.close()
     assert e.phase == "idle"
     assert e.p.stdout.readline().startswith("S "), "tail of the abandoned request must be consumed"
+    assert "C\n" in e.p.stdin.getvalue(), "early close must send cancel 'C' to scoria-serve"
 
 
 class FakeSock(io.BytesIO):

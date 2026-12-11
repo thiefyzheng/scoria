@@ -84,6 +84,29 @@ Reference: `llama.cpp` Vulkan (`build-vk`, `GGML_VK_VISIBLE_DEVICES=1`, `UD-Q4_K
 
 ## Open Issues / Future Speedups
 
-- **Further MoE / dense headroom:** `moe_gateup_pf` (36.9 ms) and `gemm_i8g64` (40.4 TFLOPS vs ~122 TFLOPS peak) can be pushed further with double-buffered LDS K-loops or `v_wmma_i32_16x16x16_iu8` (int8 activations).
-- **MTP prefill batching:** In `Generator::prefill()`, MTP catch-up still feeds `M=8` chunks (`mtp_prefill_from_pf`), costing ~150 ms on a 2.2K prompt; a dedicated MTP prefill chunk would bring server end-to-end prefill from ~2.75K up to ~3.4K tok/s.
-- **K-quant packs (`q4k`/`q5k`/`q6k`):** `dequant32_to_f16` implements all three formats, but only `g4u5d5` (`q4g32`/`q5g64`) was end-to-end gated in this run.
+- **Further MoE / dense headroom:** `moe_gateup_pf` and `gemm_i8g64` can still be pushed closer to peak WMMA throughput with deeper K-loop pipelining.
+- **K-quant packs (`q4k`/`q5k`/`q6k`):** `dequant32_to_f16` implements all three formats and passes `test_moe_pf` (with `Q5_K` matching `q5g64` microbenchmark speed within 1%); full end-to-end KLD gating on a `q5k-max` pack is tracked separately.
+
+## Follow-up Kernel Optimizations (Dec 12)
+
+A second optimization pass targeted the four largest remaining `C=1024` hotspots on the RX 7900 XTX:
+
+1. **Coalesced `BK=128` + pipelined `moe_gateup_pf` & `moe_down_pf` (`src/kernels/moe_pf.h`):** Switched `moe_gateup_pf` to `BN=32, BM=64, BK=128` (4 adjacent lanes/row = 64B cache-line coalesced weight loads instead of 1024B-strided 32B loads, 16 K-steps instead of 32) and added register weight prefetching overlapped with WMMA in both `moe_gateup_pf` and `moe_down_pf`.
+2. **Wave-tail fix + double-buffered `hc_down_pf` & pipelined `gemm_i8g64` (`src/kernels/gemm_pf.h`):** Switched `hc_down_pf` to `BM=32, BN=32` (288 blocks at `M=1024` = exact `3.0 × 96` CUs, eliminating the 50% CU wave tail) with 18.4 KB double-buffered LDS; added 5-VGPR `W`/`S` prefetching to `gemm_i8g64`.
+3. **Block-2×2 parallel triangular inverse + padded `sKT` in GDN (`src/kernels/gdn_pf.h`):** Replaced the 64-barrier serial triangular solve in `gdn_chunk_prep_pf` with parallel wave-lockstep 32×32 diagonal solves + 2-step off-diagonal update, transposed `sKT[128][72]` for 128-bit LDS reads, and eliminated the 16-way LDS bank conflict in `gdn_chunk_state_pf`.
+4. **4-wave WMMA Flash-QSA (`src/kernels/qsa_pf.h`, `tests/test_qsa_pf.cpp`):** Replaced the 185-VGPR scalar FP32 `qsa_attn_pf` with a `BT=64`, 128-thread, 20.1 KB LDS (3 WGs/CU) WMMA kernel using packed-fp16 INT8 dequant and `log2`-domain `exp2f`. Also fixed a memory-ordering race in `qsa::cache_fetch` / `cache_fetch_pf` (`__threadfence()` before `__syncthreads()` + atomic release store on `C.tag`).
+
+### Measured Microbenchmarks (RX 7900 XTX, `gfx1100`)
+
+| Kernel / Benchmark | Before | After | Speedup | Accuracy Gate |
+|---|---:|---:|---:|---|
+| `gemm_i8g64` (`M=1024, 12288×2048`) | 727.1 us (70.9 TF) | **714.9 us (72.1 TF)** | 1.02× | `rel_err = 2.76e-4` |
+| `hc_down_pf` (`M=1024`, 80×) | 181.7 us (14.53 ms) | **166–176 us (13.3–14.1 ms)** | 1.06× | `lo = 3.01e-4` |
+| `moe_pf g4u5d5` (`E=32, M=128`, 32 tok/exp) | 299.3 us (235.7 + 63.6) | **183.2 us (133.2 + 50.0)** | **1.63×** | `rel_err = 5.03e-4` |
+| `moe_pf g5u5d5` (`E=32, M=128`, `q5-stream`) | — | **224.8 us (166.9 + 57.9)** | — | `rel_err = 5.01e-4` |
+| `moe_pf Q5_K` (`E=32, M=128`, `q5k-max`) | — | **226.1 us (167.6 + 58.6)** | — | `rel_err = 2.27e-4` |
+| `gdn_pf` (`M=1024`, 30× layers) | 34.42 ms (`SCORIA_PROFILE`) | **25.57 ms** (852 us/layer) | **1.35×** | `y_rel = 4.71e-4` |
+| `qsa_attn_pf` FP16 (`M=1024, sel=2048`, 10×) | 32.10 ms (3,210 us/layer) | **26.05 ms** (2,605 us/layer) | **1.23×** | `rel_err = 2.17e-4` |
+| `qsa_attn_pf` INT8 (`M=1024, sel=2048`, 10×) | 40.66 ms (4,066 us/layer) | **20.56 ms** (2,056 us/layer) | **1.98×** | `rel_err = 4.39e-4` |
+| `gemv_m_bench` `lm_head` (`M=1` / `M=4`) | — | **0.575 ms (913 GB/s)** / **0.600 ms (875 GB/s)** | 95% peak BW | — |
+| `test_kv_stream` (FP16 & INT8, hot + forced evict) | — | **0.000e+00 max diff** | bit-exact | 6/6 PASS (to 1M ctx) |

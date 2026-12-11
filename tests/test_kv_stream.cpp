@@ -112,7 +112,7 @@ static void run_stream_parity(int T, int chunk_n, int cache_g, const char* label
         if (max_ng > qsa::BUDGET_G)
             qsa::index_scores<<<dim3((max_ng + 7) / 8, n), 256>>>(d_iq, C_ref.Ik, d_pos, d_sc, ss);
         qsa::select_topk2<<<dim3(1, n), 1024>>>(d_sc, d_pos, d_selg, d_nsel, ss);
-        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 256>>>(d_qf, C_ref, d_selg, d_nsel, d_pos, d_gt, d_out_ref, qsa::NH * qsa::HD);
+        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 128>>>(d_qf, C_ref, d_selg, d_nsel, d_pos, d_gt, d_out_ref, qsa::NH * qsa::HD);
 
         // Streaming Host-RAM + GPU hot-group cache
         qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256>>>(q, k, v, P, C_str, d_pos, d_qf, d_gt, TS);
@@ -121,7 +121,7 @@ static void run_stream_parity(int T, int chunk_n, int cache_g, const char* label
             qsa::index_scores<<<dim3((max_ng + 7) / 8, n), 256>>>(d_iq, C_str.Ik, d_pos, d_sc, ss);
         qsa::select_topk2<<<dim3(1, n), 1024>>>(d_sc, d_pos, d_selg, d_nsel, ss);
         qsa::cache_fetch_pf<<<std::min(n, 256), 256>>>(C_str, d_selg, d_nsel, n);
-        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 256>>>(d_qf, C_str, d_selg, d_nsel, d_pos, d_gt, d_out_str, qsa::NH * qsa::HD);
+        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 128>>>(d_qf, C_str, d_selg, d_nsel, d_pos, d_gt, d_out_str, qsa::NH * qsa::HD);
         HC(hipDeviceSynchronize());
 
         HC(hipMemcpy(h_ref.data(), d_out_ref, (size_t)n * qsa::NH * qsa::HD * 4, hipMemcpyDeviceToHost));
@@ -142,7 +142,7 @@ static void run_stream_parity(int T, int chunk_n, int cache_g, const char* label
     HC(hipEventRecord(e0));
     for (int it = 0; it < ITERS; ++it) {
         qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256>>>(q, k, v, P, C_ref, d_pos, d_qf, d_gt, TS);
-        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 256>>>(d_qf, C_ref, d_selg, d_nsel, d_pos, d_gt, d_out_ref, qsa::NH * qsa::HD);
+        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 128>>>(d_qf, C_ref, d_selg, d_nsel, d_pos, d_gt, d_out_ref, qsa::NH * qsa::HD);
     }
     HC(hipEventRecord(e1)); HC(hipEventSynchronize(e1));
     float ms_ref = 0; HC(hipEventElapsedTime(&ms_ref, e0, e1));
@@ -151,7 +151,7 @@ static void run_stream_parity(int T, int chunk_n, int cache_g, const char* label
     for (int it = 0; it < ITERS; ++it) {
         qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256>>>(q, k, v, P, C_str, d_pos, d_qf, d_gt, TS);
         qsa::cache_fetch_pf<<<std::min(n, 256), 256>>>(C_str, d_selg, d_nsel, n);
-        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 256>>>(d_qf, C_str, d_selg, d_nsel, d_pos, d_gt, d_out_str, qsa::NH * qsa::HD);
+        pf::qsa_attn_pf<I8><<<dim3(qsa::NKV, n), 128>>>(d_qf, C_str, d_selg, d_nsel, d_pos, d_gt, d_out_str, qsa::NH * qsa::HD);
     }
     HC(hipEventRecord(e1)); HC(hipEventSynchronize(e1));
     float ms_str = 0; HC(hipEventElapsedTime(&ms_str, e0, e1));

@@ -478,9 +478,9 @@ __global__ void __launch_bounds__(256) cache_fetch(Cache C, const int* __restric
             C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
         }
     }
-    __syncthreads();
     __threadfence();
-    if (t == 0) C.tag[slot] = g;
+    __syncthreads();
+    if (t == 0) __hip_atomic_store(&C.tag[slot], g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 // Prefill version of cache_fetch: grid (min(M, 256)), block 256.
@@ -530,9 +530,9 @@ __global__ void __launch_bounds__(256) cache_fetch_pf(Cache C, const int* __rest
                     C.Vs[dst_r0 * KVNG + t] = C.H_Vs[src_r0 * KVNG + t];
                 }
             }
-            __syncthreads();
             __threadfence();
-            if (t == 0) C.tag[slot] = g;
+            __syncthreads();
+            if (t == 0) __hip_atomic_store(&C.tag[slot], g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }

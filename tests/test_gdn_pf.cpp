@@ -107,6 +107,40 @@ int main() {
     float ms; CK(hipEventElapsedTime(&ms, t0, t1));
     printf("GDN chunked prefill timing (M=%d): %.1f us/layer (%.1f us/tok)\n", M, ms * 1000.0 / 50.0, ms * 1000.0 / 50.0 / M);
 
+    // Timing for M=1024 (C=1024 chunk size, 16 chunks)
+    {
+        const int M2 = 1024, nc2 = M2 / GDN_C;
+        float *qkvz2 = dalloc<float>((size_t)M2 * TS), *ab2 = dalloc<float>((size_t)M2 * 2 * NV);
+        float *pq2 = dalloc<float>((size_t)M2 * KD), *pk2 = dalloc<float>((size_t)M2 * KD), *pv2 = dalloc<float>((size_t)M2 * VD);
+        float *pg2 = dalloc<float>((size_t)M2 * NV), *pb2 = dalloc<float>((size_t)M2 * NV);
+        __half *pP2 = dalloc<__half>((size_t)nc2 * NV * GDN_C * GDN_C);
+        __half *pW2 = dalloc<__half>((size_t)nc2 * NV * GDN_C * D);
+        __half *pU2 = dalloc<__half>((size_t)nc2 * NV * GDN_C * D);
+        __half *pKsc2 = dalloc<__half>((size_t)nc2 * NV * GDN_C * D);
+        float *pG2 = dalloc<float>((size_t)nc2 * NV * GDN_C);
+        float *po2 = dalloc<float>((size_t)M2 * VD), *py2 = dalloc<float>((size_t)M2 * VD);
+        for (int it = 0; it < 3; ++it) {
+            gdn_conv_pf<<<dim3(CONV / 256, M2), 256>>>(M2, qkvz2, TS, dcw, pc0, pc1, pq2, pk2, pv2);
+            gdn_l2_gate_pf<<<dim3(2 * NK + 1, M2), 128>>>(pq2, pk2, ab2, 2 * NV, dA, ddt, pg2, pb2);
+            gdn_chunk_prep_pf<<<dim3(NV, nc2), 128>>>(M2, pq2, pk2, pv2, pg2, pb2, pP2, pW2, pU2, pKsc2, pG2);
+            gdn_chunk_state_pf<<<dim3(NV, 2), 256>>>(M2, nc2, pq2, pP2, pW2, pU2, pKsc2, pG2, prec, po2);
+            gdn_norm_gate_pf<<<dim3(NV, M2), 128>>>(po2, qkvz2 + CONV, TS, dnw, py2, VD);
+        }
+        CK(hipDeviceSynchronize());
+        CK(hipEventRecord(t0));
+        for (int it = 0; it < 30; ++it) {
+            gdn_conv_pf<<<dim3(CONV / 256, M2), 256>>>(M2, qkvz2, TS, dcw, pc0, pc1, pq2, pk2, pv2);
+            gdn_l2_gate_pf<<<dim3(2 * NK + 1, M2), 128>>>(pq2, pk2, ab2, 2 * NV, dA, ddt, pg2, pb2);
+            gdn_chunk_prep_pf<<<dim3(NV, nc2), 128>>>(M2, pq2, pk2, pv2, pg2, pb2, pP2, pW2, pU2, pKsc2, pG2);
+            gdn_chunk_state_pf<<<dim3(NV, 2), 256>>>(M2, nc2, pq2, pP2, pW2, pU2, pKsc2, pG2, prec, po2);
+            gdn_norm_gate_pf<<<dim3(NV, M2), 128>>>(po2, qkvz2 + CONV, TS, dnw, py2, VD);
+        }
+        CK(hipEventRecord(t1)); CK(hipEventSynchronize(t1));
+        float ms2; CK(hipEventElapsedTime(&ms2, t0, t1));
+        double us2 = ms2 * 1000.0 / 30.0;
+        printf("GDN chunked prefill timing (M=%d): %.1f us/layer (30x = %.2f ms, %.2f us/tok)\n", M2, us2, us2 * 30.0 / 1000.0, us2 / M2);
+    }
+
     bool ok = ey < 2e-3 && er < 2e-3 && ec < 1e-6;
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

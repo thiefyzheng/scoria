@@ -228,13 +228,14 @@ static void test_format(const char* name) {
     HC(hipFree(dSW)); HC(hipFree(dTiles)); HC(hipFree(dEh)); HC(hipFree(dMy));
 }
 
-static void bench_moe(int E, int M) {
+template <int FG, int FU, int FD>
+static void bench_moe(const char* name, int E, int M) {
     // Realistic MoE tile density benchmark
     std::mt19937 rng(777 + M);
     std::uniform_int_distribution<int> edist(0, E - 1);
-    HostEW hg = make_ew(moe2::FQ4, E, moe::F, moe::H, 11);
-    HostEW hu = make_ew(moe2::FQ5, E, moe::F, moe::H, 22);
-    HostEW hd = make_ew(moe2::FQ5, E, moe::H, moe::F, 33);
+    HostEW hg = make_ew(FG, E, moe::F, moe::H, 11);
+    HostEW hu = make_ew(FU, E, moe::F, moe::H, 22);
+    HostEW hd = make_ew(FD, E, moe::H, moe::F, 33);
     moe2::EW dg = upload_ew(hg), du = upload_ew(hu), dd = upload_ew(hd);
 
     std::vector<int> hIds(M * 8);
@@ -254,17 +255,17 @@ static void bench_moe(int E, int M) {
 
     hipEvent_t t0, t1, t2; HC(hipEventCreate(&t0)); HC(hipEventCreate(&t1)); HC(hipEventCreate(&t2));
     for (int i = 0; i < 5; ++i) {
-        pf::moe_gateup_pf<moe2::FQ4, moe2::FQ5><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
-        pf::moe_down_pf<moe2::FQ5><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
+        pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
+        pf::moe_down_pf<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
     }
     HC(hipDeviceSynchronize());
     constexpr int ITERS = 50;
     HC(hipEventRecord(t0));
     for (int i = 0; i < ITERS; ++i)
-        pf::moe_gateup_pf<moe2::FQ4, moe2::FQ5><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
+        pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
     HC(hipEventRecord(t1));
     for (int i = 0; i < ITERS; ++i)
-        pf::moe_down_pf<moe2::FQ5><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
+        pf::moe_down_pf<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
     HC(hipEventRecord(t2)); HC(hipEventSynchronize(t2));
     float ms_gu = 0, ms_dn = 0;
     HC(hipEventElapsedTime(&ms_gu, t0, t1));
@@ -272,8 +273,8 @@ static void bench_moe(int E, int M) {
     double gu_us = ms_gu * 1000.0 / ITERS, dn_us = ms_dn * 1000.0 / ITERS;
     double gu_tf = (2.0 * 2.0 * (double)M * 8 * moe::F * moe::H) / (gu_us * 1e6);
     double dn_tf = (2.0 * (double)M * 8 * moe::H * moe::F) / (dn_us * 1e6);
-    printf("bench moe_pf g4u5d5 (E=%d M=%d): gateup=%.1f us (%.1f TF)  down=%.1f us (%.1f TF)  total=%.1f us\n",
-           E, M, gu_us, gu_tf, dn_us, dn_tf, gu_us + dn_us);
+    printf("bench moe_pf %-6s (E=%d M=%d): gateup=%.1f us (%.1f TF)  down=%.1f us (%.1f TF)  total=%.1f us\n",
+           name, E, M, gu_us, gu_tf, dn_us, dn_tf, gu_us + dn_us);
 
     HC(hipEventDestroy(t0)); HC(hipEventDestroy(t1)); HC(hipEventDestroy(t2));
     free_ew(dg); free_ew(du); free_ew(dd);
@@ -288,7 +289,9 @@ int main() {
     test_format<moe2::FK4, moe2::FK4, moe2::FK4>("Q4_K");
     test_format<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K");
     test_format<moe2::FK6, moe2::FK6, moe2::FK6>("Q6_K");
-    bench_moe(32, 128);
-    bench_moe(32, 512);
+    bench_moe<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 32, 128);
+    bench_moe<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5", 32, 128);
+    bench_moe<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K",   32, 128);
+    bench_moe<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 32, 512);
     return 0;
 }

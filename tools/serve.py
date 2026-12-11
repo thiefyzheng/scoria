@@ -283,11 +283,16 @@ class Engine:
             self.set_phase("idle" if self.is_loaded() else "unloaded")
 
     def _drain_locked(self):
-        """The caller abandoned a generation early (stop string hit, client disconnected). scoria-serve has no cancel
-        command, so consume its remaining T lines up to the closing D/E: otherwise the next request would read this
-        one's tail. Caller holds self.lock."""
+        """The caller abandoned a generation early (stop string hit, client disconnected). Send 'C' so scoria-serve
+        aborts decoding immediately, then consume any already-buffered T lines up to the closing D/E so the next
+        request never reads this one's tail. Caller holds self.lock."""
         self.set_phase("draining", dict(self.phase_detail))
         try:
+            try:
+                self.p.stdin.write("C\n")
+                self.p.stdin.flush()
+            except OSError:
+                pass
             while True:
                 line = self.p.stdout.readline()
                 if not line:

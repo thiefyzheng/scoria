@@ -814,6 +814,9 @@ void Model::restore_host(const HostSnapshot& snap) {
     if (snap.pos < 0 || snap.pos > opt_.max_ctx) throw std::runtime_error("restore_host: pos out of range");
 
     const auto bufs = state_bufs();
+    size_t need_f = 0;
+    for (auto& [p, n] : bufs) need_f += n;
+    if (snap.state.size() != need_f) throw std::runtime_error("restore_host: state size mismatch");
     size_t off_f = 0;
     for (auto& [p, n] : bufs) {
         HIPCHECK(hipMemcpyAsync(p, snap.state.data() + off_f, n * 4, hipMemcpyHostToDevice, st_));
@@ -1952,8 +1955,8 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             }
             mark("pf qsa select");
 
-            if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, n), 256, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
-            else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, n), 256, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
+            if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
+            else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
             mark("pf qsa attn");
 
             gemm_pf(w->o, att, qsa::NH * qsa::HD, p->blk, hc::NE, n);

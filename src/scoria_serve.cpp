@@ -2,10 +2,11 @@
 // Line protocol, one request at a time:
 //   stdin : [P <n_hints> <pos...>]                        optional prefix checkpoint positions for next G
 //           G <max_new> <temp> <top_p> <top_k> <seed> <n_stop> <stop ids...> <n_prompt> <prompt ids...>
+//           C                                             cancel in-flight generation (no-op if idle)
 //           S                                             query prefix-cache stats
 //   stdout: R <reused> <prefilled> <prefill_ms>          after the prompt is in
 //           T <id> [<id> ...]                             generated tokens, in order (streamed)
-//           D <reason> <n_gen> <decode_ms> <steps> <drafted> <accepted>   done; reason stop | length
+//           D <reason> <n_gen> <decode_ms> <steps> <drafted> <accepted>   done; reason stop | length | cancel
 //           S <entries> <used_mb> <budget_mb> <ttl_s> <hits> <reused_tokens>
 // Prefix reuse: live GPU continuation, GPU slot-0 rewind, plus a host-RAM LRU+TTL PrefixCache of full
 // recurrent + QSA/MTP KV snapshots for harness prefixes and multi-session/branching prompts.
@@ -25,7 +26,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <poll.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utime.h>
 
 #include "model.h"
@@ -296,17 +299,20 @@ struct PrefixCache {
             struct stat fst{};
             if (stat(p.c_str(), &fst) != 0) continue;
             const int64_t mtime = (int64_t)fst.st_mtime;
-            if (ttl_sec > 0 && (now - mtime) > ttl_sec) {
-                std::remove(p.c_str());
-                ++expired;
-                continue;
-            }
             FILE* f = fopen(p.c_str(), "rb");
             if (!f) continue;
             DiskHeaderV2 hdr{};
             if (fread(&hdr, sizeof(hdr), 1, f) != 1 || std::memcmp(hdr.magic, "SCKV0002", 8) != 0 ||
-                hdr.pos <= 0 || hdr.pack_sig != pack_sig || (hdr.kv8 != 0) != kv8 || (hdr.has_mtp != 0) != has_mtp) {
+                hdr.pos <= 0 || hdr.pack_sig != pack_sig || (hdr.kv8 != 0) != kv8 || (hdr.has_mtp != 0) != has_mtp ||
+                hdr.blk_tok == 0 || (hdr.blk_tok % 4) != 0 || hdr.n_qsa == 0 ||
+                hdr.n_blk != (uint32_t)(hdr.pos / (int)hdr.blk_tok)) {
                 fclose(f);
+                continue;
+            }
+            if (hdr.pinned == 0 && ttl_sec > 0 && (now - mtime) > ttl_sec) {
+                fclose(f);
+                std::remove(p.c_str());
+                ++expired;
                 continue;
             }
             std::vector<int> toks((size_t)hdr.pos);
@@ -426,7 +432,9 @@ struct PrefixCache {
         FILE* f = fopen(e.disk_path.c_str(), "rb");
         if (!f) return nullptr;
         DiskHeaderV2 hdr{};
-        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || std::memcmp(hdr.magic, "SCKV0002", 8) != 0) {
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || std::memcmp(hdr.magic, "SCKV0002", 8) != 0 ||
+            hdr.pos <= 0 || hdr.blk_tok == 0 || (hdr.blk_tok % 4) != 0 || hdr.n_qsa == 0 ||
+            hdr.n_blk != (uint32_t)(hdr.pos / (int)hdr.blk_tok)) {
             fclose(f);
             return nullptr;
         }
@@ -447,8 +455,9 @@ struct PrefixCache {
         fclose(f);
         if (!ok) return nullptr;
 
-        KVLayout L = KVLayout::from(hdr.pos, tmp.kv8, (size_t)hdr.n_qsa * KVLayout::from(hdr.pos, tmp.kv8, 0).per_layer);
+        KVLayout L = KVLayout::from(hdr.pos, tmp.kv8, 0);
         L.n_qsa = hdr.n_qsa;
+        if (tail_blob.size() != L.tail_blob_bytes(hdr.blk_tok)) return nullptr;
         tmp.kv_blob.resize(L.n_qsa * L.per_layer);
         std::vector<uint8_t> blk_buf(L.block_bytes(hdr.blk_tok));
         for (uint32_t b = 0; b < hdr.n_blk; ++b) {
@@ -468,6 +477,12 @@ struct PrefixCache {
         return &tmp;
     }
 
+    void drop_entry(const Entry* ptr) {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (&entries[i] == ptr) { remove_entry(i); return; }
+        }
+    }
+
     void put(scoria::HostSnapshot&& snap, bool pin = false) {
         if (!enabled() || snap.pos <= 0) return;
         purge_expired();
@@ -484,6 +499,7 @@ struct PrefixCache {
             const size_t sz = snap.bytes();
             if (sz > budget_bytes) return;
             evict_to_budget(sz);
+            if (!pin && used_bytes + sz > budget_bytes) return;
             Entry e;
             e.pos = snap.pos;
             e.tokens = snap.tokens;
@@ -516,6 +532,7 @@ struct PrefixCache {
         const size_t delta_bytes = snap_file_sz + new_blk_bytes;
         if (delta_bytes > budget_bytes) return;
         evict_to_budget(delta_bytes);
+        if (!pin && used_bytes + delta_bytes > budget_bytes) return;
 
         // Write ONLY blocks not already present on SSD (reusing identical prefix blocks with zero writes!)
         std::vector<uint8_t> blk_buf;
@@ -656,6 +673,7 @@ int main(int argc, char** argv) {
         std::string cmd;
         in >> cmd;
         if (cmd == "Q") break;
+        if (cmd == "C") continue;   // late cancel after D already emitted: harmless no-op
         if (cmd == "P") {
             int nh = 0;
             in >> nh;
@@ -781,12 +799,15 @@ int main(int argc, char** argv) {
                         live_vis_hashes.clear();
                         cache.total_hits += 1;
                         cache.total_reused_tokens += (uint64_t)host_pos;
-                    } else if (gpu_ok) {
-                        m.restore(0);
-                        live_vis_hashes = snap_vis_hashes;
                     } else {
-                        m.reset();
-                        live_vis_hashes.clear();
+                        cache.drop_entry(host_hit);
+                        if (gpu_ok) {
+                            m.restore(0);
+                            live_vis_hashes = snap_vis_hashes;
+                        } else {
+                            m.reset();
+                            live_vis_hashes.clear();
+                        }
                     }
                 } else if (gpu_ok) {
                     m.restore(0);
@@ -843,18 +864,37 @@ int main(int argc, char** argv) {
             }
             printf("R %d %d %.1f\n", reused, n_prompt - reused, ms_since(t0));
             fflush(stdout);
+            auto poll_cancel = []() -> bool {
+                if (std::cin.rdbuf()->in_avail() <= 0) {
+                    struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
+                    if (poll(&pfd, 1, 0) <= 0) return false;
+                    if ((pfd.revents & (POLLHUP | POLLERR)) && !(pfd.revents & POLLIN)) return true;
+                    if (!(pfd.revents & POLLIN)) return false;
+                }
+                const int ch = std::cin.peek();
+                if (ch == std::char_traits<char>::eof()) return true;
+                if (ch == 'C') {
+                    std::string dummy;
+                    std::getline(std::cin, dummy);
+                    return true;
+                }
+                return false;
+            };
             scoria::GenStats st;
             int last_tok = -1;
+            bool cancelled = false;
             gen.generate(first, max_new, opt.max_ctx, S, stop, [&](const int* t, int n) {
                 printf("T");
                 for (int i = 0; i < n; ++i) printf(" %d", t[i]);
                 if (n) last_tok = t[n - 1];
                 printf("\n");
                 fflush(stdout);
+                if (poll_cancel()) { cancelled = true; return false; }
                 return true;
             }, st);
             const bool stopped = st.n_gen > 0 && std::find(stop.begin(), stop.end(), last_tok) != stop.end();
-            printf("D %s %d %.1f %d %d %d\n", stopped ? "stop" : "length", st.n_gen, st.decode_ms, st.rounds, st.drafted, st.accepted);
+            const char* reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
+            printf("D %s %d %.1f %d %d %d\n", reason, st.n_gen, st.decode_ms, st.rounds, st.drafted, st.accepted);
             fflush(stdout);
             if (getenv("SCORIA_VERBOSE"))
                 fprintf(stderr, "spec: verify %.1f commit %.1f catch-up %.1f chain %.1f ms over %d rounds\n", st.t_verify,
