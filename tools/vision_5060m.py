@@ -204,3 +204,59 @@ class VisionEncoder5060M:
         if getattr(self, "ctx", None):
             self.lib.scoria_vision_destroy(self.ctx)
             self.ctx = None
+
+
+class VisionEncoderCPU:
+    """Pure-CPU PyTorch/transformers fallback for Qwen4-35B-A3B vision (zero XTX VRAM, no CUDA required).
+
+    Lazy-loads only `model.visual.*` from the HF checkpoint safetensors shards on first image encode.
+    """
+
+    def __init__(self, model_dir: str):
+        self.model_dir = model_dir
+        self.model = None
+
+    def _ensure_loaded(self):
+        if self.model is not None:
+            return
+        from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeVisionConfig
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
+        t0 = time.time()
+        cfg = json.load(open(os.path.join(self.model_dir, "config.json")))["vision_config"]
+        vcfg = Qwen4MoeVisionConfig(**cfg)
+        vcfg._attn_implementation = "sdpa"
+        model = Qwen4MoeVisionModel(vcfg).to(dtype=torch.bfloat16)
+        idx = json.load(open(os.path.join(self.model_dir, "model.safetensors.index.json")))["weight_map"]
+        by_shard = {}
+        for k, shard in idx.items():
+            if k.startswith("model.visual."):
+                by_shard.setdefault(shard, []).append(k)
+        sd = {}
+        for shard, keys in by_shard.items():
+            with safe_open(os.path.join(self.model_dir, shard), framework="pt", device="cpu") as f:
+                for k in keys:
+                    sd[k[len("model.visual."):]] = f.get_tensor(k).to(torch.bfloat16)
+        model.load_state_dict(sd, strict=True)
+        model.eval()
+        self.model = model
+        print(f"CPU vision encoder (BF16) loaded in {time.time() - t0:.2f}s", flush=True)
+
+    def encode_images(self, pil_images, min_pixels: int = 65536, max_pixels: int = 1048576):
+        self._ensure_loaded()
+        patches_list, grids = [], []
+        for img in pil_images:
+            p, g = image_to_patches(img, min_pixels=min_pixels, max_pixels=max_pixels)
+            patches_list.append(p)
+            grids.append(g)
+        pixels = torch.from_numpy(np.concatenate(patches_list, axis=0)).to(torch.bfloat16)
+        grid_t = torch.tensor(grids, dtype=torch.long)
+        with torch.inference_mode():
+            out = self.model(pixels, grid_thw=grid_t)
+            emb = out.pooler_output if hasattr(out, "pooler_output") else out[0]
+        return np.ascontiguousarray(emb.float().cpu().numpy(), dtype=np.float32), grids
+
+    def trim_scratch(self):
+        pass
+
+    def close(self):
+        self.model = None

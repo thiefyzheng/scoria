@@ -40,9 +40,11 @@ ap.add_argument("--idle-unload", type=int, default=0,
 ap.add_argument("--lazy-load", action="store_true",
                 help="start HTTP server immediately without loading weights until the first request or POST /load")
 ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
-                help="enable 5060M vision encoder if libscoria_vision.so is present")
+                help="enable vision encoder (default: on, CPU offload; use --vision-device cuda for opt-in 5060M)")
+ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda"],
+                help="vision encoder device: cpu (default, XTX-only systems) or cuda (opt-in RTX 5060M)")
 ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
-                help="5060M vision encoder precision")
+                help="CUDA vision encoder precision (when --vision-device cuda)")
 ap.add_argument("--vision-lib", default="",
                 help="path to libscoria_vision.so (default: next to --engine-bin)")
 ap.add_argument("--vision-swap", type=int, default=0,
@@ -273,20 +275,28 @@ class Engine:
 ENGINE = Engine()
 VISION = None
 VISION_LIB = ""
-VISION_SWAP = A.vision_swap
+VISION_SWAP = A.vision_swap if A.vision_device == "cuda" else 0
 if A.vision:
-    vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
-    if os.path.exists(vlib):
-        VISION_LIB = vlib
-        sys.path.insert(0, HERE)
-        from vision_5060m import VisionEncoder5060M, compute_mrope_3d
-        if VISION_SWAP <= 0:
-            try:
-                VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
-            except Exception as e:
-                print(f"5060M vision encoder unavailable ({e}); running text-only", file=sys.stderr, flush=True)
+    sys.path.insert(0, HERE)
+    from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+    if A.vision_device == "cuda":
+        vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
+        if os.path.exists(vlib):
+            VISION_LIB = vlib
+            if VISION_SWAP <= 0:
+                try:
+                    VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
+                except Exception as e:
+                    print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
+                    VISION = VisionEncoderCPU(A.model_dir)
+            else:
+                print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
         else:
-            print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
+            print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
+            VISION = VisionEncoderCPU(A.model_dir)
+    else:
+        VISION = VisionEncoderCPU(A.model_dir)
+        print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
 
 
 def load_pil_image(url: str):

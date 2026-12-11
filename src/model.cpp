@@ -5,7 +5,24 @@
 #include <atomic>
 #include <thread>
 #include "model.h"
+#ifdef SCORIA_CUDA
 #include "cuda_stage.h"
+#else
+namespace scoria {
+class CudaStage {
+public:
+    int split_layer() const { return 0; }
+    void reset() {}
+    void suspend_for_vision(int) {}
+    void resume_after_vision() {}
+    void wait_slot_free(int) {}
+    void submit_chunk(int, const uint16_t*, int, int, const int*, int) {}
+    void finish_and_get_last_res(float*) {}
+    void export_gdn_state(int, float*, float*) {}
+    void export_qsa_cache(int, int, uint16_t*, uint16_t*, uint16_t*, float*) {}
+};
+}  // namespace scoria
+#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -507,6 +524,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* env_nl = getenv("SCORIA_5060M_LAYERS")) {
         int nl = atoi(env_nl);
         if (nl > 0 && nl < n_layers_) {
+#ifdef SCORIA_CUDA
             int cmax = 32768;
             if (const char* em = getenv("SCORIA_5060M_MAX_CTX")) {
                 int v = atoi(em);
@@ -514,6 +532,9 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             }
             cuda_max_ctx_ = std::min(opt_.max_ctx, cmax);
             cuda_ = std::make_unique<CudaStage>(pack_, n_layers_ - nl, n_layers_, layer_types_, cuda_max_ctx_, PMAX);
+#else
+            fprintf(stderr, "warning: SCORIA_5060M_LAYERS=%d ignored (built without -DSCORIA_CUDA=ON); running XTX-only\n", nl);
+#endif
         }
     }
 }

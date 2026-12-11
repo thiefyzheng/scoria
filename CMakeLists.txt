@@ -8,14 +8,38 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+option(SCORIA_CUDA "Enable optional CUDA (RTX 5060M) prefill offload and vision library" OFF)
+
 find_package(hip REQUIRED)
 
-add_library(scoria_core STATIC src/pack.cpp src/model.cpp src/cuda_stage.cpp)
+set(SCORIA_CORE_SRCS src/pack.cpp src/model.cpp)
+if(SCORIA_CUDA)
+  list(APPEND SCORIA_CORE_SRCS src/cuda_stage.cpp)
+endif()
+
+add_library(scoria_core STATIC ${SCORIA_CORE_SRCS})
 set_target_properties(scoria_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(src/pack.cpp src/model.cpp PROPERTIES LANGUAGE HIP)
 set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS -munsafe-fp-atomics)
-target_include_directories(scoria_core PUBLIC src third_party /usr/local/cuda/include)
-target_link_libraries(scoria_core PUBLIC hip::host /usr/local/cuda/lib64/libcudart.so /usr/local/cuda/lib64/libcublasLt.so /usr/local/cuda/lib64/libnvrtc.so cuda)
+target_include_directories(scoria_core PUBLIC src third_party)
+target_link_libraries(scoria_core PUBLIC hip::host)
+if(SCORIA_CUDA)
+  set(SCORIA_CUDA_ROOT "/usr/local/cuda" CACHE PATH "CUDA toolkit root")
+  target_compile_definitions(scoria_core PUBLIC SCORIA_CUDA=1)
+  target_include_directories(scoria_core PUBLIC ${SCORIA_CUDA_ROOT}/include)
+  target_link_libraries(scoria_core PUBLIC
+    ${SCORIA_CUDA_ROOT}/lib64/libcudart.so
+    ${SCORIA_CUDA_ROOT}/lib64/libcublasLt.so
+    ${SCORIA_CUDA_ROOT}/lib64/libnvrtc.so
+    cuda)
+  add_library(scoria_vision SHARED src/vision_5060m.cpp)
+  target_include_directories(scoria_vision PRIVATE ${SCORIA_CUDA_ROOT}/include)
+  target_link_libraries(scoria_vision PRIVATE
+    ${SCORIA_CUDA_ROOT}/lib64/libcudart.so
+    ${SCORIA_CUDA_ROOT}/lib64/libcublasLt.so
+    ${SCORIA_CUDA_ROOT}/lib64/libnvrtc.so
+    cuda)
+endif()
 
 add_executable(scoria-info src/scoria_info.cpp)
 set_source_files_properties(src/scoria_info.cpp PROPERTIES LANGUAGE HIP)

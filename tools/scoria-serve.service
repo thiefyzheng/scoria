@@ -7,7 +7,7 @@ Type=simple
 WorkingDirectory=%h/qwen4/scoria
 Environment="SCORIA_5060M_LAYERS=10"
 Environment="SCORIA_5060M_MAX_CTX=32768"
-ExecStart=%h/qwen4/venv-conv/bin/python tools/serve.py %h/qwen4/packs/qwen4-35b-a3b-g5u5d5-i8g64.scoria --engine-bin build/scoria-serve --profile q5-stream --ctx 262144 --kv 8 --kv-cache-g 4096 --port 8090 --vision --vision-mode bf16 --cache-dir %h/qwen4/kvcache --cache-mb 32768 --cache-ttl 86400 --engine-args="--mtp 3 --draft-vocab %h/qwen4/ref/basalt/data/draft-vocab/qwen4-mtp.txt"
+ExecStart=%h/qwen4/venv-conv/bin/python tools/serve.py %h/qwen4/packs/qwen4-35b-a3b-g5u5d5-i8g64.scoria --engine-bin build/scoria-serve --profile q5-stream --ctx 262144 --kv 8 --kv-cache-g 4096 --port 8090 --vision --vision-device cuda --vision-mode bf16 --cache-dir %h/qwen4/kvcache --cache-mb 32768 --cache-ttl 86400 --engine-args="--mtp 3 --draft-vocab %h/qwen4/ref/basalt/data/draft-vocab/qwen4-mtp.txt"
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
