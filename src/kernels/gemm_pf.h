@@ -62,6 +62,9 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
     const int gn = n0 + b_row;
     const bool n_ok = gn < N;
 
+    using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
+
     for (int kg = 0; kg < k_groups; ++kg) {
         const int k0 = kg << 6;
         if (m_ok) {
@@ -69,9 +72,14 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
-                st_f16x8(&As[a_row][a_col + q * 8],
-                         f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                               (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
+                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                uint4 pk;
+                __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+                __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+                *reinterpret_cast<uint4*>(&As[a_row][a_col + q * 8]) = pk;
             }
         } else {
             const f16x8 z = {};
@@ -80,19 +88,29 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
         }
 
         if (n_ok) {
-            const float sc = __half2float(S[(size_t)gn * k_groups + kg]);
-            const int4 wv = *reinterpret_cast<const int4*>(W + (size_t)gn * K + k0 + b_col);
-            const int w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
-            st_f16x8(&Bs[b_row][b_col],
-                     f16x8{(_Float16)((float)(int8_t)(w0) * sc), (_Float16)((float)(int8_t)(w0 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w0 >> 16) * sc), (_Float16)((float)(int8_t)(w0 >> 24) * sc),
-                           (_Float16)((float)(int8_t)(w1) * sc), (_Float16)((float)(int8_t)(w1 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w1 >> 16) * sc), (_Float16)((float)(int8_t)(w1 >> 24) * sc)});
-            st_f16x8(&Bs[b_row][b_col + 8],
-                     f16x8{(_Float16)((float)(int8_t)(w2) * sc), (_Float16)((float)(int8_t)(w2 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w2 >> 16) * sc), (_Float16)((float)(int8_t)(w2 >> 24) * sc),
-                           (_Float16)((float)(int8_t)(w3) * sc), (_Float16)((float)(int8_t)(w3 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w3 >> 16) * sc), (_Float16)((float)(int8_t)(w3 >> 24) * sc)});
+            const _Float16 sch = *reinterpret_cast<const _Float16*>(&S[(size_t)gn * k_groups + kg]);
+            const f16x2 sc2 = {sch, sch};
+            const uint4 wv = *reinterpret_cast<const uint4*>(W + (size_t)gn * K + k0 + b_col);
+            auto deq4 = [&](uint32_t u, _Float16* dst) {
+                // Flip sign bit of each int8 byte -> unsigned [0..255] = val + 128; pack into fp16 [1024..1279], sub 1152.
+                const uint32_t ux = u ^ 0x80808080u;
+                const uint32_t b0 = (ux & 0xffu) | ((ux & 0xff00u) << 8) | 0x64006400u;
+                const uint32_t b1 = ((ux >> 16) & 0xffu) | ((ux >> 8) & 0x00ff0000u) | 0x64006400u;
+                f16x2 p0, p1;
+                __builtin_memcpy(&p0, &b0, 4);
+                __builtin_memcpy(&p1, &b1, 4);
+                p0 = (p0 - off128) * sc2;
+                p1 = (p1 - off128) * sc2;
+                *reinterpret_cast<f16x2*>(dst) = p0;
+                *reinterpret_cast<f16x2*>(dst + 2) = p1;
+            };
+            f16x8 r0, r1;
+            deq4(wv.x, reinterpret_cast<_Float16*>(&r0));
+            deq4(wv.y, reinterpret_cast<_Float16*>(&r0) + 4);
+            deq4(wv.z, reinterpret_cast<_Float16*>(&r1));
+            deq4(wv.w, reinterpret_cast<_Float16*>(&r1) + 4);
+            st_f16x8(&Bs[b_row][b_col], r0);
+            st_f16x8(&Bs[b_row][b_col + 8], r1);
         } else {
             st_f16x8(&Bs[b_row][b_col], f16x8{});
             st_f16x8(&Bs[b_row][b_col + 8], f16x8{});
@@ -165,6 +183,9 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     const int b_n = (tid & 1) << 4;      // 0 or 16
     const int gn0 = n0 + b_n;
 
+    using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
+
     for (int kg = 0; kg < k_groups; ++kg) {
         const int k0 = kg << 6;
         if (m_ok) {
@@ -172,9 +193,14 @@ __global__ void __launch_bounds__(128) hc_down_pf(
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
-                st_f16x8(&As[a_row][a_col + q * 8],
-                         f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                               (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
+                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                uint4 pk;
+                __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+                __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+                *reinterpret_cast<uint4*>(&As[a_row][a_col + q * 8]) = pk;
             }
         } else {
             const f16x8 z = {};
@@ -182,16 +208,22 @@ __global__ void __launch_bounds__(128) hc_down_pf(
             for (int q = 0; q < 4; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
         }
         if (gn0 + 15 < Np) {
-            const int4 wv = *reinterpret_cast<const int4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
-            const int words[4] = {wv.x, wv.y, wv.z, wv.w};
-            const __half* sp = St + (size_t)kg * Np + gn0;
+            const uint4 wv = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
+            const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+            const f16x2* sp2 = reinterpret_cast<const f16x2*>(St + (size_t)kg * Np + gn0);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                const int w = words[q];
-                Bs[b_n + q * 4 + 0][b_k] = (_Float16)((float)(int8_t)(w) * __half2float(sp[q * 4 + 0]));
-                Bs[b_n + q * 4 + 1][b_k] = (_Float16)((float)(int8_t)(w >> 8) * __half2float(sp[q * 4 + 1]));
-                Bs[b_n + q * 4 + 2][b_k] = (_Float16)((float)(int8_t)(w >> 16) * __half2float(sp[q * 4 + 2]));
-                Bs[b_n + q * 4 + 3][b_k] = (_Float16)((float)(int8_t)(w >> 24) * __half2float(sp[q * 4 + 3]));
+                const uint32_t ux = words[q] ^ 0x80808080u;
+                const uint32_t b0 = (ux & 0xffu) | ((ux & 0xff00u) << 8) | 0x64006400u;
+                const uint32_t b1 = ((ux >> 16) & 0xffu) | ((ux >> 8) & 0x00ff0000u) | 0x64006400u;
+                f16x2 p0, p1;
+                __builtin_memcpy(&p0, &b0, 4); __builtin_memcpy(&p1, &b1, 4);
+                p0 = (p0 - off128) * sp2[2 * q];
+                p1 = (p1 - off128) * sp2[2 * q + 1];
+                Bs[b_n + q * 4 + 0][b_k] = p0[0];
+                Bs[b_n + q * 4 + 1][b_k] = p0[1];
+                Bs[b_n + q * 4 + 2][b_k] = p1[0];
+                Bs[b_n + q * 4 + 3][b_k] = p1[1];
             }
         } else {
             for (int j = 0; j < 16; ++j) {
@@ -266,8 +298,10 @@ __global__ void __launch_bounds__(256) hc_up_mix_pf(
     const int cn0 = n0 + wn + lc;
     const int cn1 = cn0 + 16;
 
-    // Outer loop over K-groups (4 groups of 64) vs streams:
-    // Better: outer loop over streams s = 0..3 so gate_s is complete in registers before sigmoid!
+    using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
+
+    // Outer loop over streams s = 0..3 so gate_s is complete in registers before sigmoid.
     for (int s = 0; s < 4; ++s) {
         f32x8 g00 = {}, g01 = {}, g10 = {}, g11 = {};
         const int gn = s * NE + n0 + b_row;
@@ -278,28 +312,41 @@ __global__ void __launch_bounds__(256) hc_up_mix_pf(
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
-                    st_f16x8(&As[a_row][a_col + q * 8],
-                             f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                                   (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
+                    const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                    const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                    const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                    const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                    uint4 pk;
+                    __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+                    __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+                    *reinterpret_cast<uint4*>(&As[a_row][a_col + q * 8]) = pk;
                 }
             } else {
                 const f16x8 z = {};
 #pragma unroll
                 for (int q = 0; q < 4; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
             }
-            const float sc = __half2float(Su[(size_t)gn * 4 + kg]);
-            const int4 wv = *reinterpret_cast<const int4*>(Wu + (size_t)gn * K + k0 + b_col);
-            const int w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
-            st_f16x8(&Bs[b_row][b_col],
-                     f16x8{(_Float16)((float)(int8_t)(w0) * sc), (_Float16)((float)(int8_t)(w0 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w0 >> 16) * sc), (_Float16)((float)(int8_t)(w0 >> 24) * sc),
-                           (_Float16)((float)(int8_t)(w1) * sc), (_Float16)((float)(int8_t)(w1 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w1 >> 16) * sc), (_Float16)((float)(int8_t)(w1 >> 24) * sc)});
-            st_f16x8(&Bs[b_row][b_col + 8],
-                     f16x8{(_Float16)((float)(int8_t)(w2) * sc), (_Float16)((float)(int8_t)(w2 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w2 >> 16) * sc), (_Float16)((float)(int8_t)(w2 >> 24) * sc),
-                           (_Float16)((float)(int8_t)(w3) * sc), (_Float16)((float)(int8_t)(w3 >> 8) * sc),
-                           (_Float16)((float)(int8_t)(w3 >> 16) * sc), (_Float16)((float)(int8_t)(w3 >> 24) * sc)});
+            const _Float16 sch = *reinterpret_cast<const _Float16*>(&Su[(size_t)gn * 4 + kg]);
+            const f16x2 sc2 = {sch, sch};
+            const uint4 wv = *reinterpret_cast<const uint4*>(Wu + (size_t)gn * K + k0 + b_col);
+            auto deq4 = [&](uint32_t u, _Float16* dst) {
+                const uint32_t ux = u ^ 0x80808080u;
+                const uint32_t b0 = (ux & 0xffu) | ((ux & 0xff00u) << 8) | 0x64006400u;
+                const uint32_t b1 = ((ux >> 16) & 0xffu) | ((ux >> 8) & 0x00ff0000u) | 0x64006400u;
+                f16x2 p0, p1;
+                __builtin_memcpy(&p0, &b0, 4); __builtin_memcpy(&p1, &b1, 4);
+                p0 = (p0 - off128) * sc2;
+                p1 = (p1 - off128) * sc2;
+                *reinterpret_cast<f16x2*>(dst) = p0;
+                *reinterpret_cast<f16x2*>(dst + 2) = p1;
+            };
+            f16x8 r0, r1;
+            deq4(wv.x, reinterpret_cast<_Float16*>(&r0));
+            deq4(wv.y, reinterpret_cast<_Float16*>(&r0) + 4);
+            deq4(wv.z, reinterpret_cast<_Float16*>(&r1));
+            deq4(wv.w, reinterpret_cast<_Float16*>(&r1) + 4);
+            st_f16x8(&Bs[b_row][b_col], r0);
+            st_f16x8(&Bs[b_row][b_col + 8], r1);
             __syncthreads();
 
 #pragma unroll

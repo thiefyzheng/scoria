@@ -89,9 +89,8 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
             f16x2 p[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint32_t lo = (u >> (8 * k)) & 0x0fu;
-                const uint32_t hi = (u >> (8 * k + 4)) & 0x0fu;
-                const uint32_t b = lo | (hi << 16) | 0x64006400u;
+                const uint32_t uk = u >> (8 * k);
+                const uint32_t b = (uk & 0x0fu) | ((uk & 0xf0u) << 12) | 0x64006400u;
                 f16x2 q;
                 __builtin_memcpy(&q, &b, 4);
                 p[k] = (q - off) * sc2;
@@ -110,9 +109,10 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
             f16x2 p[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint32_t lo = ((u >> (8 * k)) & 0x0fu) | (((h8 >> (2 * k)) & 1u) << 4);
-                const uint32_t hi = ((u >> (8 * k + 4)) & 0x0fu) | (((h8 >> (2 * k + 1)) & 1u) << 4);
-                const uint32_t b = lo | (hi << 16) | 0x64006400u;
+                const uint32_t uk = u >> (8 * k);
+                const uint32_t hk = h8 >> (2 * k);
+                const uint32_t b = (uk & 0x0fu) | ((hk & 1u) << 4) |
+                                   ((uk & 0xf0u) << 12) | ((hk & 2u) << 19) | 0x64006400u;
                 f16x2 q;
                 __builtin_memcpy(&q, &b, 4);
                 p[k] = (q - off) * sc2;
@@ -234,9 +234,14 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
         if (tok0 >= 0) {
             const float4* xp = reinterpret_cast<const float4*>(X + (size_t)tok0 * xs + k0 + a_col);
             const float4 v0 = xp[0], v1 = xp[1];
-            st_f16x8(&As[a_row0][a_col],
-                     f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                           (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
+            const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+            const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+            const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+            const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+            uint4 pk;
+            __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+            __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+            *reinterpret_cast<uint4*>(&As[a_row0][a_col]) = pk;
         } else {
             st_f16x8(&As[a_row0][a_col], f16x8{});
         }
@@ -244,9 +249,14 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
             if (tok1 >= 0) {
                 const float4* xp = reinterpret_cast<const float4*>(X + (size_t)tok1 * xs + k0 + a_col);
                 const float4 v0 = xp[0], v1 = xp[1];
-                st_f16x8(&As[a_row0 + 32][a_col],
-                         f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                               (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
+                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                uint4 pk;
+                __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+                __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+                *reinterpret_cast<uint4*>(&As[a_row0 + 32][a_col]) = pk;
             } else {
                 st_f16x8(&As[a_row0 + 32][a_col], f16x8{});
             }

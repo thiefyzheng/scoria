@@ -84,14 +84,9 @@ public:
                 const bool hit_cp = (cpi < checkpoints.size() && checkpoints[cpi] < n && p + M >= checkpoints[cpi]);
                 if (hit_cp) M = checkpoints[cpi] - p;
                 const bool is_last = (p + M == n);
-                argmax = m_.prefill_chunk(prompt.data() + p, M, p, is_last);
+                argmax = m_.prefill_chunk(prompt.data() + p, M, p, is_last, n);
                 const int pairs = std::min(M, n - 1 - p);
-                if (kmax_ && pairs > 0) {
-                    for (int r = 0; r < pairs; r += Model::MMAX) {
-                        const int sub = std::min((int)Model::MMAX, pairs - r);
-                        m_.mtp_prefill_from_pf(r, prompt.data() + p + r + 1, sub, p + r + 1);
-                    }
-                }
+                if (kmax_ && pairs > 0) m_.mtp_prefill_chunk(0, prompt.data() + p + 1, pairs, p + 1);
                 p += M;
                 if (hit_cp) {
                     if (on_checkpoint) on_checkpoint(p);

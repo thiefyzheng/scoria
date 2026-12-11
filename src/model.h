@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,10 +16,14 @@
 
 namespace scoria {
 
+class CudaStage;
+
 struct ModelOptions {
     int max_ctx = 8192;
     int kv_bits = 0;   // QSA K/V cache: 16 (fp16), 8 (int8, fp16 scale per 32 dims) or 0 = auto (fp16 when it fits
                        // in free VRAM after the weights, else int8). env SCORIA_KV overrides
+    int kv_stream = -1;        // -1 = auto (enabled for max_ctx > 131072), 0 = off, 1 = force on. env SCORIA_KV_STREAM overrides
+    int kv_cache_g = 0;        // GPU hot-group cache per QSA layer (power of 2 >= 512; 0 = default 8192). env SCORIA_KV_CACHE_G overrides
     bool mtp = false;          // load the MTP layer and a draft head (speculative decoding)
     int spec_max = 0;          // largest verify window (1 + drafts) that keeps per-token states, <= MMAX
     std::string draft_vocab;   // MTP draft vocabulary file (Basalt format); empty = whole head
@@ -26,8 +31,32 @@ struct ModelOptions {
                                // (decode looks up 16 random table rows per token; a page fault there costs ms)
 };
 
+// Apply a named quality/VRAM profile to ModelOptions. Returns false if the profile name is unknown.
+// Profiles set defaults only for fields not explicitly overridden by the caller:
+//   "q5-stream" : all-q5g64 (5.25 bpw) + FP16 KV streaming (<=512K, int8 above) + 8192-group (32K) GPU cache; default 256K ctx
+//   "q5k-max"   : Q5_K experts (5.50 bpw) + INT8 KV streaming + 4096-group (16K) GPU cache; default 256K ctx
+inline bool apply_profile(const std::string& name, ModelOptions& opt,
+                          bool ctx_set = false, bool kv_set = false, bool cache_g_set = false) {
+    if (name == "q5-stream") {
+        if (!ctx_set) opt.max_ctx = 262144;
+        opt.kv_stream = 1;
+        if (!kv_set) opt.kv_bits = (opt.max_ctx > 524288) ? 8 : 16;
+        if (!cache_g_set) opt.kv_cache_g = 8192;
+        return true;
+    }
+    if (name == "q5k-max") {
+        if (!ctx_set) opt.max_ctx = 262144;
+        opt.kv_stream = 1;
+        if (!kv_set) opt.kv_bits = 8;
+        if (!cache_g_set) opt.kv_cache_g = 4096;
+        return true;
+    }
+    return false;
+}
+
 struct HostSnapshot {
     int pos = 0;
+    int rope_delta = 0;
     bool kv8 = false;
     bool has_mtp = false;
     std::vector<int> tokens;
@@ -64,6 +93,13 @@ public:
     // Full host-RAM checkpoint (recurrent state + QSA/MTP KV caches for [0..pos)). Zero VRAM cost.
     HostSnapshot save_host() const;
     void restore_host(const HostSnapshot& snap);
+    // Vision input hooks: override embed_tokens for IMAGE_TOKEN_ID (248056) and supply 3D mRoPE positions.
+    static constexpr int IMAGE_TOKEN_ID = 248056;
+    void set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta);
+    void clear_vision_input();
+    // 5060M prefill offload dynamic-swap controls (no-op if SCORIA_5060M_LAYERS is not set)
+    void suspend_5060m(int k = 3);
+    void resume_5060m();
     void seek(int pos);   // timing only: jump ahead, filling the attention caches with pseudo-random values
     void print_profile() const;   // SCORIA_PROFILE=1: per-stage GPU time from events captured into the graph
     // Run M (1..MMAX) tokens at positions pos0 .. pos0+M-1 in one step (weights read once for all M). Writes the
@@ -76,9 +112,13 @@ public:
     // Copies the last token's residual into b_.res[0] (for MTP). If want_logits, computes lm_head on the last token
     // into logits_d_ (readable via logits() / topk(false, 1, ...)) and returns its argmax; else returns -1.
     int prefill_max();
-    int prefill_chunk(const int* tokens, int n, int pos0, bool want_logits = true);
+    int prefill_chunk(const int* tokens, int n, int pos0, bool want_logits = true, int prompt_len = 0);
     // Feed M (1..MMAX) pairs (pf_.res[row0..row0+M-1], tokens[0..M-1]) into MTP at positions pos0..pos0+M-1.
     int mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0);
+    // Chunked MTP KV-cache prefill for n (1..prefill_max()) pairs (pf_.res[row0..row0+n-1], tokens[0..n-1])
+    // at MTP positions pos0..pos0+n-1. Populates mtp_->qc (K, V, Ik, tail) using WMMA GEMMs without syncing;
+    // skips unused QSA attention, MoE, and draft head. Overwrites pf_->res (caller must have finished reading it).
+    void mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0);
     // Speculative verify: step_batch that also keeps every token's recurrent state (M <= spec_max); commit(a) then
     // keeps tokens 0..a of the window (state and history), dropping the rest.
     void step_verify(const int* tokens, int M, int pos0, int* out);
@@ -152,6 +192,11 @@ private:
     __half* fin_scales_ = nullptr;
     float *emb_pin_ = nullptr, *ple_pin_ = nullptr, *ple_dev_ = nullptr;   // pinned host staging, read by the graph's first copies
     int *pos_pin_ = nullptr, *out_pin_ = nullptr, *pos_d_ = nullptr;
+    int rope_delta_ = 0;
+    int* rope_delta_d_ = nullptr;
+    std::vector<float> vis_embeds_;
+    std::vector<int> vis_pos3_;
+    int vis_cursor_ = 0;
     bool use_graph_ = true;
     hipGraphExec_t graph_[2] = {nullptr, nullptr};
     bool has_ple_ = false;
@@ -189,6 +234,9 @@ private:
         int *pos_pin, *out_pin;
     } b_{}, mb_{};
     PrefillBuf* pf_ = nullptr;
+    std::unique_ptr<CudaStage> cuda_;
+    int cuda_max_ctx_ = 32768;
+    bool cuda_pipe_active_ = false;
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;

@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Live stats dashboard for a running scoria server.
+
+Aggregates three sources into one JSON feed the browser polls every few seconds:
+  * the request log written by serve.py  (per-request timings, decode speed, cache reuse, MTP acceptance)
+  * the server's /cache endpoint         (prefix-cache residency right now)
+  * rocm-smi                             (GPU utilisation, VRAM, temps, power, clocks, fan)
+
+Self-contained: standard library only, no build step, no CDN. The page is one HTML file with
+inline SVG charts. Degrades gracefully: server offline -> log + GPU still render; log missing ->
+live cards still; no rocm-smi -> sysfs fallback.
+
+usage: dashboard.py [--port 8095] [--host 127.0.0.1] [--backend http://127.0.0.1:8090] [--log FILE]
+"""
+import argparse, glob, json, os, re, subprocess, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)                                    # .../scoria
+WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(ROOT))  # repo parent (models, refout, ...)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--port", type=int, default=8095)
+ap.add_argument("--host", default="127.0.0.1")
+ap.add_argument("--backend", default="http://127.0.0.1:8090", help="base URL of the serve.py server")
+ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"), help="serve.py request log (JSONL)")
+ap.add_argument("--gpu-ttl", type=int, default=3, help="min seconds between rocm-smi calls")
+ap.add_argument("--no-gpu", action="store_true", help="do not probe the GPU")
+A = ap.parse_args()
+BE = A.backend.rstrip("/")
+
+
+# --------------------------------------------------------------------------- request log
+class LogStore:
+    """Append-only reader: parses each new line once, keeps only light fields (drops text/ids/gen)."""
+    KEEP = ("t", "prompt", "reused", "prefilled", "prefill_ms", "reason", "n_gen",
+            "decode_ms", "steps", "drafted", "accepted", "tok_s", "wall_s",
+            "temp", "top_p", "top_k", "effort", "tool_calls")
+
+    def __init__(self, path, cap=20000):
+        self.path, self.cap = path, cap
+        self.recs, self.off, self.buf, self.loaded = [], 0, b"", False
+        self.lock = threading.Lock()
+
+    def refresh(self):
+        with self.lock:
+            try:
+                size = os.path.getsize(self.path)
+            except FileNotFoundError:
+                self.recs, self.off, self.buf, self.load = [], 0, b"", False
+                return
+            if size < self.off:                        # truncated / rotated -> reload
+                self.off, self.buf, self.recs = 0, b"", []
+            if size == self.off and self.load:         # nothing new
+                return
+            with open(self.path, "rb") as f:
+                f.seek(self.off)
+                self.buf += f.read()
+                self.off = f.tell()
+            parts = self.buf.split(b"\n")
+            self.buf = parts.pop()                     # trailing partial line stays buffered
+            for ln in parts:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    r = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(r, dict):
+                    continue
+                d = {k: r[k] for k in self.KEEP if k in r}
+                ph = r.get("phases") or {}
+                d["think"], d["content"], d["tool"] = ph.get("think", 0), ph.get("content", 0), ph.get("tool", 0)
+                self.recs.append(d)
+            self.load = True
+            if len(self.recs) > self.cap:
+                self.recs = self.recs[-self.cap:]
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.recs)
+
+
+LOG = LogStore(A.log)
+
+
+# --------------------------------------------------------------------------- GPU
+_num_re = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _num(x):
+    m = _num_re.search(str(x)) if x is not None else None
+    return float(m.group()) if m else None
+
+
+def _vram_bytes():
+    """(used, total) bytes from the largest sysfs VRAM entry (the dGPU)."""
+    best = None
+    for tot_p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+        try:
+            total = int(open(tot_p).read().strip())
+            if total <= 0:
+                continue
+            used = int(open(tot_p.replace("mem_info_vram_total", "mem_info_vram_used")).read().strip())
+        except Exception:
+            continue
+        if best is None or total > best[1]:
+            best = (used, total)
+    return best
+
+
+def _gpu_sysfs():
+    out = {"available": True, "source": "sysfs", "name": "AMD GPU"}
+    vt = _vram_bytes()
+    if vt:
+        used, total = vt
+        out.update(vram_used_gb=round(used / 2**30, 2), vram_total_gb=round(total / 2**30, 2),
+                   vram_pct=round(100 * used / total, 1))
+    for p in sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")):
+        try:
+            out["use"] = _num(open(p).read())
+            break
+        except Exception:
+            pass
+    return out
+
+
+def _gpu_rocm():
+    flags = ["--showuse", "--showmemuse", "--showtemp", "--showpower",
+             "--showclocks", "--showfan", "--showproductname", "--json"]
+    r = subprocess.run(["rocm-smi"] + flags, capture_output=True, text=True, timeout=5)
+    d = json.loads(r.stdout)
+    card = next((v for k, v in d.items() if k.startswith("card")), None)
+    if card is None:
+        raise RuntimeError("no card in rocm-smi output")
+    out = {"available": True, "source": "rocm-smi"}
+    g = lambda *keys: next((_num(card[k]) for k in keys if k in card), None)
+    out["name"] = str(card.get("Card Series") or card.get("Card Model") or "AMD GPU").strip()
+    out["use"] = g("GPU use (%)")
+    out["vram_pct"] = g("GPU Memory Allocated (VRAM%)")
+    out["mem_activity"] = g("GPU Memory Read/Write Activity (%)")
+    out["temp_edge"] = g("Temperature (Sensor edge) (C)")
+    out["temp_junction"] = g("Temperature (Sensor junction) (C)")
+    out["temp_mem"] = g("Temperature (Sensor memory) (C)")
+    out["power_w"] = g("Average Graphics Package Power (W)")
+    out["fan_pct"] = g("Fan speed (%)")
+    out["sclk"] = g("sclk clock speed:")
+    out["mclk"] = g("mclk clock speed:")
+    vt = _vram_bytes()
+    if vt:
+        used, total = vt
+        out.update(vram_used_gb=round(used / 2**30, 2), vram_total_gb=round(total / 2**30, 2))
+    return out
+
+
+_gpu_lock = threading.Lock()
+_gpu_cache = {"t": 0.0, "data": None}
+
+
+def gpu_stats():
+    if A.no_gpu:
+        return {"available": False, "error": "GPU probing disabled"}
+    now = time.time()
+    with _gpu_lock:
+        if _gpu_cache["data"] is not None and now - _gpu_cache["t"] < A.gpu_ttl:
+            return _gpu_cache["data"]
+        try:
+            data = _gpu_rocm()
+        except Exception as e:
+            try:
+                data = _gpu_sysfs()
+                data["error"] = "rocm-smi unavailable (%s); sysfs fallback" % e
+            except Exception as e2:
+                data = {"available": False, "error": str(e2)}
+        _gpu_cache["t"], _gpu_cache["data"] = now, data
+        return data
+
+
+# --------------------------------------------------------------------------- serve.py endpoints
+def _get_json(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.load(r)
+
+
+def cache_stats():
+    try:
+        c = _get_json(BE + "/cache", timeout=2.5)
+        if isinstance(c, dict) and "entries" in c:
+            c["available"] = True
+            budget = c.get("budget_mb") or 0
+            c["util_pct"] = round(100 * (c.get("used_mb") or 0) / budget, 1) if budget else None
+            return c
+        return {"available": False, "error": str(c)}
+    except Exception as e:
+        msg = str(e)
+        if "timed out" in msg:
+            msg = "engine busy (a generation is in progress)"
+        return {"available": False, "error": msg}
+
+
+_srv_lock = threading.Lock()
+_srv_cache = {"t": 0.0, "data": None}
+
+
+def _post_json(url, timeout=60):
+    req = urllib.request.Request(url, data=b"", method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def server_info(force=False):
+    now = time.time()
+    with _srv_lock:
+        if not force and _srv_cache["data"] is not None and now - _srv_cache["t"] < 0.5:
+            return _srv_cache["data"]
+        online, loaded, model, ctx, last_load_s, idle_s, idle_unload_s = False, None, None, None, None, None, 0
+        phase, phase_s, phase_detail = "offline", None, {}
+        try:
+            h = _get_json(BE + "/health", timeout=2)
+            online = h.get("status") == "ok"
+            loaded = h.get("loaded", True) if online else False
+            phase = h.get("phase") or ("idle" if loaded else "unloaded")
+            phase_s = h.get("phase_s")
+            phase_detail = h.get("phase_detail") or {}
+            ctx = h.get("ctx")
+            last_load_s = h.get("last_load_s")
+            idle_s = h.get("idle_s")
+            idle_unload_s = h.get("idle_unload_s", 0)
+        except Exception:
+            pass
+        if online:
+            if _srv_cache["data"] and _srv_cache["data"].get("model"):
+                model = _srv_cache["data"]["model"]
+            else:
+                try:
+                    model = (_get_json(BE + "/v1/models", timeout=2).get("data") or [{}])[0].get("id")
+                except Exception:
+                    pass
+        data = {"online": online, "loaded": loaded, "phase": phase, "phase_s": phase_s,
+                "phase_detail": phase_detail, "backend": BE, "model": model,
+                "ctx": ctx, "last_load_s": last_load_s, "idle_s": idle_s, "idle_unload_s": idle_unload_s}
+        _srv_cache["t"], _srv_cache["data"] = now, data
+        return data
+
+
+# --------------------------------------------------------------------------- aggregation
+def _pct(vals, p):
+    if not vals:
+        return None
+    v = sorted(vals)
+    i = int(round(p / 100 * (len(v) - 1)))
+    return v[max(0, min(len(v) - 1, i))]
+
+
+def aggregate(recs):
+    now = time.time()
+
+    def S(k):
+        return sum((r.get(k) or 0) for r in recs)
+
+    agg = {
+        "requests": len(recs),
+        "total_prompt": S("prompt"), "total_gen": S("n_gen"),
+        "total_reused": S("reused"), "total_prefilled": S("prefilled"),
+        "total_drafted": S("drafted"), "total_accepted": S("accepted"),
+        "total_tool_calls": S("tool_calls"),
+        "phases": {"think": S("think"), "content": S("content"), "tool": S("tool")},
+    }
+    agg["accept_rate"] = (agg["total_accepted"] / agg["total_drafted"]) if agg["total_drafted"] else None
+    agg["cache_reuse"] = (agg["total_reused"] / agg["total_prompt"]) if agg["total_prompt"] else None
+    steps = S("steps")
+    agg["avg_gen_per_step"] = (agg["total_gen"] / steps) if steps else None
+
+    tok = [r["tok_s"] for r in recs if isinstance(r.get("tok_s"), (int, float))]
+    agg["tok_s"] = {"avg": round(sum(tok) / len(tok), 1) if tok else None,
+                    "med": _pct(tok, 50), "p90": _pct(tok, 90),
+                    "best": round(max(tok), 1) if tok else None,
+                    "worst": min(tok) if tok else None}
+
+    pf = [r["prefilled"] / (r["prefill_ms"] / 1000) for r in recs
+          if r.get("prefill_ms") and r.get("prefilled")]
+    tot_ms = sum(r.get("prefill_ms") or 0 for r in recs)
+    agg["prefill_tps"] = {"overall": round(agg["total_prefilled"] / (tot_ms / 1000), 1) if tot_ms else None,
+                          "avg": round(sum(pf) / len(pf), 1) if pf else None,
+                          "best": round(max(pf), 1) if pf else None}
+
+    reasons, efforts = {}, {}
+    for r in recs:
+        reasons[r.get("reason") or "?"] = reasons.get(r.get("reason") or "?", 0) + 1
+        e = r.get("effort") or "?"
+        efforts[e] = efforts.get(e, 0) + 1
+    agg["reasons"], agg["efforts"] = reasons, efforts
+
+    last24 = [r for r in recs if (r.get("t") or 0) >= now - 86400]
+    lt = [r["tok_s"] for r in last24 if isinstance(r.get("tok_s"), (int, float))]
+    agg["h24"] = {"n": len(last24), "gen": sum(r.get("n_gen") or 0 for r in last24),
+                  "avg_tok_s": round(sum(lt) / len(lt), 1) if lt else None}
+
+    hist = {"labels": [], "counts": [], "unit": "tok/s", "bw": None}
+    if tok:
+        lo, hi = min(tok), max(tok)
+        n_bins = 12 if hi > lo else 1
+        bw = (hi - lo) / n_bins if n_bins > 1 else 1.0
+        counts = [0] * n_bins
+        for v in tok:
+            i = int((v - lo) / bw) if bw else 0
+            counts[max(0, min(n_bins - 1, i))] += 1
+        hist.update(labels=[round(lo + i * bw) for i in range(n_bins)], counts=counts, bw=round(bw, 1))
+
+    tl = sorted(recs, key=lambda r: r.get("t") or 0)[-150:]
+    timeline = []
+    for r in tl:
+        pr, dr = r.get("prompt") or 0, r.get("drafted") or 0
+        timeline.append({"t": r.get("t"), "tok_s": r.get("tok_s"), "gen": r.get("n_gen"),
+                         "reuse": round((r.get("reused") or 0) / pr, 4) if pr else 0,
+                         "accept": round((r.get("accepted") or 0) / dr, 3) if dr else None})
+
+    recent = []
+    for r in sorted(recs, key=lambda r: r.get("t") or 0, reverse=True)[:25]:
+        dr = r.get("drafted") or 0
+        recent.append({"t": r.get("t"), "prompt": r.get("prompt"), "reused": r.get("reused"),
+                       "prefilled": r.get("prefilled"), "prefill_ms": r.get("prefill_ms"),
+                       "n_gen": r.get("n_gen"), "tok_s": r.get("tok_s"), "steps": r.get("steps"),
+                       "accept": round((r.get("accepted") or 0) / dr, 3) if dr else None,
+                       "tool_calls": r.get("tool_calls"), "effort": r.get("effort"),
+                       "reason": r.get("reason"), "wall_s": r.get("wall_s")})
+
+    return agg, hist, timeline, recent
+
+
+# --------------------------------------------------------------------------- page
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>scoria · stats</title>
+<style>
+:root{--bg:#0b0e14;--panel:#131a24;--panel2:#1c2534;--line:#243044;--fg:#e6edf3;--mute:#8b98ab;
+--acc:#f2a33c;--blue:#4aa3ff;--green:#3fb950;--purple:#b085f5;--orange:#f0883e;--warn:#d29922;--bad:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:18px 18px 50px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:20px;margin:0;font-weight:650}
+h1 .dot{color:var(--acc)}
+.status{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mute)}
+.led{width:9px;height:9px;border-radius:50%;background:var(--bad)}
+.led.on{background:var(--green);box-shadow:0 0 8px var(--green)}
+#updated{color:var(--mute);font-size:12px;margin-left:auto}
+.grid{display:grid;gap:14px}
+.kpis{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:14px}
+.cards{grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-bottom:14px}
+.charts{grid-template-columns:1fr 1fr}
+@media(max-width:840px){.charts{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.card h2{margin:0 0 10px;font-size:11.5px;text-transform:uppercase;letter-spacing:.9px;color:var(--mute);font-weight:600}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.kpi .v{font-size:23px;font-weight:680;font-variant-numeric:tabular-nums;line-height:1.15}
+.kpi .v small{font-size:13px;color:var(--mute);font-weight:500}
+.kpi .l{color:var(--mute);font-size:12px;margin-top:3px}
+.kpi .s{color:var(--mute);font-size:11px;margin-top:2px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-variant-numeric:tabular-nums}
+.row .k{color:var(--muted)}
+.row .v{font-weight:560}
+.bar{height:7px;border-radius:4px;background:var(--panel2);overflow:hidden;margin-top:6px}
+.bar>i{display:block;height:100%;border-radius:4px}
+.big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}
+.sub{color:var(--muted);font-size:12px}
+svg{display:block;width:100%;height:auto}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:11px;height:11px;border-radius:3px;display:inline-block}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mute);font-weight:600;text-transform:uppercase;font-size:10.5px;letter-spacing:.5px}
+td:first-child,th:first-child{text-align:left}
+tbody tr:last-child td{border-bottom:none}
+.tag{padding:1px 8px;border-radius:20px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
+.tag.stop{color:var(--green);border-color:#1d4432}
+.tag.length{color:var(--warn);border-color:#4d3820}
+.foot{color:var(--muted);font-size:11.5px;margin-top:22px;text-align:center}
+</style></head><body><div class="wrap">
+<header>
+  <h1>scoria <span class="dot">·</span> stats</h1>
+  <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
+  <button id="btn-vram" onclick="toggleModel()" style="display:none;background:#1c2536;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer"></button>
+  <span id="updated"></span>
+</header>
+
+<div class="grid kpis" id="kpis"></div>
+
+<div class="grid cards">
+  <div class="card" id="c-gpu"><h2>GPU</h2><div class="sub">probing…</div></div>
+  <div class="card" id="c-cache"><h2>Prefix cache</h2><div class="sub">—</div></div>
+  <div class="card" id="c-server"><h2>Server</h2><div class="sub">—</div></div>
+</div>
+
+<div class="grid charts" style="margin-bottom:14px">
+  <div class="card"><h2>Decode speed &amp; cache reuse — last 150 requests</h2><div id="ch-speed"></div>
+    <div class="legend"><span><i class="sw" style="background:#f2a33c"></i>tok/s (left)</span>
+    <span><i class="sw" style="background:var(--blue)"></i>prefix reused % (right)</span></div></div>
+  <div class="card"><h2>Decode speed distribution</h2><div id="ch-hist"></div><div class="sub" id="hist-note"></div></div>
+</div>
+
+<div class="grid charts" style="margin-bottom:14px">
+  <div class="card"><h2>Output tokens by phase</h2><div id="ch-phase"></div></div>
+  <div class="card"><h2>Speculative decoding (MTP)</h2><div id="ch-mtp"></div></div>
+</div>
+
+<div class="card"><h2>Recent requests</h2><div style="overflow-x:auto"><table id="tbl"></table></div></div>
+<div class="foot">auto-refresh 2 s · <span id="src"></span></div>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+const fmt=n=>n==null?'—':Number(n).toLocaleString('en-US',{maximumFractionDigits:0});
+const f1=n=>n==null?'—':Number(n).toFixed(1);
+const f0=n=>n==null?'—':Math.round(Number(n)).toString();
+const pctv=n=>n==null?'—':Math.round(n*100)+'%';
+const hhmm=t=>{const d=new Date(t*1000);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
+const clock=t=>t?new Date(t*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
+const AMBER='#f2a33c',BLUE='#4aa3ff',GREEN='#3fb950',PURPLE='#b085f5',ORANGE='#f0883e',GRID='#243044',MUTE='#8b98ab';
+
+let _busy=false,_switching=false,_lastSrv=null;
+async function load(){
+  if(_busy)return;_busy=true;
+  try{
+    const r=await fetch('/api/stats',{cache:'no-store'});
+    const d=await r.json();
+    render(d);
+    $('#updated').textContent='updated '+clock(d.now);
+  }catch(e){$('#updated').textContent='fetch error: '+e;}
+  finally{_busy=false;}
+}
+
+async function toggleModel(){
+  if(_switching||!_lastSrv||!_lastSrv.online)return;
+  const wantUnload=!!_lastSrv.loaded;
+  _switching=true;
+  const b=$('#btn-vram');
+  b.disabled=true;
+  b.textContent=wantUnload?'Unloading…':'Loading (~14s)…';
+  try{
+    const r=await fetch(wantUnload?'/api/unload':'/api/load',{method:'POST'});
+    const j=await r.json();
+    if(!r.ok)alert('Failed: '+(j.error||r.status));
+  }catch(e){alert('Request failed: '+e);}
+  finally{_switching=false;b.disabled=false;await load();}
+}
+
+function phaseMeta(sv){
+  if(!sv||!sv.online)return {label:'offline',color:'var(--bad)',detail:''};
+  const p=sv.phase||(sv.loaded?'idle':'unloaded'),dt=sv.phase_detail||{},el=sv.phase_s!=null?f1(sv.phase_s)+'s':'';
+  if(p==='prefilling')return {label:'prefilling',color:BLUE,detail:(dt.prompt?fmt(dt.prompt)+' tok · ':'')+el};
+  if(p==='decoding')return {label:'decoding',color:AMBER,detail:(dt.gen!=null?fmt(dt.gen)+' tok · ':'')+el};
+  if(p==='vision')return {label:'vision',color:PURPLE,detail:(dt.images?dt.images+' img · ':'')+el};
+  if(p==='loading')return {label:'loading',color:BLUE,detail:el};
+  if(p==='unloaded')return {label:'unloaded (VRAM free)',color:'var(--warn)',detail:''};
+  return {label:'idle',color:GREEN,detail:''};
+}
+
+function render(d){
+  const a=d.agg,sv=d.server;
+  _lastSrv=sv;
+  const pm=phaseMeta(sv);
+  $('#led').className='led'+(sv.online&&sv.loaded?' on':'');
+  $('#led').style.background=pm.color;
+  $('#srv').textContent=sv.online?(pm.label+(pm.detail?' ('+pm.detail+')':'')+' · '+(sv.model||'')):('server offline · '+sv.backend.replace(/^https?:\/\//,''));
+  const b=$('#btn-vram');
+  if(sv.online){
+    b.style.display='';
+    if(!_switching){
+      b.textContent=sv.loaded?'Unload VRAM':'Reload Model';
+      b.style.borderColor=sv.loaded?'var(--warn)':'var(--green)';
+    }
+  }else{b.style.display='none';}
+  $('#src').textContent='log '+d.log+(d.gpu&&d.gpu.source?' · '+d.gpu.source:'');
+  $('#kpis').innerHTML=
+    kpi(fmt(a.requests),'requests','<div class="s">'+fmt(a.h24.n)+' in last 24 h</div>')+
+    kpi(fmt(a.total_gen),'tokens generated','<div class="s">'+fmt(a.total_prompt)+' prompt tokens</div>')+
+    kpi(f1(a.tok_s.avg)+' <small>tok/s</small>','avg decode speed','<div class="s">best '+f1(a.tok_s.best)+' · median '+f1(a.tok_s.med)+' · p90 '+f1(a.tok_s.p90)+'</div>')+
+    kpi(f0(a.prefill_tps.overall)+' <small>tok/s</small>','prefill throughput','<div class="s">best request '+f0(a.prefill_tps.best)+' tok/s</div>')+
+    kpi(pctv(a.accept_rate),'MTP accept rate','<div class="s">'+fmt(a.total_accepted)+' of '+fmt(a.total_drafted)+' drafted</div>')+
+    kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">'+fmt(a.total_reused)+' of '+fmt(a.total_prompt)+' prompt tok</div>');
+  renderGpu(d.gpu);renderCache(d.cache);renderServer(sv);
+  renderSpeed(d.timeline);renderHist(d.hist);renderPhase(a.phases);renderMtp(a);renderTable(d.recent);
+}
+function kpi(v,l,s){return '<div class="kpi"><div class="v">'+v+'</div><div class="l">'+l+'</div>'+(s||'')+'</div>'}
+function row(k,v){return '<div class="row"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>'}
+function empty(w,h,msg){return `<svg viewBox="0 0 ${w} ${h}"><text x="${w/2}" y="${h/2}" fill="${MUTE}" font-size="13" text-anchor="middle">${msg||'no data'}</text></svg>`}
+
+function renderGpu(g){
+  const el=$('#c-gpu');
+  if(!g||!g.available){el.innerHTML='<h2>GPU</h2><div class="sub">'+((g&&g.error)||'unavailable')+'</div>';return}
+  let h='<h2>GPU</h2><div class="big">'+(g.use!=null?f0(g.use)+'<small style="font-size:14px;color:var(--mute)">% busy</small>':'—')+'</div>';
+  if(g.vram_pct!=null){
+    const col=g.vram_pct>92?'var(--bad)':g.vram_pct>75?'var(--warn)':AMBER;
+    h+='<div class="bar"><i style="width:'+Math.min(100,g.vram_pct)+'%;background:'+col+'"></i></div>'+
+       '<div class="sub" style="margin-top:4px">VRAM '+g.vram_pct+'%'+(g.vram_used_gb!=null?' · '+f1(g.vram_used_gb)+' / '+f1(g.vram_total_gb)+' GB':'')+'</div>';
+  }
+  h+='<div style="margin-top:8px">';
+  if(g.temp_edge!=null)h+=row('Temp edge / junction',f0(g.temp_edge)+'°C / '+f0(g.temp_junction)+'°C');
+  if(g.power_w!=null)h+=row('Power',f0(g.power_w)+' W');
+  if(g.fan_pct!=null)h+=row('Fan',f0(g.fan_pct)+'%');
+  if(g.sclk!=null)h+=row('Clock SCLK / MCLK',f0(g.sclk)+' / '+f0(g.mclk)+' MHz');
+  if(g.mem_activity!=null)h+=row('Mem activity',f0(g.mem_activity)+'%');
+  h+='</div><div class="sub" style="margin-top:6px">'+(g.name||'')+'</div>';
+  el.innerHTML=h;
+}
+
+function renderCache(c){
+  const el=$('#c-cache');
+  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+((c&&c.error)||'server offline')+'</div>';return}
+  const u=c.util_pct!=null?c.util_pct:0;
+  el.innerHTML='<h2>Prefix cache</h2>'+
+    row('Entries',fmt(c.entries))+
+    row('Resident',f1(c.used_mb)+' / '+f0(c.budget_mb)+' MB')+
+    '<div class="bar"><i style="width:'+Math.min(100,u)+'%;background:'+(u>90?'var(--bad)':BLUE)+'"></i></div>'+
+    '<div style="height:6px"></div>'+
+    row('Cache hits',fmt(c.hits))+
+    row('Tokens reused',fmt(c.reused_tokens))+
+    row('Entry TTL',c.ttl_s+' s');
+}
+
+function renderServer(s){
+  const pm=phaseMeta(s);
+  const state='<span style="color:'+pm.color+';font-weight:600">'+(s.online&&s.loaded?'● ':'○ ')+pm.label+(pm.detail?' ('+pm.detail+')':'')+'</span>';
+  $('#c-server').innerHTML='<h2>Server</h2>'+
+    row('Activity',state)+
+    row('Backend','<span class="tag">'+s.backend.replace(/^https?:\/\//,'')+'</span>')+
+    row('Model','<span class="tag">'+(s.model||'—')+'</span>')+
+    (s.ctx?row('Context',fmt(s.ctx)+' tok'):'')+
+    (s.last_load_s!=null?row('Last load',f1(s.last_load_s)+' s'):'')+
+    (s.online?'<div style="margin-top:10px"><button onclick="toggleModel()" '+(_switching?'disabled ':'')+
+      'style="width:100%;background:#1c2536;color:var(--fg);border:1px solid '+(s.loaded?'var(--warn)':'var(--green)')+
+      ';border-radius:8px;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer">'+
+      (_switching?(s.loaded?'Unloading…':'Loading (~14s)…'):(s.loaded?'Unload Model (Free VRAM)':'Reload Model into VRAM'))+'</button></div>':'');
+}
+
+// dual-axis time chart: tok/s (left, amber area) + reuse % (right, 0-100 blue line)
+function renderSpeed(tl){
+  const el=$('#ch-speed');
+  if(!tl||tl.length<1){el.innerHTML=empty(700,230,'no requests logged yet');return}
+  const W=700,H=230,P={l:46,r:46,t:14,b:26};
+  const t0=tl[0].t,t1=tl[tl.length-1].t;
+  const X=t=>P.l+(t1>t0?(t-t0)/(t1-t0):0)*(W-P.l-P.r);
+  const vs=tl.map(p=>p.tok_s).filter(v=>v!=null);
+  let vMin=0,vMax=100;
+  if(vs.length){vMin=Math.max(0,Math.floor((Math.min(...vs)-10)/50)*50);vMax=Math.ceil((Math.max(...vs)+10)/50)*50;if(vMax<=vMin)vMax=vMin+50;}
+  const Y=v=>H-P.b-(v-vMin)/(vMax-vMin)*(H-P.t-P.b);
+  const YR=v=>H-P.b-(v/100)*(H-P.t-P.b);
+  let g='';
+  for(let i=0;i<=4;i++){
+    const v=vMin+(vMax-vMin)*i/4,yy=Y(v);
+    g+='<line x1="'+P.l+'" y1="'+yy.toFixed(1)+'" x2="'+(W-P.r)+'" y2="'+yy.toFixed(1)+'" stroke="'+GRID+'" stroke-width="1"/>';
+    g+='<text x="'+(P.l-6)+'" y="'+(yy+3).toFixed(1)+'" fill="'+AMBER+'" font-size="10" text-anchor="end">'+f0(v)+'</text>';
+    g+=`<text x="${W-P.r+6}" y="${(yy+3).toFixed(1)}" fill="${BLUE}" font-size="10">${100*i/4}%</text>`;
+  }
+  for(let i=0;i<=4;i++){const t=t0+(t1-t0)*i/4;g+=`<text x="${X(t).toFixed(1)}" y="${H-8}" fill="${MUTE}" font-size="10" text-anchor="middle">${hhmm(t)}</text>`;}
+  // reuse line
+  const rpts=tl.filter(p=>p.t!=null);
+  if(rpts.length>1){
+    g+='<path d="'+rpts.map((p,i)=>(i?'L':'M')+X(p.t).toFixed(1)+' '+YR((p.reuse||0)*100).toFixed(1)).join(' ')+'" fill="none" stroke="'+BLUE+'" stroke-width="1.6" opacity="0.9"/>';
+  }
+  // tok/s area + line
+  const pts=tl.filter(p=>p.tok_s!=null);
+  if(pts.length>1){
+    const line=pts.map((p,i)=>(i?'L':'M')+X(p.t).toFixed(1)+' '+Y(p.tok_s).toFixed(1)).join(' ');
+    g+='<path d="'+line+' L '+X(pts[pts.length-1].t).toFixed(1)+' '+Y(vMin).toFixed(1)+' L '+X(pts[0].t).toFixed(1)+' '+Y(vMin).toFixed(1)+' Z" fill="'+AMBER+'" opacity="0.13"/>';
+    g+='<path d="'+line+'" fill="none" stroke="'+AMBER+'" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+  }else if(pts.length===1){
+    g+='<circle cx="'+X(pts[0].t).toFixed(1)+'" cy="'+Y(pts[0].tok_s).toFixed(1)+'" r="3" fill="'+AMBER+'"/>';
+  }
+  el.innerHTML='<svg viewBox="0 0 '+W+' '+H+'">'+g+'</svg>';
+}
+
+function renderHist(h){
+  const el=$('#ch-hist');
+  if(!h||!h.counts||!h.counts.length){el.innerHTML=empty(700,230);$('#hist-note').textContent='';return}
+  const W=700,H=230,P={l:40,r:14,t:18,b:28};
+  const n=h.counts.length,max=Math.max(...h.counts,1),bw=(W-P.l-P.r)/n;
+  let g='';
+  for(let i=0;i<n;i++){
+    const c=h.counts[i],bh=c/max*(H-P.t-P.b),x=P.l+i*bw+2,y=H-P.b-bh;
+    g+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw-4).toFixed(1)}" height="${Math.max(0,bh).toFixed(1)}" rx="3" fill="${AMBER}" opacity="0.85"/>`;
+    if(c>0)g+=`<text x="${(x+bw/2-2).toFixed(1)}" y="${(y-4).toFixed(1)}" fill="${MUTE}" font-size="10" text-anchor="middle">${c}</text>`;
+    g+=`<text x="${(x+bw/2).toFixed(1)}" y="${H-10}" fill="${MUTE}" font-size="10" text-anchor="middle">${h.labels[i]}</text>`;
+  }
+  g+=`<line x1="${P.l}" y1="${H-P.b}" x2="${W-P.r}" y2="${H-P.b}" stroke="${GRID}"/>`;
+  el.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${g}</svg>`;
+  $('#hist-note').textContent=n+' bins of '+(h.bw||'?')+' '+h.unit+' (bin edges)';
+}
+
+function renderPhase(ph){
+  const el=$('#ch-phase');
+  const segs=[['think',ph.think,PURPLE],['content',ph.content,BLUE],['tool',ph.tool,ORANGE]].filter(s=>s[1]>0);
+  const total=segs.reduce((a,s)=>a+s[1],0);
+  if(!total){el.innerHTML=empty(300,180);return}
+  const cx=90,cy=90,R=78,r=50;
+  let paths='';
+  if(segs.length===1){
+    paths=`<circle cx="${cx}" cy="${cy}" r="${(R+r)/2}" fill="none" stroke="${segs[0][2]}" stroke-width="${R-r}"/>`;
+  }else{
+    let ang=-Math.PI/2;
+    const pt=(rad,ang)=>[(cx+rad*Math.cos(ang)).toFixed(2),(cy+rad*Math.sin(ang)).toFixed(2)];
+    for(const [,val,col] of segs){
+      const a2=ang+val/total*2*Math.PI,large=(a2-ang)>Math.PI?1:0;
+      const [x0,y0]=pt(R,ang),[x1,y1]=pt(R,a2),[x2,y2]=pt(r,a2),[x3,y3]=pt(r,ang);
+      paths+=`<path d="M${x0} ${y0} A${R} ${R} 0 ${large} 1 ${x1} ${y1} L${x2} ${y2} A${r} ${r} 0 ${large} 0 ${x3} ${y3} Z" fill="${col}"/>`;
+      ang=a2;
+    }
+  }
+  let legend='<div class="legend" style="flex-direction:column;gap:6px">';
+  for(const [name,val,col] of segs){
+    legend+=`<span><i class="sw" style="background:${col}"></i>${name} — ${fmt(val)} (${Math.round(100*val/total)}%)</span>`;
+  }
+  legend+='</div>';
+  el.innerHTML=`<div style="display:flex;gap:20px;align-items:center;flex-wrap:wrap">
+    <svg width="180" height="180" viewBox="0 0 180 180">${paths}
+      <text x="90" y="86" fill="#e6edf3" font-size="19" font-weight="700" text-anchor="middle">${fmt(total)}</text>
+      <text x="90" y="104" fill="${MUTE}" font-size="11" text-anchor="middle">tokens</text></svg>
+    <div style="flex:1;min-width:160px">${legend}</div></div>`;
+}
+
+function renderMtp(a){
+  const rate=a.accept_rate||0;
+  $('#ch-mtp').innerHTML=
+    '<div class="big">'+pctv(a.accept_rate)+' <small style="font-size:13px;color:var(--muted)">accepted</small></div>'+
+    '<div class="bar"><i style="width:'+(rate*100)+'%;background:'+GREEN+'"></i></div>'+
+    '<div style="height:8px"></div>'+
+    row('Drafted tokens',fmt(a.total_drafted))+
+    row('Accepted tokens',fmt(a.total_accepted))+
+    row('Rejected',fmt(a.total_drafted-a.total_accepted))+
+    row('Avg tokens / step',f1(a.avg_gen_per_step))+
+    row('Tool calls',fmt(a.total_tool_calls));
+}
+
+function renderTable(rows){
+  const t=$('#tbl');
+  if(!rows||!rows.length){t.innerHTML='<tbody><tr><td style="color:var(--muted)">no requests logged yet</td></tr>';return}
+  let h='<thead><tr><th>time</th><th>prompt</th><th>reused</th><th>gen</th><th>tok/s</th><th>prefill</th><th>accept</th><th>tools</th><th>effort</th><th>stop</th></tr></thead><tbody>';
+  for(const r of rows){
+    h+='<tr><td>'+clock(r.t)+'</td><td>'+fmt(r.prompt)+'</td><td>'+fmt(r.reused)+'</td><td>'+fmt(r.n_gen)+'</td>'+
+       `<td><b>${f1(r.tok_s)}</b></td><td>${f0(r.prefill_ms)} ms</td><td>${pctv(r.accept)}</td>`+
+       `<td>${r.tool_calls||0}</td><td><span class="tag">${r.effort||'—'}</span></td>`+
+       `<td><span class="tag ${r.reason||''}">${r.reason||'—'}</span></td></tr>`;
+  }
+  t.innerHTML=h+'</tbody>';
+}
+
+load();setInterval(load,2000);
+</script></body></html>"""
+
+
+# --------------------------------------------------------------------------- http
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    daemon_threads = True
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        try:
+            if path in ("", "/index.html"):
+                b = PAGE.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            elif path == "/api/stats":
+                LOG.refresh()
+                recs = LOG.snapshot()
+                agg, hist, timeline, recent = aggregate(recs)
+                self._json(200, {"now": time.time(), "log": A.log,
+                                 "server": server_info(), "cache": cache_stats(), "gpu": gpu_stats(),
+                                 "agg": agg, "hist": hist, "timeline": timeline, "recent": recent})
+            else:
+                self._json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        try:
+            if path in ("/api/unload", "/api/load"):
+                ep = "/unload" if path == "/api/unload" else "/load"
+                try:
+                    res = _post_json(BE + ep, timeout=120)
+                except Exception as e:
+                    return self._json(502, {"error": str(e)})
+                with _srv_lock:
+                    _srv_cache["t"] = 0.0
+                with _gpu_lock:
+                    _gpu_cache["t"] = 0.0
+                self._json(200, res)
+            else:
+                self._json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+if __name__ == "__main__":
+    print("scoria dashboard on http://%s:%d/  (backend %s, log %s)" % (A.host, A.port, BE, A.log), flush=True)
+    ThreadingHTTPServer((A.host, A.port), H).serve_forever()

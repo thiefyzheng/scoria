@@ -16,7 +16,11 @@
 #include "model.h"
 
 int main(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: scoria-run PACK --ids a,b,c [--gen N] [--dump FILE] [--ctx N]\n"); return 2; }
+    if (argc < 3) {
+        fprintf(stderr, "usage: scoria-run PACK --ids a,b,c [--gen N] [--dump FILE] [--ctx N] [--kv 8|16]\n"
+                        "                  [--profile q5-stream|q5k-max] [--kv-stream] [--kv-cache-g N]\n");
+        return 2;
+    }
     std::vector<int> ids;
     int gen = 0, ctx = 8192;
     const char* dump = nullptr;
@@ -25,6 +29,9 @@ int main(int argc, char** argv) {
     int batch = 0;   // --batch M: feed the ids M per step_batch
     int prefill_chunk = 0; // --prefill [C]: feed the ids via prefill_chunk (default PMAX)
     int kvb = 0;   // 0 = auto   // no per-position top-5 (and no logits copy) while feeding ids
+    int kv_stream = -1, kv_cache_g = 0;
+    bool ctx_set = false, kv_set = false, cache_g_set = false;
+    std::string profile;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
             for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
@@ -32,7 +39,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--seek") && i + 1 < argc) seek = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
-        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) kvb = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) { kvb = atoi(argv[++i]); kv_set = true; }
+        else if (!strcmp(argv[i], "--kv-stream")) kv_stream = 1;
+        else if (!strcmp(argv[i], "--no-kv-stream")) kv_stream = 0;
+        else if (!strcmp(argv[i], "--kv-cache-g") && i + 1 < argc) { kv_cache_g = atoi(argv[++i]); cache_g_set = true; }
+        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefill")) {
             prefill_chunk = -1;
@@ -45,11 +56,18 @@ int main(int argc, char** argv) {
             while (fscanf(f, "%d", &v) == 1) { ids.push_back(v); if (fscanf(f, "%c", &c) != 1) break; }
             fclose(f);
         }
-        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { ctx = atoi(argv[++i]); ctx_set = true; }
     }
     scoria::ModelOptions opt;
     opt.max_ctx = ctx;
     opt.kv_bits = kvb;
+    opt.kv_stream = kv_stream;
+    opt.kv_cache_g = kv_cache_g;
+    if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
+        fprintf(stderr, "unknown --profile '%s' (expected: q5-stream | q5k-max)\n", profile.c_str());
+        return 2;
+    }
+    if (kv_stream >= 0) opt.kv_stream = kv_stream;
     opt.lock_ple = getenv("SCORIA_NO_LOCK") == nullptr;
     const bool keep = getenv("SCORIA_KEEP") != nullptr;   // --batch through step_verify + commit (all kept)
     if (keep) opt.spec_max = scoria::Model::MMAX;

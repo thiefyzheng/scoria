@@ -163,6 +163,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
     ap.add_argument("--out", required=True)
+    ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
+                    help="quality/VRAM preset: q5-stream (all-q5g64 5.25 bpw + i8g64 dense) "
+                         "or q5k-max (Q5_K experts via --experts-gguf + i8g64 dense)")
     ap.add_argument("--layers", type=int, default=None, help="only the first N decoder layers (test packs)")
     ap.add_argument("--experts", default="q4g32", help="default for --expert-gate/--expert-up/--expert-down")
     ap.add_argument("--expert-gate", default=None, help="q4g32 | q5g64")
@@ -176,6 +179,13 @@ def main():
     ap.add_argument("--no-mtp", dest="mtp", action="store_false")
     ap.add_argument("--threads", type=int, default=8)
     a = ap.parse_args()
+    if a.profile == "q5-stream":
+        a.experts = "q5g64"
+        a.dense = "i8g64"
+    elif a.profile == "q5k-max":
+        a.dense = "i8g64"
+        if not a.experts_gguf:
+            ap.error("--profile q5k-max requires --experts-gguf PATH (a Q5_K GGUF first shard)")
     torch.set_num_threads(a.threads)
     a.dense_t = a.dense + "_t"
     a.expert_gate = a.expert_gate or a.experts
