@@ -19,7 +19,9 @@ offset D      data; every part's offset is relative to D and a multiple of 256
 {
   "version": 1,
   "config": { ...the checkpoint's config.json... },
-  "converter": {"source": "...", "experts": "q4g32", "dense": "i8g64", "ple": "q8_0", "rounding": "rtn", "layers": null},
+  "converter": {"source": "...", "experts": "q5g64", "expert_gate": "q5g64", "expert_up": "q5g64",
+                "expert_down": "q5g64", "dense": "i8g64", "experts_gguf": null, "ple": "q8_0", "rounding": "rtn",
+                "layers": null},
   "tensors": [
     {"name": "layers.3.self_attn.q_proj.weight", "enc": "i8g64", "shape": [8192, 2048], "res": "gpu",
      "parts": {"codes": [offset, nbytes], "scales": [offset, nbytes]}, "rel_err": 0.0075}
@@ -42,13 +44,31 @@ Names are the checkpoint's names without the `model.language_model.` prefix, plu
 | `q4g32` | `[..., N, K]` | `codes` u8 `[..., N, K/2]`, `scales` f16 `[..., N, K/32]` | int4 per group of 32 along K. Byte j of a row holds elements 2j (low nibble) and 2j+1 (high nibble) as u = q + 8; `w = (u − 8) · scale`. Scale = m/−8, m = the group's signed value of largest magnitude (the GGUF Q4_0 rule; only the nibble order differs) |
 | `q5g64` | `[..., N, K]` | `codes` u8 `[..., N, K/2]`, `hbits` u8 `[..., N, K/8]`, `scales` f16 `[..., N, K/64]` | int5 per group of 64 along K, stored u = q + 16 (0–31): low nibbles exactly as `q4g32` `codes`, high bits as a bit plane (bit j of byte b = element 8b + j). `w = (u − 16) · scale`; scale = m/−16 (f16), q = round(x/scale) clamped to [−16, 15]. 5.25 bpw |
 | `q8_0` | `[R, K]` | `data`: per row K/32 blocks of {f16 d, int8 q[32]} (34 B, GGUF Q8_0) | `w = q · d` |
+| `q4k`, `q5k`, `q6k` | `[..., N, K]`, K % 256 = 0 | `codes` u8 `[..., N, K/2]`, `hdr` u8 `[..., N, K/256, 16]`; `q5k` + `hbits` u8 `[..., N, K/8]`; `q6k` + `hbits` u8 `[..., N, K/4]`, `d` f16 `[..., N, K/256]` | llama.cpp Q4_K / Q5_K / Q6_K superblocks (256 values), repacked by `kq_repack` with the values unchanged. Per 32-element chunk g: q4k/q5k `w = d·sc[g%8]·u − dmin·m[g%8]` (u in [0,16) / [0,32)); q6k `w = d·sc[2j + (e≥16)]·(u − 32)`. `codes` = low 4 bits of u in `q4g32` nibble order; `hdr` = the GGUF block's first 16 bytes (q4k/q5k: f16 d, f16 dmin, 12 B packed 6-bit sc/m; q6k: its 16 int8 scales); `hbits` = bit 4 (q5k), or bits 4 and 5 as two u32 planes per chunk (q6k). 4.5 / 5.5 / 6.5625 bpw |
+
+## Expert mixes and profiles
+
+Pack names spell the routed-expert mix as `g{gate}u{up}d{down}`: 4 means `q4g32` and 5 means `q5g64`. The dense
+format follows, for example `qwen4-35b-a3b-g5u5d5-i8g64.scoria`.
+
+| mix | `convert.py` flags | expert tensors | bpw |
+|---|---|---|---:|
+| `g4u4d4` | `--experts q4g32` (default) | merged `experts.gate_up_proj` + `experts.down_proj` | 4.5 |
+| `g4u5d5` | `--expert-gate q4g32 --expert-up q5g64 --expert-down q5g64` | split `experts.gate_proj` / `experts.up_proj` + `experts.down_proj` | 5.0 |
+| `g5u5d5` | `--experts q5g64` or `--profile q5-stream` | **merged** `experts.gate_up_proj` (one `q5g64` tensor, rows 0–511 gate and 512–1023 up) + `experts.down_proj` | 5.25 |
+| K-quant | `--experts-gguf FILE-00001-of-N.gguf` (`--profile q5k-max` requires a Q5_K GGUF) | always split `gate_proj` / `up_proj` / `down_proj`, each `q4k`/`q5k`/`q6k` as stored in the GGUF's `blk.N.ffn_{gate,up,down}_exps` | 4.5–6.56 |
+
+Gate and up are merged whenever they share an encoding, and that includes `g5u5d5`. The MTP layer's experts come
+from GGUF block `blk.<n_layers>`. Both profiles set the dense format to `i8g64`. The engine detects the expert
+format per tensor from `enc`, so runtime flags (`--profile`, `--kv-stream`, `--kv-cache-g`) do not change the pack.
 
 ## Default assignment (convert.py)
 
 | tensors | enc | res |
 |---|---|---|
-| routed experts `experts.gate_up_proj` `[256, 1024, 2048]` (rows 0–511 gate, 512–1023 up), `experts.down_proj` `[256, 2048, 512]` | `q4g32` | gpu |
+| routed experts `experts.gate_up_proj` `[256, 1024, 2048]` (rows 0–511 gate, 512–1023 up), `experts.down_proj` `[256, 2048, 512]` | `q4g32` (`q5g64` with `--profile q5-stream`) | gpu |
 | routed experts, mixed formats (`convert.py --expert-gate/--expert-up/--expert-down`): when gate and up differ, `experts.gate_proj` `[256, 512, 2048]` and `experts.up_proj` `[256, 512, 2048]` replace `gate_up_proj` | e.g. gate `q4g32`, up/down `q5g64` | gpu |
+| routed experts from `--experts-gguf`: `experts.gate_proj`, `experts.up_proj`, `experts.down_proj` | `q4k` / `q5k` / `q6k` | gpu |
 | attention / GDN / shared-expert / PLE key+value / hc up / MTP fc / `lm_head` matrices | `i8g64` | gpu |
 | `*.down_inject` (merged, below), `hyper_connection_mixer.input_mix_weight_down` | `i8g64_t` | gpu |
 | router `mlp.gate`, `shared_expert_gate`, GDN `in_proj_a/b` | `bf16` | gpu |
@@ -65,3 +85,24 @@ Names are the checkpoint's names without the `model.language_model.` prefix, plu
   `hc` after the product, and the kernel applies that division.
 - `layers.1.ple.ple_embedding.table` (`[160003584, 128]`): the 128 `ngram_embedding.shard_*` tensors, concatenated
   in shard order. That order matches the row ids `ngram_heads_offsets` produces.
+- `experts.gate_up_proj` (`q4g32` or `q5g64`, when gate and up share an encoding): the checkpoint's fused tensor
+  as-is. Gate is rows 0–511 and up is rows 512–1023 of each expert, so one fused gate+up kernel reads both halves.
+
+## Related on-disk format: SSD prefix cache (`scoria-serve --cache-dir DIR`)
+
+This is not part of the pack. It is documented here because it is a second persistent binary format.
+
+```
+DIR/<16 hex>_<pos>.sckv    one snapshot per cached prompt prefix (FNV-1a of its tokens seeded with pack_sig)
+DIR/blocks/<16 hex>.blk    512-token KV block, shared by every snapshot whose prefix contains it
+```
+
+- **Snapshot (`.sckv`).** A snapshot starts with `DiskHeaderV2`: magic `SCKV0002`, then `pack_sig`, `pos`,
+  `rope_delta`, `kv8`, `has_mtp`, `n_qsa`, `blk_tok` (= 512), `n_blk`, `pinned` and three payload sizes. After the
+  header come the token ids (int32), the block hashes (u64), the recurrent state (f32), the last residual (f32) and
+  the KV tail blob (the last `pos mod 512` tokens).
+- **Block names.** A block is named by a chained FNV-1a hash of every token up to and including it.
+- **Pack signature.** `pack_sig` is FNV-1a over the pack path, the pack size and the kv8/MTP flags. A snapshot
+  whose signature does not match the current pack is ignored.
+- **Startup.** The engine deletes `*.tmp` files left by interrupted atomic writes, along with snapshots older than
+  the TTL, and reclaims orphan blocks.

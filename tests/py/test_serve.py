@@ -1,0 +1,409 @@
+"""Zero-GPU tests for tools/serve.py: stream phase splitting, stop sequences, tool-call parsing, message
+normalisation, SSE framing, engine drain and client-disconnect handling.
+
+Run: python3 -m pytest tests/py -q
+"""
+import io
+import json
+import os
+import sys
+import types
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import serve  # noqa: E402  (import must not need a GPU, tokenizer or checkpoint)
+
+THINK_C, TOOL_O, IM_END = 9001, 9002, serve.IM_END
+
+
+class FakeTok:
+    """Token id -> string; ids >= 1000 not in SPECIAL decode to chr(id - 1000) so text can be fed char by char."""
+    SPECIAL = {THINK_C: "</think>", TOOL_O: "<tool_call>", IM_END: "<|im_end|>"}
+
+    def decode(self, ids):
+        return "".join(self.SPECIAL.get(i, chr(i - 1000) if i >= 1000 else f"<{i}>") for i in ids)
+
+
+def ids(text):
+    """Encode text one char per token; '<tool_call>' becomes the special TOOL_O token like the real tokenizer."""
+    out = []
+    parts = text.split("<tool_call>")
+    for k, p in enumerate(parts):
+        if k:
+            out.append(TOOL_O)
+        out += [1000 + ord(c) for c in p]
+    return out
+
+
+def mk(thinking=False, stop=None, tools=None):
+    return serve.Stream(thinking, stop=stop, tools=tools, tok=FakeTok(), think_c=THINK_C, tool_o=TOOL_O)
+
+
+def run(st, toks, chunk=1):
+    out = []
+    for i in range(0, len(toks), chunk):
+        out += st.feed(toks[i:i + chunk])
+        if st.stopped:
+            break
+    return out + st.finish()
+
+
+def joined(items, field):
+    return "".join(v for f, v in items if f == field)
+
+
+# ----------------------------------------------------------------------------------------------- Stream phases
+def test_think_then_content():
+    st = mk(thinking=True)
+    out = run(st, ids("plan it") + [THINK_C] + ids("Answer.") + [IM_END])
+    assert joined(out, "reasoning_content") == "plan it"
+    assert joined(out, "content") == "Answer."
+    assert st.counts == {"think": 8, "content": 7, "tool": 0}
+    assert not st.stopped
+
+
+def test_no_thinking_content_only():
+    out = run(mk(), ids("hello"))
+    assert joined(out, "content") == "hello" and not joined(out, "reasoning_content")
+
+
+def test_eos_tokens_are_dropped():
+    out = run(mk(), ids("a") + [IM_END] + ids("b"))
+    assert joined(out, "content") == "ab"
+
+
+# ----------------------------------------------------------------------------------------------- stop sequences
+def test_norm_stop():
+    assert serve.norm_stop(None) == []
+    assert serve.norm_stop("x") == ["x"]
+    assert serve.norm_stop(["a", "", "a", "b"]) == ["a", "b"]
+    with pytest.raises(ValueError):
+        serve.norm_stop(["1", "2", "3", "4", "5"])
+    with pytest.raises(ValueError):
+        serve.norm_stop([1])
+    with pytest.raises(ValueError):
+        serve.norm_stop({"a": 1})
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3, 7, 100])
+def test_stop_never_leaks_across_token_boundaries(chunk):
+    st = mk(stop=["END"])
+    out = run(st, ids("abc ENxEND tail"), chunk)
+    assert joined(out, "content") == "abc ENx"
+    assert st.stopped and st.matcher.hit == "END"
+
+
+def test_stop_partial_prefix_released_at_finish():
+    st = mk(stop=["###"])
+    out = run(st, ids("value ##"))
+    assert joined(out, "content") == "value ##" and not st.stopped
+
+
+def test_stop_earliest_of_several_wins():
+    m = serve.StopMatcher(["world", "lo w"])
+    assert m.feed("hello world") == "hel" and m.hit == "lo w"
+    assert m.feed("more") == "" and m.flush() == ""
+
+
+def test_stop_overlapping_holdback():
+    m = serve.StopMatcher(["abab"])
+    emitted = "".join(m.feed(c) for c in "xabaabab")
+    assert emitted == "xaba" and m.hit == "abab"
+
+
+def test_stop_holdback_is_minimal():
+    m = serve.StopMatcher(["</end>"])
+    assert m.feed("a <") == "a "
+    assert m.feed("/e") == ""
+    assert m.feed("x") == "</ex"
+    assert m.held == ""
+
+
+def test_stop_does_not_apply_to_reasoning():
+    st = mk(thinking=True, stop=["STOP"])
+    out = run(st, ids("STOP thinking") + [THINK_C] + ids("ok STOP no"))
+    assert joined(out, "reasoning_content") == "STOP thinking"
+    assert joined(out, "content") == "ok "
+    assert st.stopped
+
+
+def test_stop_n_used_counts_consumed_tokens():
+    st = mk(stop=["X"])
+    run(st, ids("abXcdef"), chunk=100)
+    assert st.n_used == 3
+
+
+# ----------------------------------------------------------------------------------------------- tool calls
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"},
+                                     "zip": {"type": "string"}}}}}]
+
+
+def test_parse_json_tool_block():
+    tc = serve.parse_tool_block('\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n')
+    assert tc == {"name": "get_weather", "arguments": '{"city": "Paris"}'}
+
+
+def test_parse_xml_tool_block_with_schema_coercion():
+    block = "\n<function=get_weather>\n<parameter=city>\nNew York\n</parameter>\n<parameter=days>\n3\n</parameter>\n" \
+            "<parameter=zip>\n10001\n</parameter>\n</function>\n"
+    tc = serve.parse_tool_block(block, TOOLS)
+    assert tc["name"] == "get_weather"
+    assert json.loads(tc["arguments"]) == {"city": "New York", "days": 3, "zip": "10001"}
+
+
+def test_parse_xml_without_schema_guesses_json():
+    tc = serve.parse_tool_block("<function=f><parameter=n>\n2\n</parameter><parameter=s>\nhi\n</parameter></function>")
+    assert json.loads(tc["arguments"]) == {"n": 2, "s": "hi"}
+
+
+@pytest.mark.parametrize("bad", ['{"name": "f", "arguments": {', '{"arguments": {}}', "just text", "<function=>x"])
+def test_parse_malformed_tool_block(bad):
+    assert serve.parse_tool_block(bad) is None
+
+
+def test_split_tool_calls_nonstreaming():
+    text = 'Let me check.\n<tool_call>\n{"name": "a", "arguments": {}}\n</tool_call>\n' \
+           '<tool_call>\n{"name": "b", "arguments": {"x": 1}}\n</tool_call>'
+    content, calls = serve.split_tool_calls(text)
+    assert content == "Let me check."
+    assert [c["name"] for c in calls] == ["a", "b"] and json.loads(calls[1]["arguments"]) == {"x": 1}
+
+
+def test_split_tool_calls_malformed_kept_as_content():
+    text = "pre <tool_call>{broken json</tool_call> post"
+    content, calls = serve.split_tool_calls(text)
+    assert calls == [] and content == text
+
+
+def test_stream_emits_tool_calls_incrementally():
+    st = mk(tools=TOOLS)
+    toks = ids('Checking.<tool_call>\n{"name": "get_weather", "arguments": {"city": "Oslo"}}\n</tool_call>\n'
+               '<tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>')
+    first_call_at = None
+    out = []
+    for k in range(len(toks)):
+        got = st.feed(toks[k:k + 1])
+        if first_call_at is None and any(f == "tool_call" for f, _ in got):
+            first_call_at = k
+        out += got
+    out += st.finish()
+    calls = [v for f, v in out if f == "tool_call"]
+    assert [c["index"] for c in calls] == [0, 1]
+    assert all(c["type"] == "function" and c["id"].startswith("call_") for c in calls)
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Oslo"}
+    assert json.loads(calls[1]["function"]["arguments"]) == {"days": 2}
+    assert first_call_at is not None and first_call_at < len(toks) // 2 + 20  # emitted before generation ended
+    assert joined(out, "content") == "Checking."
+    assert st.counts["tool"] > 0 and st.tool_calls == calls
+
+
+def test_stream_tool_held_stop_prefix_flushed_before_tool():
+    st = mk(stop=["<<"])
+    out = run(st, ids('x <<y'))
+    assert joined(out, "content") == "x " and st.stopped
+    st = mk(stop=["!!"])
+    out = run(st, ids('hi !<tool_call>{"name": "f", "arguments": {}}</tool_call>'))
+    assert [f for f, _ in out] == ["content"] * 4 + ["tool_call"]   # held "!" released before the tool call
+    assert joined(out, "content") == "hi !"
+
+
+def test_stream_malformed_tool_surfaces_as_content():
+    st = mk()
+    out = run(st, ids("<tool_call>{oops}</tool_call>"))
+    assert st.tool_calls == [] and joined(out, "content") == "<tool_call>{oops}</tool_call>"
+
+
+def test_stream_unterminated_tool_surfaces_at_finish():
+    st = mk()
+    out = run(st, ids('<tool_call>{"name": "f", "argu'))
+    assert st.tool_calls == [] and joined(out, "content") == '<tool_call>{"name": "f", "argu'
+
+
+# ----------------------------------------------------------------------------------------------- request helpers
+def test_extract_content_text_parts():
+    assert serve.extract_content_and_images(None, []) is None
+    assert serve.extract_content_and_images("s", []) == "s"
+    parts = [{"type": "text", "text": "a"}, {"type": "input_text", "text": "b"}, {"type": "other"}, "junk"]
+    assert serve.extract_content_and_images(parts, []) == "ab"
+
+
+def test_extract_content_images(monkeypatch):
+    parts = [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:x"}},
+             {"type": "input_image", "image_url": "http://y"}]
+    monkeypatch.setattr(serve, "VISION", None)
+    monkeypatch.setattr(serve, "VISION_SWAP", 0)
+    imgs = []
+    assert serve.extract_content_and_images(parts, imgs) == [{"type": "text", "text": "see"}] and imgs == []
+    monkeypatch.setattr(serve, "VISION", object())
+    imgs = []
+    out = serve.extract_content_and_images(parts, imgs)
+    assert out == [{"type": "text", "text": "see"}, {"type": "image"}, {"type": "image"}]
+    assert imgs == ["data:x", "http://y"]
+
+
+def test_norm_messages():
+    msgs = [{"role": "developer", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "q"}]},
+            {"role": "assistant", "content": "a", "reasoning": "r"}]
+    out, imgs = serve.norm_messages(msgs)
+    assert out[0] == {"role": "system", "content": "sys"}
+    assert out[1]["content"] == "q"
+    assert out[2]["reasoning_content"] == "r" and "reasoning" not in out[2]
+    assert msgs[0]["role"] == "developer" and imgs == []   # input not mutated
+
+
+def test_effort_of(monkeypatch):
+    monkeypatch.setattr(serve.A, "effort", "high")
+    assert serve.effort_of({}) == "high"
+    assert serve.effort_of({"reasoning_effort": "minimal"}) == "low"
+    assert serve.effort_of({"reasoning_effort": "none"}) == "off"
+    assert serve.effort_of({"reasoning_effort": "xhigh"}) == "xhigh"
+    assert serve.effort_of({"reasoning_effort": "low", "reasoning": {"effort": "medium"}}) == "high"
+    assert serve.effort_of({"reasoning_effort": "bogus"}) == "high"
+
+
+def test_sse_chunk_bytes_framing():
+    b = serve.sse_chunk_bytes("id1", 5, "m", {"content": "hé"}, finish="stop", usage={"total_tokens": 3})
+    size, rest = b.split(b"\r\n", 1)
+    payload = rest[:-2]
+    assert rest.endswith(b"\r\n") and int(size, 16) == len(payload)
+    assert payload.startswith(b"data: ") and payload.endswith(b"\n\n")
+    obj = json.loads(payload[6:])
+    assert obj["object"] == "chat.completion.chunk" and obj["model"] == "m"
+    assert obj["choices"] == [{"index": 0, "delta": {"content": "hé"}, "finish_reason": "stop"}]
+    assert obj["usage"] == {"total_tokens": 3}
+    assert "usage" not in json.loads(serve.sse_chunk_bytes("i", 0, "m", {})[serve.sse_chunk_bytes("i", 0, "m", {}).index(b"data: ") + 6:-4])
+    assert serve.SSE_DONE.endswith(b"0\r\n\r\n") and b"data: [DONE]" in serve.SSE_DONE
+
+
+# ----------------------------------------------------------------------------------------------- engine + handler
+class FakeProc:
+    def __init__(self, lines):
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO("".join(lines))
+
+    def poll(self):
+        return None
+
+
+def fake_engine(lines):
+    e = serve.Engine.__new__(serve.Engine)
+    e.p, e.ctx, e.phase, e.phase_detail, e.phase_since, e.last_used = FakeProc(lines), 4096, "idle", {}, 0, 0
+    import threading
+    e.lock = threading.Lock()
+    return e
+
+
+ENGINE_LINES = ["R 0 3 1.0\n", "T 1065 1066\n", "T 1067 1068\n", "T 1069\n", "D length 5 2.0 3\n", "S 1 2 3 4 5 6\n"]
+
+
+def test_engine_generate_full():
+    e = fake_engine(ENGINE_LINES)
+    evs = list(e.generate([1, 2, 3], 5, 0.0, 1.0, 0, 1))
+    assert [k for k, _ in evs] == ["R", "T", "T", "T", "D"] and e.phase == "idle"
+    assert e.p.stdout.readline().startswith("S ")
+
+
+def test_engine_generate_early_close_drains():
+    e = fake_engine(ENGINE_LINES)
+    g = e.generate([1, 2, 3], 5, 0.0, 1.0, 0, 1)
+    next(g), next(g)
+    g.close()
+    assert e.phase == "idle"
+    assert e.p.stdout.readline().startswith("S "), "tail of the abandoned request must be consumed"
+
+
+class FakeSock(io.BytesIO):
+    def __init__(self, fail_after=None):
+        super().__init__()
+        self.writes, self.fail_after = 0, fail_after
+
+    def write(self, b):
+        self.writes += 1
+        if self.fail_after is not None and self.writes > self.fail_after:
+            raise BrokenPipeError(32, "Broken pipe")
+        return super().write(b)
+
+
+def mk_handler(sock):
+    h = serve.H.__new__(serve.H)
+    h.wfile, h.request_version, h.requestline, h.close_connection = sock, "HTTP/1.1", "POST", False
+    h.client_address, h.command = ("127.0.0.1", 0), "POST"
+    return h
+
+
+@pytest.fixture
+def served(monkeypatch, tmp_path):
+    monkeypatch.setattr(serve.A, "log", str(tmp_path / "log.jsonl"))
+    monkeypatch.setattr(serve, "TOK", FakeTok())
+    monkeypatch.setattr(serve, "THINK_C", THINK_C)
+    monkeypatch.setattr(serve, "TOOL_O", TOOL_O)
+    monkeypatch.setattr(serve, "Q", None)
+
+    def go(text, stream, stop=None, fail_after=None, reason="stop"):
+        toks = ids(text)
+        lines = ["R 0 3 1.0\n"] + [f"T {t}\n" for t in toks] + [f"D {reason} {len(toks)} 2.0 3\n", "S 1 2 3 4 5 6\n"]
+        e = fake_engine(lines)
+        monkeypatch.setattr(serve, "ENGINE", e)
+        sock = FakeSock(fail_after)
+        h = mk_handler(sock)
+        h._run([1, 2, 3], False, 100, 0.0, 1.0, 0, 1, stream, "rid", 0, {}, stop=stop)
+        return h, sock.getvalue(), e
+
+    return go
+
+
+def sse_events(raw):
+    evs = []
+    for line in raw.split(b"\n"):
+        if line.startswith(b"data: {"):
+            evs.append(json.loads(line[6:]))
+    return evs
+
+
+def test_run_nonstream_stop(served):
+    h, raw, e = served("Hello STOP world", stream=False, stop=["STOP"])
+    body = json.loads(raw.split(b"\r\n\r\n", 1)[1])
+    ch = body["choices"][0]
+    assert ch["message"]["content"] == "Hello " and ch["finish_reason"] == "stop"
+    assert body["usage"]["completion_tokens"] == len("Hello STOP")
+    assert e.p.stdout.readline().startswith("S ") and e.phase == "idle"
+
+
+def test_run_stream_stop_and_done(served):
+    h, raw, e = served("abcXYZdef", stream=True, stop="XYZ")
+    evs = sse_events(raw)
+    text = "".join(ev["choices"][0]["delta"].get("content", "") for ev in evs)
+    assert text == "abc" and evs[-1]["choices"][0]["finish_reason"] == "stop"
+    assert raw.endswith(serve.SSE_DONE) and e.p.stdout.readline().startswith("S ")
+
+
+def test_run_stream_tool_calls(served):
+    h, raw, e = served('ok<tool_call>{"name": "f", "arguments": {"a": 1}}</tool_call>', stream=True)
+    evs = sse_events(raw)
+    tcs = [tc for ev in evs for tc in ev["choices"][0]["delta"].get("tool_calls", [])]
+    assert len(tcs) == 1 and tcs[0]["index"] == 0 and tcs[0]["function"]["name"] == "f"
+    assert evs[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_run_nonstream_tool_calls(served):
+    h, raw, e = served('<tool_call>{"name": "f", "arguments": {}}</tool_call>', stream=False, reason="stop")
+    ch = json.loads(raw.split(b"\r\n\r\n", 1)[1])["choices"][0]
+    assert ch["finish_reason"] == "tool_calls" and ch["message"]["content"] is None
+    assert ch["message"]["tool_calls"][0]["function"] == {"name": "f", "arguments": "{}"}
+    assert "index" not in ch["message"]["tool_calls"][0]
+
+
+def test_run_length_finish(served):
+    h, raw, e = served("abc", stream=False, reason="length")
+    assert json.loads(raw.split(b"\r\n\r\n", 1)[1])["choices"][0]["finish_reason"] == "length"
+
+
+def test_run_client_disconnect_is_clean(served, capsys):
+    h, raw, e = served("a long reply " * 5, stream=True, fail_after=6)
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and "client disconnected" in err
+    assert h.close_connection is True
+    assert e.phase == "idle" and e.p.stdout.readline().startswith("S "), "engine must be drained after disconnect"

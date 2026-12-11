@@ -1,32 +1,44 @@
 #!/usr/bin/env python3
 """Live stats dashboard for a running scoria server.
 
-Aggregates three sources into one JSON feed the browser polls every few seconds:
-  * the request log written by serve.py  (per-request timings, decode speed, cache reuse, MTP acceptance)
-  * the server's /cache endpoint         (prefix-cache residency right now)
+Aggregates four sources into one JSON feed the browser polls every few seconds:
+  * the request log written by serve.py  (per-request timings, decode speed, prefix hit rate, MTP acceptance)
+  * the server's /cache endpoint         (prefix-cache residency, hits, budget utilisation right now)
+  * the SSD prefix-cache directory       (--cache-dir: *.sckv snapshots + blocks/*.blk 512-token KV blocks)
   * rocm-smi                             (GPU utilisation, VRAM, temps, power, clocks, fan)
 
 Self-contained: standard library only, no build step, no CDN. The page is one HTML file with
 inline SVG charts. Degrades gracefully: server offline -> log + GPU still render; log missing ->
-live cards still; no rocm-smi -> sysfs fallback.
+live cards still; no rocm-smi -> sysfs fallback. Importable without side effects (tests/py/test_dashboard.py).
 
 usage: dashboard.py [--port 8095] [--host 127.0.0.1] [--backend http://127.0.0.1:8090] [--log FILE]
+                    [--cache-dir DIR]
 """
-import argparse, glob, json, os, re, subprocess, threading, time, urllib.request
+import argparse, glob, json, os, re, shutil, subprocess, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                                    # .../scoria
 WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(ROOT))  # repo parent (models, refout, ...)
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--port", type=int, default=8095)
-ap.add_argument("--host", default="127.0.0.1")
-ap.add_argument("--backend", default="http://127.0.0.1:8090", help="base URL of the serve.py server")
-ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"), help="serve.py request log (JSONL)")
-ap.add_argument("--gpu-ttl", type=int, default=3, help="min seconds between rocm-smi calls")
-ap.add_argument("--no-gpu", action="store_true", help="do not probe the GPU")
-A = ap.parse_args()
+CACHE_BLK_TOK = 512  # tokens per content-addressed SSD KV block (scoria_serve.cpp CACHE_BLK_TOK)
+
+
+def build_parser():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--backend", default="http://127.0.0.1:8090", help="base URL of the serve.py server")
+    ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"), help="serve.py request log (JSONL)")
+    ap.add_argument("--cache-dir", default=os.environ.get("SCORIA_CACHE_DIR", ""),
+                    help="serve.py --cache-dir to report SSD prefix-cache usage for (default $SCORIA_CACHE_DIR)")
+    ap.add_argument("--ssd-ttl", type=int, default=10, help="min seconds between SSD cache directory scans")
+    ap.add_argument("--gpu-ttl", type=int, default=3, help="min seconds between rocm-smi calls")
+    ap.add_argument("--no-gpu", action="store_true", help="do not probe the GPU")
+    return ap
+
+
+A = build_parser().parse_args([])  # defaults on import; __main__ re-parses sys.argv via configure()
 BE = A.backend.rstrip("/")
 
 
@@ -47,11 +59,11 @@ class LogStore:
             try:
                 size = os.path.getsize(self.path)
             except FileNotFoundError:
-                self.recs, self.off, self.buf, self.load = [], 0, b"", False
+                self.recs, self.off, self.buf, self.loaded = [], 0, b"", False
                 return
             if size < self.off:                        # truncated / rotated -> reload
                 self.off, self.buf, self.recs = 0, b"", []
-            if size == self.off and self.load:         # nothing new
+            if size == self.off and self.loaded:       # nothing new
                 return
             with open(self.path, "rb") as f:
                 f.seek(self.off)
@@ -73,7 +85,7 @@ class LogStore:
                 ph = r.get("phases") or {}
                 d["think"], d["content"], d["tool"] = ph.get("think", 0), ph.get("content", 0), ph.get("tool", 0)
                 self.recs.append(d)
-            self.load = True
+            self.loaded = True
             if len(self.recs) > self.cap:
                 self.recs = self.recs[-self.cap:]
 
@@ -183,13 +195,100 @@ def _get_json(url, timeout=3):
         return json.load(r)
 
 
+def _ratio(num, den, nd=4):
+    """num/den rounded, or None when the denominator is missing/zero."""
+    return round(num / den, nd) if den else None
+
+
+def cache_utilization(c):
+    """Derive budget utilisation fields from a raw /cache reply (entries, used_mb, budget_mb, hits, reused_tokens).
+    Returns a new dict; the input is not modified."""
+    c = dict(c)
+    used, budget = float(c.get("used_mb") or 0), float(c.get("budget_mb") or 0)
+    entries, hits = int(c.get("entries") or 0), int(c.get("hits") or 0)
+    c["util_pct"] = round(100 * used / budget, 1) if budget > 0 else None
+    c["free_mb"] = round(max(0.0, budget - used), 1) if budget > 0 else None
+    c["avg_entry_mb"] = round(used / entries, 2) if entries else None
+    c["avg_reused_per_hit"] = round((c.get("reused_tokens") or 0) / hits, 1) if hits else None
+    return c
+
+
+def prefix_metrics(recs, window=50):
+    """Prefix-cache hit rate from the request log. A request is a hit when it reused >= 1 cached prompt token.
+    token_reuse is the fraction of all prompt tokens served from cache; recent_* covers the last `window` requests.
+    saved_prefill_s estimates prefill time avoided at the observed overall prefill throughput."""
+    n = len(recs)
+    hits = sum(1 for r in recs if (r.get("reused") or 0) > 0)
+    prompt = sum(r.get("prompt") or 0 for r in recs)
+    reused = sum(r.get("reused") or 0 for r in recs)
+    pf_tok = sum(r.get("prefilled") or 0 for r in recs)
+    pf_ms = sum(r.get("prefill_ms") or 0 for r in recs)
+    tail = sorted(recs, key=lambda r: r.get("t") or 0)[-window:] if window else []
+    t_hits = sum(1 for r in tail if (r.get("reused") or 0) > 0)
+    t_prompt = sum(r.get("prompt") or 0 for r in tail)
+    tps = pf_tok / (pf_ms / 1000) if pf_ms and pf_tok else None
+    return {"requests": n, "hits": hits, "misses": n - hits,
+            "hit_rate": _ratio(hits, n), "token_reuse": _ratio(reused, prompt),
+            "reused_tokens": reused, "prompt_tokens": prompt,
+            "recent_n": len(tail), "recent_hit_rate": _ratio(t_hits, len(tail)),
+            "recent_token_reuse": _ratio(sum(r.get("reused") or 0 for r in tail), t_prompt),
+            "saved_prefill_s": round(reused / tps, 1) if tps else None}
+
+
+def scan_ssd_cache(cache_dir):
+    """Walk a scoria-serve --cache-dir: *.sckv snapshot files at the top level plus content-addressed 512-token KV
+    blocks in blocks/<16 hex>.blk (shared between snapshots). Reports counts, bytes and filesystem headroom."""
+    if not cache_dir:
+        return {"available": False, "error": "no --cache-dir configured"}
+    d = os.path.expanduser(cache_dir)
+    if not os.path.isdir(d):
+        return {"available": False, "dir": d, "error": "cache dir not found"}
+    snaps = snap_b = blks = blk_b = 0
+    newest = None
+    for path, is_blk in [(p, False) for p in glob.glob(os.path.join(d, "*.sckv"))] + \
+                        [(p, True) for p in glob.glob(os.path.join(d, "blocks", "*.blk"))]:
+        if is_blk and len(os.path.basename(path)) != 20:      # 16 hex digits + ".blk"
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:                                       # evicted between glob and stat
+            continue
+        if is_blk:
+            blks, blk_b = blks + 1, blk_b + st.st_size
+        else:
+            snaps, snap_b = snaps + 1, snap_b + st.st_size
+            newest = st.st_mtime if newest is None else max(newest, st.st_mtime)
+    out = {"available": True, "dir": d, "snapshots": snaps, "blocks": blks,
+           "snapshot_mb": round(snap_b / 2**20, 1), "block_mb": round(blk_b / 2**20, 1),
+           "total_gb": round((snap_b + blk_b) / 2**30, 3), "block_tokens": blks * CACHE_BLK_TOK,
+           "avg_block_mb": round(blk_b / blks / 2**20, 2) if blks else None, "newest_t": newest}
+    try:
+        du = shutil.disk_usage(d)
+        out.update(fs_total_gb=round(du.total / 2**30, 1), fs_free_gb=round(du.free / 2**30, 1),
+                   fs_used_pct=round(100 * du.used / du.total, 1) if du.total else None)
+    except OSError:
+        pass
+    return out
+
+
+_ssd_lock = threading.Lock()
+_ssd_cache = {"t": 0.0, "data": None}
+
+
+def ssd_stats():
+    now = time.time()
+    with _ssd_lock:
+        if _ssd_cache["data"] is None or now - _ssd_cache["t"] >= A.ssd_ttl:
+            _ssd_cache["t"], _ssd_cache["data"] = now, scan_ssd_cache(A.cache_dir)
+        return _ssd_cache["data"]
+
+
 def cache_stats():
     try:
         c = _get_json(BE + "/cache", timeout=2.5)
         if isinstance(c, dict) and "entries" in c:
+            c = cache_utilization(c)
             c["available"] = True
-            budget = c.get("budget_mb") or 0
-            c["util_pct"] = round(100 * (c.get("used_mb") or 0) / budget, 1) if budget else None
             return c
         return {"available": False, "error": str(c)}
     except Exception as e:
@@ -335,7 +434,7 @@ PAGE = r"""<!DOCTYPE html>
 <title>scoria · stats</title>
 <style>
 :root{--bg:#0b0e14;--panel:#131a24;--panel2:#1c2534;--line:#243044;--fg:#e6edf3;--mute:#8b98ab;
---acc:#f2a33c;--blue:#4aa3ff;--green:#3fb950;--purple:#b085f5;--orange:#f0883e;--warn:#d29922;--bad:#f85149}
+--muted:#8b98ab;--acc:#f2a33c;--blue:#4aa3ff;--green:#3fb950;--purple:#b085f5;--orange:#f0883e;--warn:#d29922;--bad:#f85149}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .wrap{max-width:1180px;margin:0 auto;padding:18px 18px 50px}
@@ -391,6 +490,7 @@ tbody tr:last-child td{border-bottom:none}
 <div class="grid cards">
   <div class="card" id="c-gpu"><h2>GPU</h2><div class="sub">probing…</div></div>
   <div class="card" id="c-cache"><h2>Prefix cache</h2><div class="sub">—</div></div>
+  <div class="card" id="c-ssd"><h2>SSD block cache</h2><div class="sub">—</div></div>
   <div class="card" id="c-server"><h2>Server</h2><div class="sub">—</div></div>
 </div>
 
@@ -479,8 +579,9 @@ function render(d){
     kpi(f1(a.tok_s.avg)+' <small>tok/s</small>','avg decode speed','<div class="s">best '+f1(a.tok_s.best)+' · median '+f1(a.tok_s.med)+' · p90 '+f1(a.tok_s.p90)+'</div>')+
     kpi(f0(a.prefill_tps.overall)+' <small>tok/s</small>','prefill throughput','<div class="s">best request '+f0(a.prefill_tps.best)+' tok/s</div>')+
     kpi(pctv(a.accept_rate),'MTP accept rate','<div class="s">'+fmt(a.total_accepted)+' of '+fmt(a.total_drafted)+' drafted</div>')+
-    kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">'+fmt(a.total_reused)+' of '+fmt(a.total_prompt)+' prompt tok</div>');
-  renderGpu(d.gpu);renderCache(d.cache);renderServer(sv);
+    kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">'+fmt(a.total_reused)+' of '+fmt(a.total_prompt)+' prompt tok</div>')+
+    kpi(pctv(d.prefix&&d.prefix.hit_rate),'prefix hit rate','<div class="s">last '+fmt(d.prefix&&d.prefix.recent_n)+': '+pctv(d.prefix&&d.prefix.recent_hit_rate)+'</div>');
+  renderGpu(d.gpu);renderCache(d.cache,d.prefix);renderSsd(d.ssd);renderServer(sv);
   renderSpeed(d.timeline);renderHist(d.hist);renderPhase(a.phases);renderMtp(a);renderTable(d.recent);
 }
 function kpi(v,l,s){return '<div class="kpi"><div class="v">'+v+'</div><div class="l">'+l+'</div>'+(s||'')+'</div>'}
@@ -506,18 +607,34 @@ function renderGpu(g){
   el.innerHTML=h;
 }
 
-function renderCache(c){
+function renderCache(c,p){
   const el=$('#c-cache');
-  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+((c&&c.error)||'server offline')+'</div>';return}
+  const hr=p&&p.requests?row('Hit rate (log)',pctv(p.hit_rate)+' · '+fmt(p.hits)+' / '+fmt(p.requests)+' req')+
+    (p.saved_prefill_s!=null?row('Prefill avoided','~'+f1(p.saved_prefill_s)+' s'):''):'';
+  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+((c&&c.error)||'server offline')+'</div>'+hr;return}
   const u=c.util_pct!=null?c.util_pct:0;
   el.innerHTML='<h2>Prefix cache</h2>'+
-    row('Entries',fmt(c.entries))+
-    row('Resident',f1(c.used_mb)+' / '+f0(c.budget_mb)+' MB')+
+    row('Entries',fmt(c.entries)+(c.avg_entry_mb!=null?' · '+f1(c.avg_entry_mb)+' MB avg':''))+
+    row('Resident',f1(c.used_mb)+' / '+f0(c.budget_mb)+' MB'+(c.util_pct!=null?' ('+f1(c.util_pct)+'%)':''))+
     '<div class="bar"><i style="width:'+Math.min(100,u)+'%;background:'+(u>90?'var(--bad)':BLUE)+'"></i></div>'+
-    '<div style="height:6px"></div>'+
-    row('Cache hits',fmt(c.hits))+
+    '<div style="height:6px"></div>'+hr+
+    row('Engine hits',fmt(c.hits)+(c.avg_reused_per_hit!=null?' · '+fmt(c.avg_reused_per_hit)+' tok/hit':''))+
     row('Tokens reused',fmt(c.reused_tokens))+
     row('Entry TTL',c.ttl_s+' s');
+}
+
+function renderSsd(s){
+  const el=$('#c-ssd');
+  if(!s||!s.available){el.innerHTML='<h2>SSD block cache</h2><div class="sub">'+((s&&s.error)||'not configured')+'</div>';return}
+  const u=s.fs_used_pct!=null?s.fs_used_pct:0;
+  el.innerHTML='<h2>SSD block cache</h2>'+
+    row('Snapshots',fmt(s.snapshots)+' · '+f1(s.snapshot_mb)+' MB')+
+    row('512-tok blocks',fmt(s.blocks)+' · '+f1(s.block_mb)+' MB')+
+    row('Block tokens',fmt(s.block_tokens))+
+    row('On disk',f1(s.total_gb)+' GB')+
+    (s.fs_total_gb!=null?row('Filesystem',f1(s.fs_free_gb)+' GB free / '+f0(s.fs_total_gb)+' GB')+
+      '<div class="bar"><i style="width:'+Math.min(100,u)+'%;background:'+(u>90?'var(--bad)':PURPLE)+'"></i></div>':'')+
+    '<div class="sub" style="margin-top:6px">'+s.dir+(s.newest_t?' · last write '+clock(s.newest_t):'')+'</div>';
 }
 
 function renderServer(s){
@@ -683,7 +800,8 @@ class H(BaseHTTPRequestHandler):
                 recs = LOG.snapshot()
                 agg, hist, timeline, recent = aggregate(recs)
                 self._json(200, {"now": time.time(), "log": A.log,
-                                 "server": server_info(), "cache": cache_stats(), "gpu": gpu_stats(),
+                                 "server": server_info(), "cache": cache_stats(), "ssd": ssd_stats(),
+                                 "prefix": prefix_metrics(recs), "gpu": gpu_stats(),
                                  "agg": agg, "hist": hist, "timeline": timeline, "recent": recent})
             else:
                 self._json(404, {"error": "not found"})
@@ -710,6 +828,16 @@ class H(BaseHTTPRequestHandler):
             pass
 
 
+def configure(argv=None):
+    """Parse CLI args and rebind the module-level config (A, BE, LOG) the handlers read."""
+    global A, BE, LOG
+    A = build_parser().parse_args(argv)
+    BE = A.backend.rstrip("/")
+    LOG = LogStore(A.log)
+    return A
+
+
 if __name__ == "__main__":
+    configure()
     print("scoria dashboard on http://%s:%d/  (backend %s, log %s)" % (A.host, A.port, BE, A.log), flush=True)
     ThreadingHTTPServer((A.host, A.port), H).serve_forever()

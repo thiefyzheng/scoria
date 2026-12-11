@@ -16,6 +16,83 @@ llama.cpp Vulkan (94 tok/s decode, 2.8K tok/s prefill with UD-Q4_K_XL, cannot ho
 Basalt's NVFP4 pack is KLD 0.097 on chat / 0.127 multilingual; the XTX has no FP4 units, so we owe nothing to FP4 and
 can buy finer scales instead.
 
+## Current architecture (2026-12)
+
+The sections after this one are the design log, in the order the decisions were made. This section is the summary of
+what is actually built. Measured numbers come from [PREFILL-RESULTS.md](PREFILL-RESULTS.md),
+[EXP-KV-STREAM.md](EXP-KV-STREAM.md) and [EXP-5060M-COMBINED.md](EXP-5060M-COMBINED.md).
+
+| Piece | What runs |
+|---|---|
+| Decode | Whole step in HIP graphs, MTP drafting. About 174 tok/s plain and 190–290 tok/s with MTP. |
+| Prefill | Chunked WMMA path (`Model::prefill_chunk`), 3.1K–4.6K tok/s for 512–32K tokens. |
+| Context | 64K–128K int8 KV in VRAM. Up to 1M with Host-RAM QSA KV streaming plus a GPU hot-group cache. |
+| Weights | `i8g64` dense. Experts are `g4u5d5`, `g5u5d5` (all-`q5g64`) or K-quant `q4k`/`q5k`/`q6k` repacked from a GGUF ([FORMAT.md](FORMAT.md)). |
+| Host RAM | PLE n-gram table (Q8_0, mlocked, or `MADV_RANDOM` in `--no-lock` mode), token embedding, the int8/fp16 KV stream, and prefix-cache snapshots. |
+| Vision | CPU BF16 ViT by default (zero XTX VRAM). Opt-in RTX 5060M ViT with `-DSCORIA_CUDA=ON --vision-device cuda`. |
+| Serving | `scoria-serve` plus `tools/serve.py` (OpenAI API), a 512-token block SSD prefix cache, and `tools/dashboard.py`. |
+
+**Chunked WMMA prefill.** Prompts longer than 16 tokens are prefilled in chunks of C = 1024 tokens, or 512 when free
+VRAM is short. One shared ~132 MiB `PrefillBuf` aliases the MoE, GDN and QSA scratch.
+
+- **Dense projections:** `gemm_i8g64` dequantizes int8 to f16 and runs `v_wmma_f32_16x16x16_f16`. On gfx1100, iu8
+  WMMA runs at the same rate and has 14× the error, so it was rejected.
+- **Routed experts:** a GPU counting sort builds tiles of up to 64 tokens per expert. A fused gate+up WMMA kernel
+  covers `q4g32`, `q5g64` and K-quants. The down projection and a fixed-order reduce are deterministic and use no
+  float atomics.
+- **GDN:** chunk-64 WY/UT GDN with a WMMA state recurrence.
+- **QSA:** batched attention reuses decode's `select_topk2`, so the attended set is identical.
+- **Staging:** CPU staging (embedding rows, 8-thread PLE gather) overlaps the previous chunk's GPU work.
+- **Last token only:** `lm_head` runs on just the last token.
+
+**1M context: Host-RAM QSA KV streaming.** It is on automatically when `--ctx > 131072`, and you can force it with
+`--kv-stream` / `SCORIA_KV_STREAM=1` or a profile.
+
+- **What lives where:** the full QSA K/V (int8 + scales, or fp16) for all 10 QSA layers, plus the MTP layer, sits in
+  mapped pinned host RAM (`hipHostMallocMapped`). At 1M tokens that is ~10.6 GiB, or ~11.7 GiB with MTP. Indexer
+  keys `Ik` stay in VRAM (640 MiB at 1M), so scoring and top-k never leave the GPU.
+- **Top-k selection:** `select_topk2` gained a streaming radix-select for more than 65,536 groups.
+- **Hot-group cache:** each QSA layer keeps a direct-mapped cache (`--kv-cache-g` / `SCORIA_KV_CACHE_G`, a power of
+  2 ≥ 512, default 8,192 groups = 32K tokens). It uses a `tag[]` claim protocol (`atomicExch(-2)`). `cache_fetch`
+  runs right after selection inside the graph and needs no host sync.
+- **Misses:** a slot collision reads straight from mapped host memory, so results are bit-exact with VRAM-only KV.
+  Decode keeps 97–99% of its speed on real prompts (step-to-step group locality is about 98%), and runs at
+  74.8 tok/s at 1M.
+
+**Quality profiles.** `--profile` picks a pack and runtime pair (`convert.py`, `serve.py`, `scoria-run` and
+`scoria-serve` all take the flag). With a profile, the context defaults to 256K.
+
+| Profile | Experts / dense | KV | Hot-group cache | VRAM |
+|---|---|---|---|---|
+| `q5-stream` (all-rounder) | `g5u5d5` (all `q5g64`, 5.25 bpw) / `i8g64` | streamed fp16 (int8 above 512K) | 8,192 groups | ~22.9–23.2 GiB |
+| `q5k-max` (max quality) | GGUF `Q5_K` (5.5 bpw, `--experts-gguf`) / `i8g64` | streamed int8 | 4,096 groups | ~23.5 GiB |
+
+**Prefix cache (`scoria-serve`).** Requests reuse a prefix in three ways: by continuing the live GPU state, by
+rewinding to GPU slot 0, or from an LRU + TTL `PrefixCache` of host snapshots (`--cache-mb`, `--cache-ttl`).
+
+- **SSD mode:** with `--cache-dir`, the cache persists to SSD as content-addressed 512-token KV blocks
+  (`blocks/<16 hex>.blk`), each named by a chained FNV-1a hash of every token up to and including that block.
+  Prompts that share a prefix share these blocks, and each block is refcounted. Every entry
+  also gets a `*.sckv` snapshot (`SCKV0002` header with GDN state + tail).
+- **Rebuild and reuse:** on restart the index is rebuilt and expired entries are purged. A pack signature (pack
+  path, size, kv8, MTP) keeps a cache from being reused with a different model.
+- **Pinning:** entries hit twice or more, and system/tool harness prefixes, are pinned. Pinned entries are exempt
+  from TTL and LRU eviction. Small ones also stay warm in RAM.
+- **Stats:** the `S` command (HTTP `/cache`) reports entries, MiB, budget, TTL, hits and reused tokens.
+  `tools/dashboard.py` adds the request-log hit rate, budget utilization and an on-disk scan of the SSD directory.
+
+**Vision offload.** The CPU path lazy-loads the checkpoint's BF16 ViT in the Python front end and costs no XTX VRAM.
+Multi-image requests are encoded one image at a time, which works because ViT attention is per-image. If an image
+runs out of memory on the 5060M, that image falls back to the CPU encoder. The embeddings are prefilled on the XTX with 3D mRoPE.
+
+With the CUDA build, the 5060M (via `tools/vision_5060m.py` / `libscoria_vision.so`, `--vision-mode bf16|fp8|nvfp4`)
+can also take 10–14 FP8+NVFP4 prefill layers (`SCORIA_5060M_LAYERS`), which is +19–27% text prefill at 8K–32K. Two
+modes exist:
+
+- **Path A:** resident ViT, 12 layers on the 5060M. Best for interactive multimodal use.
+- **Path B (`--vision-swap K`):** suspends K prefill layers so the ViT can load on demand. It adds ~295 ms per image
+  request.
+
 ## Model facts that set the budget (exact, from the checkpoint)
 
 - 40 layers: 30 gated-delta-net (linear attention, 16 K heads/32 V heads × 128), 10 QSA sparse attention
@@ -81,6 +158,10 @@ drafting on/off. DFlash 2 drafter later if MTP acceptance on code/JSON is the li
 4. Prefill path (WMMA), KV int8, 256K context.
 5. Calibrated rounding (imatrix/GPTQ), bit allocation under the VRAM budget, KLD suite vs BF16.
 6. MTP drafting, OpenAI-compatible server.
+
+Status: 0–4 and 6 are done, and context went past 256K to 1M through KV streaming. For 5, the KLD suite and the bit
+allocation are done: the result was `q5g64` and GGUF K-quant experts. Imatrix-weighted scale search did not lower
+KLD, so bits beat rounding. GPTQ was not pursued (see the expert sweeps below).
 
 ## Measured on the XTX (milestone 0, 2026-12-09)
 
@@ -154,7 +235,7 @@ hc_up + gated mix 4.2 µs (naive 9.9); hc_down as split-K partials with per-stre
 (naive 9.5), and it moves into the epilogue of the stage that writes the residual. Float atomics need
 `-munsafe-fp-atomics` (else CAS loops: 20–45 µs); LDS float atomics under 16-way contention cost ~28 µs.
 
-## Vision (later milestone)
+## Vision (original plan; implemented, see "Current architecture")
 
 Vision tower: 27-layer ViT (hidden 1152, ~450 M params), 0.89 GB BF16. It runs outside the XTX as a small
 PyTorch worker using the checkpoint's own vision module; image embeddings (≤ 16K tokens × 2048 × fp16 ≈ 64 MB,
@@ -177,8 +258,8 @@ Freeing 0.9 GB of XTX VRAM is worth ~60K tokens of context or ~+0.2 bpw on exper
 - Never loaded: anything text decoding does not use (vision merger, video helpers).
 - Stays on the GPU despite being small: PLE key/value projections (42 MB; input depends on the just-sampled token,
   a CPU hop would add ~1 ms/step), MTP routed experts (per-draft-step round trip).
-- Future lever for 512K–1M context, not free: KV in pinned host RAM with a GPU cache of selected QSA blocks
-  (~20 MB/token of selected cells at 256K; indexer keys must stay resident since they are scanned in full).
+- Lever for 512K–1M context: KV in pinned host RAM with a GPU cache of selected QSA blocks; indexer keys must stay
+  resident since they are scanned in full. **Built** as Host-RAM QSA KV streaming (see "Current architecture").
 
 ## Cross-GPU path on this machine (measured in ~/dlss-offload, 2026-11-28)
 
@@ -319,3 +400,7 @@ another ~0.1 GiB.
 
 These are budget estimates; measure them on the real pack before choosing. Next steps for quality are better 4-bit
 rounding (asymmetric/K-quant-style or GPTQ) for gate, and the packed q5g64 format plus kernels.
+
+Outcome: the packed `q5g64` format and kernels shipped, along with `g4u5d5` (5.0 bpw, 128K in VRAM). KV streaming
+then moved the KV cache out of VRAM, which freed enough room for `g5u5d5` (all `q5g64`, 5.25 bpw, profile
+`q5-stream`). The same room also fits GGUF K-quant experts (`q5k-max`, Q5_K 5.5 bpw) with no requantization.

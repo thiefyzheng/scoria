@@ -1,0 +1,274 @@
+"""Zero-GPU tests for tools/dashboard.py: request-log tailing, aggregation, prefix-cache hit rate, cache budget
+utilisation, SSD block-cache directory scan and the /api/stats HTTP feed (backend offline, GPU probing off).
+
+Run: python3 -m pytest -v tests/py/test_dashboard.py
+"""
+import json
+import os
+import sys
+import threading
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import dashboard as D  # noqa: E402  (import must not parse sys.argv, touch the GPU or the network)
+
+
+def rec(t, prompt=1000, reused=0, prefill_ms=100.0, n_gen=50, tok_s=80.0, **kw):
+    r = {"t": t, "prompt": prompt, "reused": reused, "prefilled": prompt - reused, "prefill_ms": prefill_ms,
+         "n_gen": n_gen, "tok_s": tok_s, "steps": 25, "drafted": 40, "accepted": 30, "reason": "stop",
+         "effort": "high", "tool_calls": 0, "phases": {"think": 10, "content": 40, "tool": 0}}
+    r.update(kw)
+    return r
+
+
+# --------------------------------------------------------------------------- import / config
+def test_import_uses_defaults_without_argv():
+    assert D.A.port == 8095 and D.A.no_gpu is False
+    assert D.BE == "http://127.0.0.1:8090"
+
+
+def test_configure_rebinds_globals(tmp_path, monkeypatch):
+    for k in ("A", "BE", "LOG"):
+        monkeypatch.setattr(D, k, getattr(D, k))       # restored after the test
+    log = tmp_path / "x.jsonl"
+    D.configure(["--backend", "http://h:1/", "--log", str(log), "--cache-dir", str(tmp_path), "--no-gpu"])
+    assert D.BE == "http://h:1" and D.A.cache_dir == str(tmp_path) and D.A.no_gpu
+    assert D.LOG.path == str(log)
+
+
+# --------------------------------------------------------------------------- LogStore
+def test_logstore_missing_then_empty_file(tmp_path):
+    p = tmp_path / "log.jsonl"
+    s = D.LogStore(str(p))
+    s.refresh()
+    assert s.snapshot() == [] and s.loaded is False
+    p.write_text("")
+    s.refresh()                                         # empty file: size == off == 0 must not crash
+    s.refresh()
+    assert s.snapshot() == [] and s.loaded is True
+
+
+def test_logstore_incremental_partial_lines_and_junk(tmp_path):
+    p = tmp_path / "log.jsonl"
+    full = json.dumps(rec(1, text="drop me")) + "\n"
+    p.write_text(full + "not json\n[1,2]\n" + json.dumps(rec(2))[:10])   # trailing partial line
+    s = D.LogStore(str(p))
+    s.refresh()
+    got = s.snapshot()
+    assert len(got) == 1 and "text" not in got[0]
+    assert got[0]["think"] == 10 and got[0]["content"] == 40 and got[0]["tool"] == 0
+    with open(p, "a") as f:
+        f.write(json.dumps(rec(2))[10:] + "\n")
+    s.refresh()
+    assert [r["t"] for r in s.snapshot()] == [1, 2]
+
+
+def test_logstore_truncation_reloads_and_cap(tmp_path):
+    p = tmp_path / "log.jsonl"
+    p.write_text("".join(json.dumps(rec(i)) + "\n" for i in range(10)))
+    s = D.LogStore(str(p), cap=4)
+    s.refresh()
+    assert [r["t"] for r in s.snapshot()] == [6, 7, 8, 9]
+    p.write_text(json.dumps(rec(99)) + "\n")            # rotated: smaller than the old offset
+    s.refresh()
+    assert [r["t"] for r in s.snapshot()] == [99]
+
+
+# --------------------------------------------------------------------------- prefix hit rate
+def test_prefix_metrics_empty():
+    m = D.prefix_metrics([])
+    assert m["requests"] == 0 and m["hit_rate"] is None and m["token_reuse"] is None
+    assert m["recent_hit_rate"] is None and m["saved_prefill_s"] is None
+
+
+def test_prefix_metrics_hits_and_token_reuse():
+    recs = [rec(1, reused=0), rec(2, reused=600), rec(3, reused=900), rec(4, reused=0)]
+    m = D.prefix_metrics(recs)
+    assert (m["hits"], m["misses"], m["hit_rate"]) == (2, 2, 0.5)
+    assert m["reused_tokens"] == 1500 and m["prompt_tokens"] == 4000
+    assert m["token_reuse"] == pytest.approx(0.375)
+    # prefilled = 1000+400+100+1000 = 2500 tok in 0.4 s -> 6250 tok/s; 1500 reused tok ~ 0.24 s avoided
+    assert m["saved_prefill_s"] == pytest.approx(0.2, abs=0.05)
+
+
+def test_prefix_metrics_recent_window_uses_latest_by_time():
+    recs = [rec(t, reused=(500 if t >= 8 else 0)) for t in range(10)]
+    recs.reverse()                                       # log order must not matter
+    m = D.prefix_metrics(recs, window=4)
+    assert m["recent_n"] == 4 and m["recent_hit_rate"] == 0.5
+    assert m["recent_token_reuse"] == pytest.approx(0.25)
+    assert m["hit_rate"] == 0.2
+
+
+def test_prefix_metrics_tolerates_missing_fields():
+    m = D.prefix_metrics([{"t": 1}, {"reused": None, "prompt": None}, {"reused": 5, "prompt": 10}])
+    assert m["hits"] == 1 and m["hit_rate"] == pytest.approx(1 / 3, abs=1e-4)
+    assert m["token_reuse"] == 0.5 and m["saved_prefill_s"] is None
+
+
+# --------------------------------------------------------------------------- /cache utilisation
+def test_cache_utilization_derives_fields_without_mutating():
+    raw = {"loaded": True, "entries": 4, "used_mb": 3072.0, "budget_mb": 4096.0, "ttl_s": 1800,
+           "hits": 8, "reused_tokens": 40000}
+    c = D.cache_utilization(raw)
+    assert "util_pct" not in raw
+    assert c["util_pct"] == 75.0 and c["free_mb"] == 1024.0
+    assert c["avg_entry_mb"] == 768.0 and c["avg_reused_per_hit"] == 5000.0
+    assert c["ttl_s"] == 1800
+
+
+@pytest.mark.parametrize("raw", [
+    {"entries": 0, "used_mb": 0.0, "budget_mb": 0.0, "hits": 0, "reused_tokens": 0},   # cache disabled
+    {"entries": 0},                                                                     # sparse reply
+])
+def test_cache_utilization_zero_budget_and_sparse(raw):
+    c = D.cache_utilization(raw)
+    assert c["util_pct"] is None and c["free_mb"] is None
+    assert c["avg_entry_mb"] is None and c["avg_reused_per_hit"] is None
+
+
+def test_cache_utilization_over_budget_clamps_free():
+    c = D.cache_utilization({"entries": 1, "used_mb": 5000.0, "budget_mb": 4096.0})
+    assert c["util_pct"] > 100 and c["free_mb"] == 0.0
+
+
+def test_cache_stats_backend_offline(monkeypatch):
+    monkeypatch.setattr(D, "BE", "http://127.0.0.1:1")
+    c = D.cache_stats()
+    assert c["available"] is False and c["error"]
+
+
+def test_cache_stats_online(monkeypatch):
+    monkeypatch.setattr(D, "_get_json", lambda url, timeout=3: {"entries": 2, "used_mb": 512.0,
+                                                                "budget_mb": 2048.0, "hits": 3, "reused_tokens": 9})
+    c = D.cache_stats()
+    assert c["available"] is True and c["util_pct"] == 25.0 and c["avg_reused_per_hit"] == 3.0
+
+
+# --------------------------------------------------------------------------- SSD block cache scan
+def mk_ssd(root, snaps=(), blocks=()):
+    (root / "blocks").mkdir(parents=True, exist_ok=True)
+    for name, size in snaps:
+        (root / name).write_bytes(b"\0" * size)
+    for name, size in blocks:
+        (root / "blocks" / name).write_bytes(b"\0" * size)
+
+
+def test_scan_ssd_cache_unconfigured_and_missing(tmp_path):
+    assert D.scan_ssd_cache("")["available"] is False
+    r = D.scan_ssd_cache(str(tmp_path / "nope"))
+    assert r["available"] is False and "not found" in r["error"]
+
+
+def test_scan_ssd_cache_counts_snapshots_and_blocks(tmp_path):
+    mib = 2**20
+    mk_ssd(tmp_path,
+           snaps=[("a.sckv", 2 * mib), ("b.sckv", mib), ("c.sckv.tmp", mib), ("notes.txt", mib)],
+           blocks=[("%016x.blk" % 1, 3 * mib), ("%016x.blk" % 2, 3 * mib),
+                   ("short.blk", mib), ("%016x.blk.tmp" % 3, mib)])
+    r = D.scan_ssd_cache(str(tmp_path))
+    assert r["available"] and r["dir"] == str(tmp_path)
+    assert (r["snapshots"], r["snapshot_mb"]) == (2, 3.0)
+    assert (r["blocks"], r["block_mb"], r["avg_block_mb"]) == (2, 6.0, 3.0)
+    assert r["block_tokens"] == 2 * D.CACHE_BLK_TOK == 1024
+    assert r["total_gb"] == pytest.approx(9 / 1024, abs=1e-3)
+    assert r["newest_t"] is not None
+    assert r["fs_total_gb"] > 0 and 0 <= r["fs_used_pct"] <= 100
+
+
+def test_scan_ssd_cache_empty_dir_and_no_blocks_subdir(tmp_path):
+    r = D.scan_ssd_cache(str(tmp_path))
+    assert r["available"] and r["snapshots"] == r["blocks"] == 0
+    assert r["avg_block_mb"] is None and r["newest_t"] is None and r["total_gb"] == 0
+
+
+def test_scan_ssd_cache_expands_user(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    mk_ssd(tmp_path / "kvcache", snaps=[("x.sckv", 10)])
+    r = D.scan_ssd_cache("~/kvcache")
+    assert r["available"] and r["snapshots"] == 1 and r["dir"] == str(tmp_path / "kvcache")
+
+
+def test_ssd_stats_is_rate_limited(tmp_path, monkeypatch):
+    monkeypatch.setattr(D.A, "cache_dir", str(tmp_path))
+    monkeypatch.setattr(D.A, "ssd_ttl", 3600)
+    monkeypatch.setitem(D._ssd_cache, "data", None)
+    monkeypatch.setitem(D._ssd_cache, "t", 0.0)
+    assert D.ssd_stats()["snapshots"] == 0
+    mk_ssd(tmp_path, snaps=[("n.sckv", 1)])
+    assert D.ssd_stats()["snapshots"] == 0               # cached within ttl
+    monkeypatch.setattr(D.A, "ssd_ttl", 0)
+    assert D.ssd_stats()["snapshots"] == 1
+
+
+# --------------------------------------------------------------------------- aggregate
+def test_aggregate_empty():
+    agg, hist, timeline, recent = D.aggregate([])
+    assert agg["requests"] == 0 and agg["accept_rate"] is None and agg["cache_reuse"] is None
+    assert agg["tok_s"]["avg"] is None and hist["counts"] == [] and timeline == [] and recent == []
+
+
+def test_aggregate_basic_and_histogram():
+    recs = [rec(i, reused=500 * (i % 2), tok_s=60.0 + i) for i in range(20)]
+    agg, hist, timeline, recent = D.aggregate(recs)
+    assert agg["requests"] == 20 and agg["accept_rate"] == 0.75
+    assert agg["cache_reuse"] == pytest.approx(0.25)
+    assert agg["tok_s"]["best"] == 79.0 and agg["tok_s"]["worst"] == 60.0
+    assert sum(hist["counts"]) == 20 and len(hist["counts"]) == 12
+    assert len(timeline) == 20 and timeline[1]["reuse"] == 0.5
+    assert len(recent) == 20 and recent[0]["t"] == 19
+    assert agg["phases"] == {"think": 0, "content": 0, "tool": 0}   # raw recs (not LogStore) carry no phase keys
+
+
+def test_pct_bounds():
+    assert D._pct([], 50) is None
+    assert D._pct([3, 1, 2], 0) == 1 and D._pct([3, 1, 2], 100) == 3 and D._pct([3, 1, 2], 50) == 2
+
+
+# --------------------------------------------------------------------------- HTTP feed
+@pytest.fixture
+def http(tmp_path, monkeypatch):
+    log = tmp_path / "serve-log.jsonl"
+    log.write_text("".join(json.dumps(rec(i, reused=(800 if i else 0))) + "\n" for i in range(3)))
+    mk_ssd(tmp_path / "kv", snaps=[("s.sckv", 100)], blocks=[("%016x.blk" % 7, 200)])
+    monkeypatch.setattr(D, "A", D.build_parser().parse_args(
+        ["--log", str(log), "--cache-dir", str(tmp_path / "kv"), "--no-gpu", "--ssd-ttl", "0"]))
+    monkeypatch.setattr(D, "BE", "http://127.0.0.1:1")      # nothing listens on port 1
+    monkeypatch.setattr(D, "LOG", D.LogStore(str(log)))
+    monkeypatch.setitem(D._srv_cache, "data", None)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), D.H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    yield "http://127.0.0.1:%d" % srv.server_address[1]
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_http_stats_offline_backend(http):
+    with urllib.request.urlopen(http + "/api/stats", timeout=10) as r:
+        assert r.headers["Content-Type"] == "application/json"
+        d = json.load(r)
+    assert d["server"]["online"] is False and d["cache"]["available"] is False
+    assert d["gpu"]["available"] is False
+    assert d["agg"]["requests"] == 3
+    assert d["prefix"]["hits"] == 2 and d["prefix"]["hit_rate"] == pytest.approx(0.6667, abs=1e-4)
+    assert d["ssd"]["available"] and d["ssd"]["snapshots"] == 1 and d["ssd"]["blocks"] == 1
+
+
+def test_http_page_and_404(http):
+    with urllib.request.urlopen(http + "/", timeout=10) as r:
+        page = r.read().decode()
+    assert "renderSsd" in page and "prefix hit rate" in page and 'id="c-ssd"' in page
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(http + "/nope", timeout=10)
+    assert e.value.code == 404
+
+
+def test_http_unload_proxies_backend_error(http):
+    req = urllib.request.Request(http + "/api/unload", data=b"", method="POST")
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=10)
+    assert e.value.code == 502 and "error" in json.load(e.value)

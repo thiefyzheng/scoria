@@ -3,68 +3,74 @@
 
 Front end only: Qwen's own chat encoder / response parser (the checkpoint's encoding_qwen4.py, via its tokenizer)
 renders the prompt and parses tool calls; build/scoria-serve runs the model (prefix reuse, sampling, drafting).
-Streams reasoning as `reasoning_content`, text as `content`, tool calls at the end. Every request is logged to a JSONL
+Streams reasoning as `reasoning_content`, text as `content`, and each tool call as soon as it closes; honours OpenAI
+`stop` sequences (held back across token boundaries so they never leak). Every request is logged to a JSONL
 file with its prompt reuse, prefill time and decode speed.
 
 usage: serve.py PACK [--port 8080] [--ctx 65536] [--model-dir DIR] [--log FILE] [--effort high]
 """
-import argparse, base64, hashlib, io, json, os, signal, struct, subprocess, sys, threading, time, urllib.request, uuid
+import argparse, base64, contextlib, hashlib, io, json, os, re, signal, struct, subprocess, sys, threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-
-ap = argparse.ArgumentParser()
-ap.add_argument("pack")
-ap.add_argument("--port", type=int, default=8080)
-ap.add_argument("--host", default="127.0.0.1")
-ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
-                help="VRAM/quality preset: q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache) "
-                     "or q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache)")
-ap.add_argument("--ctx", type=int, default=None, help="max context length (default 65536, or 262144 with --profile)")
-ap.add_argument("--kv", type=int, default=0)
-ap.add_argument("--kv-stream", action="store_true", help="enable Host-RAM QSA KV streaming")
-ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
 WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # repo parent: models, llama.cpp, data
-ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"))
-ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b")
-ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"))
-ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
-ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
-ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
-ap.add_argument("--cache-mb", type=int, default=4096, help="prefix cache budget in MiB (0 disables)")
-ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
-ap.add_argument("--cache-dir", default="", help="persist prefix cache snapshots to this SSD directory (empty = host RAM)")
-ap.add_argument("--idle-unload", type=int, default=0,
-                help="unload scoria-serve (freeing all VRAM) after N idle seconds; auto-reloads on next request (0 disables)")
-ap.add_argument("--lazy-load", action="store_true",
-                help="start HTTP server immediately without loading weights until the first request or POST /load")
-ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
-                help="enable vision encoder (default: on, CPU offload; use --vision-device cuda for opt-in 5060M)")
-ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda"],
-                help="vision encoder device: cpu (default, XTX-only systems) or cuda (opt-in RTX 5060M)")
-ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
-                help="CUDA vision encoder precision (when --vision-device cuda)")
-ap.add_argument("--vision-lib", default="",
-                help="path to libscoria_vision.so (default: next to --engine-bin)")
-ap.add_argument("--vision-swap", type=int, default=0,
-                help="Path B dynamic swap: suspend K prefill layers on 5060M and load vision on-demand (0 = resident Path A)")
-A = ap.parse_args()
-if A.ctx is None:
-    A.ctx = 262144 if A.profile else 65536
 
-from transformers import AutoTokenizer  # noqa: E402
 
-TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
-sys.path.insert(0, A.model_dir)
-import encoding_qwen4 as Q  # noqa: E402
+def build_parser():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("pack")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
+                    help="VRAM/quality preset: q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache) "
+                         "or q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache)")
+    ap.add_argument("--ctx", type=int, default=None, help="max context length (default 65536, or 262144 with --profile)")
+    ap.add_argument("--kv", type=int, default=0)
+    ap.add_argument("--kv-stream", action="store_true", help="enable Host-RAM QSA KV streaming")
+    ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
+    ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"))
+    ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b")
+    ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"))
+    ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
+    ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
+    ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
+    ap.add_argument("--cache-mb", type=int, default=4096, help="prefix cache budget in MiB (0 disables)")
+    ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
+    ap.add_argument("--cache-dir", default="", help="persist prefix cache snapshots to this SSD directory (empty = host RAM)")
+    ap.add_argument("--idle-unload", type=int, default=0,
+                    help="unload scoria-serve (freeing all VRAM) after N idle seconds; auto-reloads on next request (0 disables)")
+    ap.add_argument("--lazy-load", action="store_true",
+                    help="start HTTP server immediately without loading weights until the first request or POST /load")
+    ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
+                    help="enable vision encoder (default: on, CPU offload; use --vision-device cuda for opt-in 5060M)")
+    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda"],
+                    help="vision encoder device: cpu (default, XTX-only systems) or cuda (opt-in RTX 5060M)")
+    ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
+                    help="CUDA vision encoder precision (when --vision-device cuda)")
+    ap.add_argument("--vision-lib", default="",
+                    help="path to libscoria_vision.so (default: next to --engine-bin)")
+    ap.add_argument("--vision-swap", type=int, default=0,
+                    help="Path B dynamic swap: suspend K prefill layers on 5060M and load vision on-demand (0 = resident Path A)")
+    return ap
 
-GEN = json.load(open(os.path.join(A.model_dir, "generation_config.json")))
+
+# Runtime globals, filled by init(). Kept at module scope so the pure helpers below (Stream, StopMatcher, tool-call
+# parsing, SSE framing) import without a GPU, tokenizer or checkpoint -- see tests/py/.
+A = build_parser().parse_args(["<unset>"])
+TOK = Q = None
+GEN = {}
 IM_END, EOT = 248046, 248044
-THINK_O = TOK.tokenize_segment(Q.THINK_O, allow_special=True)[0]
-THINK_C = TOK.tokenize_segment(Q.THINK_C, allow_special=True)[0]
-TOOL_O = TOK.tokenize_segment(Q.TOOL_CALL_O, allow_special=True)[0]
+THINK_O = THINK_C = TOOL_O = None
 STOPS = [IM_END, EOT]
+ENGINE = None
+VISION = None
+VISION_LIB = ""
+VISION_SWAP = 0
+TOOL_CALL_O, TOOL_CALL_C = "<tool_call>", "</tool_call>"
+MAX_STOP_SEQS = 4
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+VisionEncoder5060M = VisionEncoderCPU = compute_mrope_3d = None
 
 
 class Engine:
@@ -241,6 +247,7 @@ class Engine:
         req = [max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
         self.p.stdin.write("G " + " ".join(str(x) for x in req) + "\n")
         self.p.stdin.flush()
+        finished = False
         try:
             gen_count = 0
             while True:
@@ -263,40 +270,34 @@ class Engine:
                     d = {"reason": f[1], "n_gen": int(f[2]), "decode_ms": float(f[3]), "steps": int(f[4])}
                     if len(f) > 6:
                         d["drafted"], d["accepted"] = int(f[5]), int(f[6])
+                    finished = True
                     yield "D", d
                     return
                 elif f[0] == "E":
+                    finished = True
                     raise RuntimeError("engine: " + line[2:].strip())
         finally:
+            if not finished and self.is_loaded():
+                self._drain_locked()
             self.last_used = time.monotonic()
             self.set_phase("idle" if self.is_loaded() else "unloaded")
 
-
-ENGINE = Engine()
-VISION = None
-VISION_LIB = ""
-VISION_SWAP = A.vision_swap if A.vision_device == "cuda" else 0
-if A.vision:
-    sys.path.insert(0, HERE)
-    from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
-    if A.vision_device == "cuda":
-        vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
-        if os.path.exists(vlib):
-            VISION_LIB = vlib
-            if VISION_SWAP <= 0:
-                try:
-                    VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
-                except Exception as e:
-                    print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
-                    VISION = VisionEncoderCPU(A.model_dir)
-            else:
-                print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
-        else:
-            print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
-            VISION = VisionEncoderCPU(A.model_dir)
-    else:
-        VISION = VisionEncoderCPU(A.model_dir)
-        print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
+    def _drain_locked(self):
+        """The caller abandoned a generation early (stop string hit, client disconnected). scoria-serve has no cancel
+        command, so consume its remaining T lines up to the closing D/E: otherwise the next request would read this
+        one's tail. Caller holds self.lock."""
+        self.set_phase("draining", dict(self.phase_detail))
+        try:
+            while True:
+                line = self.p.stdout.readline()
+                if not line:
+                    self.p = None
+                    return
+                if line[:1] in ("D", "E"):
+                    return
+        except Exception as e:
+            print(f"engine drain failed ({e}); restarting on next request", file=sys.stderr, flush=True)
+            self._stop_locked("drain failed")
 
 
 def load_pil_image(url: str):
@@ -418,40 +419,301 @@ def effort_of(body):
             "none": "off", "off": "off"}.get(e, A.effort)
 
 
-class Stream:
-    """Splits generated ids into reasoning / content / tool-call phases and yields text deltas."""
+def norm_stop(stop):
+    """Validates an OpenAI `stop` field (None | str | list of <= 4 str) into a list of non-empty strings."""
+    if stop is None:
+        return []
+    if isinstance(stop, str):
+        stop = [stop]
+    if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
+        raise ValueError("stop must be a string or a list of strings")
+    if len(stop) > MAX_STOP_SEQS:
+        raise ValueError(f"stop accepts at most {MAX_STOP_SEQS} sequences")
+    return [x for x in dict.fromkeys(stop) if x]
 
-    def __init__(self, thinking):
+
+class StopMatcher:
+    """Text-level OpenAI stop sequences for a stream of deltas.
+
+    feed() returns the text that is safe to emit now: any tail that could still grow into a stop string is held back,
+    so a stop string split across token boundaries never leaks. Once a stop string is seen, `hit` is set and all
+    further input is discarded. flush() releases the held-back tail at end of generation."""
+
+    def __init__(self, stops):
+        self.stops = list(stops or [])
+        self.held = ""
+        self.hit = None
+
+    def _holdback(self, s):
+        """Length of the longest suffix of s that is a proper prefix of some stop string."""
+        best = 0
+        for st in self.stops:
+            for k in range(min(len(st) - 1, len(s)), best, -1):
+                if s.endswith(st[:k]):
+                    best = k
+                    break
+        return best
+
+    def feed(self, text):
+        if self.hit is not None:
+            return ""
+        if not self.stops:
+            return text
+        s = self.held + text
+        cut = -1
+        for st in self.stops:
+            i = s.find(st)
+            if i >= 0 and (cut < 0 or i < cut):
+                cut, self.hit = i, st
+        if cut >= 0:
+            self.held = ""
+            return s[:cut]
+        k = self._holdback(s)
+        self.held = s[len(s) - k:] if k else ""
+        return s[:len(s) - k]
+
+    def flush(self):
+        out, self.held = ("" if self.hit is not None else self.held), ""
+        return out
+
+
+_FN_RE = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", re.S)
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)(?:</parameter>|(?=<parameter=)|$)", re.S)
+
+
+def _param_types(tools, name):
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        if isinstance(fn, dict) and fn.get("name") == name:
+            props = (fn.get("parameters") or {}).get("properties") or {}
+            return {k: (v.get("type") if isinstance(v, dict) else None) for k, v in props.items()}
+    return {}
+
+
+def _coerce_param(raw, typ):
+    v = raw[1:] if raw.startswith("\n") else raw
+    v = v[:-1] if v.endswith("\n") else v
+    if typ == "string" or (isinstance(typ, list) and "string" in typ):
+        return v
+    try:
+        return json.loads(v)
+    except ValueError:
+        return v
+
+
+def parse_tool_block(inner, tools=None):
+    """One `<tool_call>` body -> {"name", "arguments" (JSON string)} or None if unparseable.
+
+    Accepts both Qwen tool-call dialects: the JSON one ({"name": ..., "arguments": {...}}) and the XML one
+    (<function=NAME><parameter=P>value</parameter></function>), coercing XML values by the tool's JSON schema."""
+    s = inner.strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"]:
+            args = obj.get("arguments", obj.get("parameters", {}))
+            return {"name": obj["name"], "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}
+        return None
+    m = _FN_RE.search(s)
+    if not m or not m.group(1).strip():
+        return None
+    name = m.group(1).strip()
+    types = _param_types(tools, name)
+    args = {pm.group(1).strip(): _coerce_param(pm.group(2), types.get(pm.group(1).strip()))
+            for pm in _PARAM_RE.finditer(m.group(2))}
+    return {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+
+def split_tool_calls(text, tools=None):
+    """Splits decoded assistant text into (content, [tool_call fn dicts]). Complete but malformed blocks stay in
+    content verbatim so nothing the model wrote is silently lost."""
+    calls, parts, pos = [], [], 0
+    pat = re.compile(re.escape(TOOL_CALL_O) + r"(.*?)" + re.escape(TOOL_CALL_C), re.S)
+    for m in pat.finditer(text):
+        tc = parse_tool_block(m.group(1), tools)
+        parts.append(text[pos:m.start()] if tc else text[pos:m.end()])
+        if tc:
+            calls.append(tc)
+        pos = m.end()
+    parts.append(text[pos:])
+    content = "".join(parts)
+    return (content.strip() if calls else content), calls
+
+
+def openai_tool_call(index, fn):
+    return {"index": index, "id": "call_" + uuid.uuid4().hex[:16], "type": "function",
+            "function": {"name": fn["name"], "arguments": fn["arguments"]}}
+
+
+class Stream:
+    """Splits generated ids into reasoning / content / tool-call phases and yields deltas.
+
+    feed() returns a list of (field, value): ("reasoning_content", str), ("content", str) or ("tool_call", dict) where
+    the dict is an OpenAI tool call with its `index`. Content passes through the request's StopMatcher; once a stop
+    string is hit `stopped` is set and the caller should end generation. Tool calls are emitted as soon as their
+    closing tag is decoded."""
+
+    def __init__(self, thinking, stop=None, tools=None, tok=None, think_c=None, tool_o=None, stops=None):
+        self.tok = tok or TOK
+        self.think_c = THINK_C if think_c is None else think_c
+        self.tool_o = TOOL_O if tool_o is None else tool_o
+        self.eos = set(STOPS if stops is None else stops)
+        self.tools = tools
         self.phase = "think" if thinking else "content"
         self.buf, self.sent = [], ""
+        self.tool_ids, self.tool_parsed = [], 0   # tool-phase ids; chars of their decoded text already consumed
+        self.tool_calls = []
+        self.matcher = StopMatcher(stop)
         self.counts = {"think": 0, "content": 0, "tool": 0}
+        self.n_used = 0   # generated ids consumed before a stop string ended the reply
+
+    @property
+    def stopped(self):
+        return self.matcher.hit is not None
 
     def _flush(self):
-        s = TOK.decode(self.buf)
-        if s.endswith("�"):
+        s = self.tok.decode(self.buf)
+        if s.endswith("\ufffd"):
             return None
         d, self.sent = s[len(self.sent):], s
         return d or None
 
+    def _content(self, out, d):
+        d = self.matcher.feed(d)
+        if d:
+            out.append(("content", d))
+
+    def _tool_text(self, out, final=False):
+        s = self.tok.decode(self.tool_ids)
+        if s.endswith("\ufffd") and not final:
+            return
+        while True:
+            j = s.find(TOOL_CALL_C, self.tool_parsed)
+            if j < 0:
+                break
+            seg_end = j + len(TOOL_CALL_C)
+            seg = s[self.tool_parsed:seg_end]
+            i = seg.find(TOOL_CALL_O)
+            lead, block = (seg[:i], seg[i:]) if i >= 0 else ("", TOOL_CALL_O + seg)
+            tc = parse_tool_block(block[len(TOOL_CALL_O):-len(TOOL_CALL_C)], self.tools)
+            if tc:
+                if lead.strip():
+                    out.append(("content", lead))
+                tc = openai_tool_call(len(self.tool_calls), tc)
+                self.tool_calls.append(tc)
+                out.append(("tool_call", tc))
+            else:
+                out.append(("content", seg))
+            self.tool_parsed = seg_end
+        if final:
+            rest = s[self.tool_parsed:]
+            if rest.strip() and not self.tool_calls:
+                out.append(("content", rest))   # unterminated call (length cut / malformed): surface it, don't drop it
+            self.tool_parsed = len(s)
+
     def feed(self, ids):
         out = []
         for t in ids:
-            if t in STOPS:
+            if self.stopped:
+                break
+            self.n_used += 1
+            if t in self.eos:
                 continue
-            if self.phase == "think" and t == THINK_C:
+            if self.phase == "think" and t == self.think_c:
                 self.phase, self.buf, self.sent = "content", [], ""
                 self.counts["think"] += 1
                 continue
-            if self.phase != "tool" and t == TOOL_O:
+            if self.phase != "tool" and t == self.tool_o:
                 self.phase = "tool"
+                tail = self.matcher.flush()
+                if tail:
+                    out.append(("content", tail))
             self.counts[self.phase] += 1
             if self.phase == "tool":
+                self.tool_ids.append(t)
+                self._tool_text(out)
                 continue
             self.buf.append(t)
             d = self._flush()
             if d:
-                out.append(("reasoning_content" if self.phase == "think" else "content", d))
+                if self.phase == "think":
+                    out.append(("reasoning_content", d))
+                else:
+                    self._content(out, d)
         return out
+
+    def finish(self):
+        """End of generation: releases held-back content and any unterminated tool text."""
+        out = []
+        if self.phase == "tool":
+            self._tool_text(out, final=True)
+        else:
+            tail = self.matcher.flush()
+            if tail:
+                out.append(("content", tail))
+        return out
+
+
+def sse_chunk_bytes(rid, created, model, delta, finish=None, usage=None):
+    """One chat.completion.chunk as an HTTP/1.1 chunked-transfer frame carrying an SSE `data:` event."""
+    obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model,
+           "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    if usage is not None:
+        obj["usage"] = usage
+    return http_chunk(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode())
+
+
+def http_chunk(b):
+    return b"%x\r\n%s\r\n" % (len(b), b)
+
+
+SSE_DONE = http_chunk(b"data: [DONE]\n\n") + b"0\r\n\r\n"
+
+
+def init(argv=None):
+    """Parse args, load the tokenizer / chat encoder and start the engine (and optional vision encoder)."""
+    global A, TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, ENGINE, VISION, VISION_LIB, VISION_SWAP
+    global VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+    A = build_parser().parse_args(argv)
+    if A.ctx is None:
+        A.ctx = 262144 if A.profile else 65536
+    from transformers import AutoTokenizer
+    TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
+    sys.path.insert(0, A.model_dir)
+    import encoding_qwen4 as Q
+    GEN = json.load(open(os.path.join(A.model_dir, "generation_config.json")))
+    THINK_O = TOK.tokenize_segment(Q.THINK_O, allow_special=True)[0]
+    THINK_C = TOK.tokenize_segment(Q.THINK_C, allow_special=True)[0]
+    TOOL_O = TOK.tokenize_segment(Q.TOOL_CALL_O, allow_special=True)[0]
+    TOOL_CALL_O = getattr(Q, "TOOL_CALL_O", TOOL_CALL_O)
+    TOOL_CALL_C = getattr(Q, "TOOL_CALL_C", TOOL_CALL_C)
+    ENGINE = Engine()
+    VISION = None
+    VISION_LIB = ""
+    VISION_SWAP = A.vision_swap if A.vision_device == "cuda" else 0
+    if A.vision:
+        sys.path.insert(0, HERE)
+        from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+        if A.vision_device == "cuda":
+            vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
+            if os.path.exists(vlib):
+                VISION_LIB = vlib
+                if VISION_SWAP <= 0:
+                    try:
+                        VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
+                    except Exception as e:
+                        print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
+                        VISION = VisionEncoderCPU(A.model_dir)
+                else:
+                    print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
+            else:
+                print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
+                VISION = VisionEncoderCPU(A.model_dir)
+        else:
+            VISION = VisionEncoderCPU(A.model_dir)
+            print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
 
 
 def log(rec):
@@ -472,6 +734,16 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
+
+    def _client_gone(self, rid=None):
+        self.close_connection = True
+        print(f"client disconnected{' during ' + rid if rid else ''}", file=sys.stderr, flush=True)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except CLIENT_GONE:
+            self._client_gone()
 
     def do_GET(self):
         if self.path.rstrip("/") in ("/v1/models", "/models"):
@@ -499,10 +771,16 @@ class H(BaseHTTPRequestHandler):
                 return self._json(500, {"error": {"message": str(e)}})
         if not path.endswith("/chat/completions"):
             return self._json(404, {"error": "not found"})
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        except ValueError as e:
+            return self._json(400, {"error": {"message": f"bad request body: {e}"}})
         try:
             msgs, images = norm_messages(body.get("messages", []))
             tools = body.get("tools") or []
+            if body.get("tool_choice") == "none":
+                tools = []   # the template has no "don't call" switch; not advertising the tools is the closest match
+            stop = norm_stop(body.get("stop"))
             effort = effort_of(body)
             prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
                                              return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
@@ -571,61 +849,87 @@ class H(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         with ENGINE.lock:
-            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints, vision_arg, vision_ms)
+            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints,
+                      vision_arg, vision_ms, stop=stop, tools=tools)
 
     def _chunk(self, rid, created, delta, finish=None, usage=None):
-        obj = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.model_id,
-               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-        if usage is not None:
-            obj["usage"] = usage
-        b = ("data: " + json.dumps(obj) + "\n\n").encode()
-        self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
+        self.wfile.write(sse_chunk_bytes(rid, created, A.model_id, delta, finish, usage))
         self.wfile.flush()
 
-    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(), vision_arg=None, vision_ms=0.0):
-        st = Stream(thinking)
+    def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(),
+             vision_arg=None, vision_ms=0.0, stop=None, tools=None):
+        st = Stream(thinking, stop=stop, tools=tools)
         gen, info, done = [], {}, {}
         t0 = time.time()
-        if stream:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            self._chunk(rid, created, {"role": "assistant", "content": ""})
         text = {"reasoning_content": "", "content": ""}
-        try:
-            for kind, val in ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints, vision_arg):
-                if kind == "R":
-                    info = val
-                elif kind == "T":
-                    gen += val
-                    for field, d in st.feed(val):
-                        text[field] += d
-                        if stream:
-                            self._chunk(rid, created, {field: d})
-                else:
-                    done = val
-        except Exception as e:
-            if stream:
-                self._chunk(rid, created, {"content": f"\n[scoria error: {e}]"}, finish="stop")
-                self.wfile.write(b"0\r\n\r\n")
-                return
-            return self._json(500, {"error": {"message": str(e)}})
-        body_ids = ([THINK_O] if thinking else []) + gen
         tool_calls = []
+
+        def emit(items):
+            for field, d in items:
+                if field == "tool_call":
+                    tool_calls.append(d)
+                    if stream:
+                        self._chunk(rid, created, {"tool_calls": [d]})
+                    continue
+                text[field] += d
+                if stream:
+                    self._chunk(rid, created, {field: d})
+
         try:
-            parsed = Q.parse_assistant_response_ids(body_ids, TOK)
-            for i, tc in enumerate(parsed.get("tool_calls") or []):
-                fn = tc.get("function", tc)
-                args = fn.get("arguments", {})
-                tool_calls.append({"index": i, "id": "call_" + uuid.uuid4().hex[:16], "type": "function",
-                                   "function": {"name": fn.get("name"),
-                                                "arguments": args if isinstance(args, str) else json.dumps(args)}})
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self._chunk(rid, created, {"role": "assistant", "content": ""})
+            # closing() ends the generation inside ENGINE.lock even when we leave early (stop string, client gone),
+            # so the engine drains its tail before the next request can talk to it.
+            with contextlib.closing(ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints,
+                                                    vision_arg)) as g:
+                for kind, val in g:
+                    if kind == "R":
+                        info = val
+                    elif kind == "T":
+                        gen += val
+                        emit(st.feed(val))
+                        if st.stopped:
+                            break
+                    else:
+                        done = val
+            emit(st.finish())
+        except CLIENT_GONE:
+            return self._client_gone(rid)
         except Exception as e:
-            print("parse:", e, file=sys.stderr)
-        finish = "tool_calls" if tool_calls else ("stop" if done.get("reason") == "stop" else "length")
-        n_gen = len(gen)
+            try:
+                if stream:
+                    self._chunk(rid, created, {"content": f"\n[scoria error: {e}]"}, finish="stop")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                return self._json(500, {"error": {"message": str(e)}})
+            except CLIENT_GONE:
+                return self._client_gone(rid)
+        if not tool_calls and not st.stopped and Q is not None and st.tool_ids:
+            # incremental parser found nothing it understands: defer to the checkpoint's own response parser
+            try:
+                parsed = Q.parse_assistant_response_ids(([THINK_O] if thinking else []) + gen, TOK)
+                for tc in parsed.get("tool_calls") or []:
+                    fn = tc.get("function", tc)
+                    args = fn.get("arguments", {})
+                    emit([("tool_call", openai_tool_call(len(tool_calls), {
+                        "name": fn.get("name"), "arguments": args if isinstance(args, str) else json.dumps(args)}))])
+            except CLIENT_GONE:
+                return self._client_gone(rid)
+            except Exception as e:
+                print("parse:", e, file=sys.stderr)
+        if tool_calls:
+            finish = "tool_calls"
+        elif st.stopped:
+            finish = "stop"
+        else:
+            finish = "stop" if done.get("reason") == "stop" else "length"
+        n_gen = st.n_used if st.stopped else len(gen)
         usage = {"prompt_tokens": len(prompt), "completion_tokens": n_gen, "total_tokens": len(prompt) + n_gen,
                  "prompt_tokens_details": {"cached_tokens": info.get("reused", 0)}}
         dec_s = max(done.get("decode_ms", 0), 1e-3) / 1000
@@ -636,30 +940,30 @@ class H(BaseHTTPRequestHandler):
         log({"t": time.time(), "prompt": len(prompt), **info, **done, "tok_s": round(n_gen / dec_s, 1),
              "phases": st.counts, "tool_calls": len(tool_calls), "temp": temp, "top_p": top_p, "top_k": top_k,
              "effort": "think" if thinking else "off", "wall_s": round(time.time() - t0, 2),
+             **({"stop_hit": True} if st.stopped else {}),
              **({"text": text, "ids": list(prompt), "gen": list(gen)} if os.environ.get("SCORIA_LOG_TEXT") else {})})
-        if stream:
-            if tool_calls:
-                self._chunk(rid, created, {"tool_calls": tool_calls})
-            self._chunk(rid, created, {}, finish=finish, usage=usage)
-            if (body.get("stream_options") or {}).get("include_usage"):
-                pass  # usage already rides the final chunk
-            b = b"data: [DONE]\n\n"
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-        else:
-            msg = {"role": "assistant", "content": text["content"] or None}
-            if text["reasoning_content"]:
-                msg["reasoning_content"] = text["reasoning_content"]
-            if tool_calls:
-                msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
-            self._json(200, {"id": rid, "object": "chat.completion", "created": created, "model": A.model_id,
-                             "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                             "usage": usage, "timings": timings})
+        try:
+            if stream:
+                self._chunk(rid, created, {}, finish=finish, usage=usage)
+                self.wfile.write(SSE_DONE)
+                self.wfile.flush()
+            else:
+                msg = {"role": "assistant", "content": text["content"] or None}
+                if text["reasoning_content"]:
+                    msg["reasoning_content"] = text["reasoning_content"]
+                if tool_calls:
+                    msg["tool_calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in tool_calls]
+                self._json(200, {"id": rid, "object": "chat.completion", "created": created, "model": A.model_id,
+                                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                                 "usage": usage, "timings": timings})
+        except CLIENT_GONE:
+            self._client_gone(rid)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    init(argv)
     srv = ThreadingHTTPServer((A.host, A.port), H)
+
     def _shutdown(signum, frame):
         threading.Thread(target=srv.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, _shutdown)
@@ -669,3 +973,7 @@ if __name__ == "__main__":
         srv.serve_forever()
     finally:
         ENGINE.unload("shutdown")
+
+
+if __name__ == "__main__":
+    main()
