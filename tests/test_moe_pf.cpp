@@ -206,7 +206,7 @@ static void test_format(const char* name) {
     HC(hipMemcpy(dIds, hIds.data(), M * 8 * 4, hipMemcpyHostToDevice));
 
     pf::bucket_experts_pf<<<1, 256>>>(M, dIds, dW, dTok, dSlot, dSW, dTiles, dNT);
-    pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 64, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
+    pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
     pf::moe_down_pf<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
     pf::moe_reduce_pf<<<dim3(moe::H / 256, M), 256>>>(dMy, dSh, moe::H, dSg, dBlk);
     HC(hipDeviceSynchronize());
@@ -254,14 +254,14 @@ static void bench_moe(int E, int M) {
 
     hipEvent_t t0, t1, t2; HC(hipEventCreate(&t0)); HC(hipEventCreate(&t1)); HC(hipEventCreate(&t2));
     for (int i = 0; i < 5; ++i) {
-        pf::moe_gateup_pf<moe2::FQ4, moe2::FQ5><<<dim3(moe::F / 64, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
+        pf::moe_gateup_pf<moe2::FQ4, moe2::FQ5><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
         pf::moe_down_pf<moe2::FQ5><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
     }
     HC(hipDeviceSynchronize());
     constexpr int ITERS = 50;
     HC(hipEventRecord(t0));
     for (int i = 0; i < ITERS; ++i)
-        pf::moe_gateup_pf<moe2::FQ4, moe2::FQ5><<<dim3(moe::F / 64, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
+        pf::moe_gateup_pf<moe2::FQ4, moe2::FQ5><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
     HC(hipEventRecord(t1));
     for (int i = 0; i < ITERS; ++i)
         pf::moe_down_pf<moe2::FQ5><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);

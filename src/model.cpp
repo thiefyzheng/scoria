@@ -1756,7 +1756,7 @@ void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, 
     PrefillBuf* p = pf_;
     pf::hc_norm_combine_pf<<<dim3(hc::HC, M), 256, 0, st_>>>(
         p->res, g, p->xn, pending ? p->blk : nullptr, p->inject);
-    pf::hc_down_pf<<<dim3((hc::NO + 31) / 32, (M + 63) / 64), 128, 0, st_>>>(
+    pf::hc_down_pf<<<dim3((hc::NO + 31) / 32, (M + 31) / 32), 128, 0, st_>>>(
         dc, ds, p->xn, p->lo, p->inject, M, true);
     pf::hc_up_mix_pf<<<dim3(hc::NE / 64, (M + 127) / 128), 256, 0, st_>>>(
         up.codes, up.scales, p->lo, p->xn, p->mixed, M);
@@ -1979,7 +1979,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
 
         // Routed experts grouped WMMA GEMM
         moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) {
-            pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 64, max_tiles), 256, 0, st_>>>(
+            pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 32, max_tiles), 256, 0, st_>>>(
                 w->ew_g, w->ew_u, p->mixed, hc::NE, p->sorted_tok, p->tiles, p->n_tiles, p->moe_eh);
         });
         mark("pf moe gateup");

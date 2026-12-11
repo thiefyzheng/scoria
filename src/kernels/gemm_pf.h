@@ -31,6 +31,7 @@ __device__ __forceinline__ void st_f16x8(_Float16* p, f16x8 v) {
 
 // Dequantize i8g64 W[N, K] and multiply: Y[M, N] = X[M, K] * W[N, K]^T.
 // Block tile: BM=128, BN=64, BK=64. 256 threads = 8 waves (4x2), each wave computes 32x32 (2x2 WMMA tiles).
+// Single-buffered LDS (27.6 KB = 2 WGs/CU) + software-pipelined W/S global loads overlapped with WMMA (5 VGPRs).
 // Grid: ((N + 63) / 64, (M + 127) / 128), Block: 256.
 __global__ void __launch_bounds__(256) gemm_i8g64(
     const int8_t* __restrict__ W, const __half* __restrict__ S,
@@ -65,6 +66,14 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
     using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
     const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
 
+    uint4 wv = {};
+    _Float16 sch = (_Float16)0.f;
+    if (n_ok) {
+        sch = *reinterpret_cast<const _Float16*>(&S[(size_t)gn * k_groups]);
+        wv = *reinterpret_cast<const uint4*>(W + (size_t)gn * K + b_col);
+    }
+
+    const int lr = lane & 15;
     for (int kg = 0; kg < k_groups; ++kg) {
         const int k0 = kg << 6;
         if (m_ok) {
@@ -88,11 +97,8 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
         }
 
         if (n_ok) {
-            const _Float16 sch = *reinterpret_cast<const _Float16*>(&S[(size_t)gn * k_groups + kg]);
             const f16x2 sc2 = {sch, sch};
-            const uint4 wv = *reinterpret_cast<const uint4*>(W + (size_t)gn * K + k0 + b_col);
             auto deq4 = [&](uint32_t u, _Float16* dst) {
-                // Flip sign bit of each int8 byte -> unsigned [0..255] = val + 128; pack into fp16 [1024..1279], sub 1152.
                 const uint32_t ux = u ^ 0x80808080u;
                 const uint32_t b0 = (ux & 0xffu) | ((ux & 0xff00u) << 8) | 0x64006400u;
                 const uint32_t b1 = ((ux >> 16) & 0xffu) | ((ux >> 8) & 0x00ff0000u) | 0x64006400u;
@@ -117,7 +123,14 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
         }
         __syncthreads();
 
-        const int lr = lane & 15;
+        // Prefetch next K-group weights while WMMA executes on current LDS tile
+        uint4 nwv = {};
+        _Float16 nsch = (_Float16)0.f;
+        if (kg + 1 < k_groups && n_ok) {
+            nsch = *reinterpret_cast<const _Float16*>(&S[(size_t)gn * k_groups + (kg + 1)]);
+            nwv = *reinterpret_cast<const uint4*>(W + (size_t)gn * K + ((kg + 1) << 6) + b_col);
+        }
+
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
             const f16x16 a0 = ld_f16x16(&As[wm + lr][ks]);
@@ -129,6 +142,8 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
             c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, c10);
             c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, c11);
         }
+        wv = nwv;
+        sch = nsch;
         __syncthreads();
     }
 
@@ -153,29 +168,30 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
 
 // Fused hc_down + silu/inject: computes v = 0.25 * (xn * Wt[8192, 272]).
 // Writes silu(v) to lo[M, 256] for cn < 256, and 2*sigmoid(v) to inject[M, 4] for 256 <= cn < 260.
-// Grid: ((260 + 31) / 32 = 9, (M + 63) / 64), Block: 128.
+// BM=32, BN=32, BK=64: 288 blocks at M=1024 (= 3.0 x 96 CUs, zero wave tail), double-buffered LDS (18.4 KB, 1 barrier/K).
+// Grid: ((260 + 31) / 32 = 9, (M + 31) / 32), Block: 128.
 __global__ void __launch_bounds__(128) hc_down_pf(
     const int8_t* __restrict__ Wt, const __half* __restrict__ St,
     const float* __restrict__ xn,
     float* __restrict__ lo, float* __restrict__ inject,
     int M, bool do_inject = true) {
-    constexpr int BM = 64, BN = 32, BK = 64, PAD = 8, Np = 272, K = 8192;
-    __shared__ alignas(16) _Float16 As[BM][BK + PAD];
-    __shared__ alignas(16) _Float16 Bs[BN][BK + PAD];
+    constexpr int BM = 32, BN = 32, BK = 64, PAD = 8, Np = 272, K = 8192;
+    __shared__ alignas(16) _Float16 As[2][BM][BK + PAD];
+    __shared__ alignas(16) _Float16 Bs[2][BN][BK + PAD];
 
     const int n0 = blockIdx.x * BN;
     const int m0 = blockIdx.y * BM;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wm = (wave >> 1) * 32;
-    const int wn = (wave & 1) * 16;
+    const int wm = (wave >> 1) * 16;     // 0 or 16
+    const int wn = (wave & 1) * 16;      // 0 or 16
 
-    f32x8 c0 = {}, c1 = {};
+    f32x8 c0 = {};
     constexpr int k_groups = K >> 6;
 
-    const int a_row = tid >> 1;          // 0..63
-    const int a_col = (tid & 1) << 5;    // 0 or 32
+    const int a_row = tid >> 2;          // 0..31
+    const int a_col = (tid & 3) << 4;    // 0, 16, 32, 48
     const int gm = m0 + a_row;
     const bool m_ok = gm < M;
 
@@ -186,13 +202,11 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
     const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
 
-    for (int kg = 0; kg < k_groups; ++kg) {
-        const int k0 = kg << 6;
+    auto store_tile = [&](int buf, int kg, const float4 xv[4], uint4 wv) {
         if (m_ok) {
-            const float4* xp = reinterpret_cast<const float4*>(xn + (size_t)gm * K + k0 + a_col);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
+            for (int q = 0; q < 2; ++q) {
+                const float4 v0 = xv[2 * q], v1 = xv[2 * q + 1];
                 const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
                 const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
                 const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
@@ -200,15 +214,14 @@ __global__ void __launch_bounds__(128) hc_down_pf(
                 uint4 pk;
                 __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
                 __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
-                *reinterpret_cast<uint4*>(&As[a_row][a_col + q * 8]) = pk;
+                *reinterpret_cast<uint4*>(&As[buf][a_row][a_col + q * 8]) = pk;
             }
         } else {
             const f16x8 z = {};
-#pragma unroll
-            for (int q = 0; q < 4; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
+            st_f16x8(&As[buf][a_row][a_col], z);
+            st_f16x8(&As[buf][a_row][a_col + 8], z);
         }
         if (gn0 + 15 < Np) {
-            const uint4 wv = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
             const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
             const f16x2* sp2 = reinterpret_cast<const f16x2*>(St + (size_t)kg * Np + gn0);
 #pragma unroll
@@ -220,47 +233,72 @@ __global__ void __launch_bounds__(128) hc_down_pf(
                 __builtin_memcpy(&p0, &b0, 4); __builtin_memcpy(&p1, &b1, 4);
                 p0 = (p0 - off128) * sp2[2 * q];
                 p1 = (p1 - off128) * sp2[2 * q + 1];
-                Bs[b_n + q * 4 + 0][b_k] = p0[0];
-                Bs[b_n + q * 4 + 1][b_k] = p0[1];
-                Bs[b_n + q * 4 + 2][b_k] = p1[0];
-                Bs[b_n + q * 4 + 3][b_k] = p1[1];
+                Bs[buf][b_n + q * 4 + 0][b_k] = p0[0];
+                Bs[buf][b_n + q * 4 + 1][b_k] = p0[1];
+                Bs[buf][b_n + q * 4 + 2][b_k] = p1[0];
+                Bs[buf][b_n + q * 4 + 3][b_k] = p1[1];
             }
         } else {
+            const int k0 = kg << 6;
             for (int j = 0; j < 16; ++j) {
                 const int gn = gn0 + j;
-                Bs[b_n + j][b_k] = (gn < Np)
+                Bs[buf][b_n + j][b_k] = (gn < Np)
                     ? (_Float16)((float)Wt[(size_t)(k0 + b_k) * Np + gn] * __half2float(St[(size_t)kg * Np + gn]))
                     : (_Float16)0.f;
             }
         }
-        __syncthreads();
+    };
 
-        const int lr = lane & 15;
+    auto load_global = [&](int kg, float4 xv[4], uint4& wv) {
+        const int k0 = kg << 6;
+        if (m_ok) {
+            const float4* xp = reinterpret_cast<const float4*>(xn + (size_t)gm * K + k0 + a_col);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) xv[q] = xp[q];
+        }
+        if (gn0 + 15 < Np) {
+            wv = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
+        }
+    };
+
+    {
+        float4 xv[4]; uint4 wv;
+        load_global(0, xv, wv);
+        store_tile(0, 0, xv, wv);
+    }
+    __syncthreads();
+
+    const int lr = lane & 15;
+    for (int kg = 0; kg < k_groups; ++kg) {
+        const int cur = kg & 1;
+        const int nxt = cur ^ 1;
+        float4 nxv[4]; uint4 nwv;
+        if (kg + 1 < k_groups) load_global(kg + 1, nxv, nwv);
+
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
-            const f16x16 b  = ld_f16x16(&Bs[wn + lr][ks]);
-            const f16x16 a0 = ld_f16x16(&As[wm + lr][ks]);
-            const f16x16 a1 = ld_f16x16(&As[wm + 16 + lr][ks]);
+            const f16x16 b  = ld_f16x16(&Bs[cur][wn + lr][ks]);
+            const f16x16 a0 = ld_f16x16(&As[cur][wm + lr][ks]);
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, c0);
-            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, c1);
         }
-        __syncthreads();
+
+        if (kg + 1 < k_groups) {
+            store_tile(nxt, kg + 1, nxv, nwv);
+            __syncthreads();
+        }
     }
 
     const int lc = lane & 15;
     const int lh = lane >> 4;
     const int cn = n0 + wn + lc;
-    auto write_val = [&](int rm, float raw) {
-        if (rm >= M) return;
-        const float v = raw * 0.25f;
-        if (cn < 256) lo[(size_t)rm * 256 + cn] = v / (1.f + __expf(-v));
-        else if (do_inject && cn < 260) inject[(size_t)rm * 4 + (cn - 256)] = 2.f / (1.f + __expf(-v));
-    };
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int rm0 = m0 + wm + 2 * i + lh;
-        write_val(rm0, c0[i]);
-        write_val(rm0 + 16, c1[i]);
+        if (rm0 < M) {
+            const float v = c0[i] * 0.25f;
+            if (cn < 256) lo[(size_t)rm0 * 256 + cn] = v / (1.f + __expf(-v));
+            else if (do_inject && cn < 260) inject[(size_t)rm0 * 4 + (cn - 256)] = 2.f / (1.f + __expf(-v));
+        }
     }
 }
 

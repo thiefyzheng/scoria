@@ -73,15 +73,44 @@ __global__ void __launch_bounds__(256) bucket_experts_pf(
 
 using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
 
-// Fast packed-fp16 dequantization of 32 weights of row `row` at chunk `g` -> 4 x 128-bit LDS stores to 16B-aligned `dst[32]`.
-// Uses normal (L2/MALL-cached) loads so hot experts with multiple tiles hit cache!
+// Prefetched raw weight registers for 32 weights of row `row` at chunk `g`.
 template <int FMT, int K>
-__device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, int g, _Float16* dst) {
-    const uint4 cv = *reinterpret_cast<const uint4*>(w.c + row * (K / 2) + g * 16);
-    const uint32_t words[4] = {cv.x, cv.y, cv.z, cv.w};
+struct PrefW {
+    uint4 cv;
+    uint32_t hb0, hb1;
+    uint4 hd;
+    _Float16 sc;
+    float d;
+    const int8_t* scs;
+};
+
+template <int FMT, int K>
+__device__ __forceinline__ PrefW<FMT, K> prefetch_w32(const moe2::EW& w, size_t row, int g) {
+    PrefW<FMT, K> p;
+    p.cv = *reinterpret_cast<const uint4*>(w.c + row * (K / 2) + g * 16);
     if constexpr (FMT == moe2::FQ4) {
-        const _Float16 sc = *reinterpret_cast<const _Float16*>(&w.s[row * (K / 32) + g]);
-        const f16x2 sc2 = {sc, sc};
+        p.sc = *reinterpret_cast<const _Float16*>(&w.s[row * (K / 32) + g]);
+    } else if constexpr (FMT == moe2::FQ5) {
+        p.sc = *reinterpret_cast<const _Float16*>(&w.s[row * (K / 64) + (g >> 1)]);
+        p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+    } else if constexpr (FMT == moe2::FK4 || FMT == moe2::FK5) {
+        if constexpr (FMT == moe2::FK5) p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        p.hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+    } else { // FK6
+        p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 4))[2 * g];
+        p.hb1 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 4))[2 * g + 1];
+        p.scs = reinterpret_cast<const int8_t*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+        p.d = __half2float(w.d[row * (K / 256) + (g >> 3)]);
+    }
+    return p;
+}
+
+// Fast packed-fp16 dequantization of prefetched 32 weights -> 4 x 128-bit LDS stores to 16B-aligned `dst[32]`.
+template <int FMT, int K>
+__device__ __forceinline__ void dequant32_pref_to_f16(const PrefW<FMT, K>& pw, int g, _Float16* dst) {
+    const uint32_t words[4] = {pw.cv.x, pw.cv.y, pw.cv.z, pw.cv.w};
+    if constexpr (FMT == moe2::FQ4) {
+        const f16x2 sc2 = {pw.sc, pw.sc};
         const f16x2 off = {(_Float16)1032.f, (_Float16)1032.f};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -98,10 +127,9 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
             st_f16x8(dst + j * 8, f16x8{p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1]});
         }
     } else if constexpr (FMT == moe2::FQ5) {
-        const _Float16 sc = *reinterpret_cast<const _Float16*>(&w.s[row * (K / 64) + (g >> 1)]);
-        const f16x2 sc2 = {sc, sc};
+        const f16x2 sc2 = {pw.sc, pw.sc};
         const f16x2 off = {(_Float16)1040.f, (_Float16)1040.f};
-        const uint32_t hb = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        const uint32_t hb = pw.hb0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t u = words[j];
@@ -120,8 +148,8 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
             st_f16x8(dst + j * 8, f16x8{p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1]});
         }
     } else if constexpr (FMT == moe2::FK4 || FMT == moe2::FK5) {
-        const uint32_t hb = (FMT == moe2::FK5) ? reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g] : 0u;
-        const uint4 hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+        const uint32_t hb = (FMT == moe2::FK5) ? pw.hb0 : 0u;
+        const uint4 hd = pw.hd;
         const int jg = g & 7;
         const int sh = 8 * (jg & 3);
         const uint32_t b0 = (hd.y >> sh) & 255u, b1 = (hd.z >> sh) & 255u, b2 = (hd.w >> sh) & 255u;
@@ -155,12 +183,9 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
             st_f16x8(dst + j * 8, f16x8{p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1]});
         }
     } else { // FK6
-        const uint32_t h0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 4))[2 * g];
-        const uint32_t h1 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 4))[2 * g + 1];
-        const int8_t* scs = reinterpret_cast<const int8_t*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
-        const float d = __half2float(w.d[row * (K / 256) + (g >> 3)]);
-        const _Float16 a0 = (_Float16)(d * (float)scs[2 * (g & 7)]);
-        const _Float16 a1 = (_Float16)(d * (float)scs[2 * (g & 7) + 1]);
+        const uint32_t h0 = pw.hb0, h1 = pw.hb1;
+        const _Float16 a0 = (_Float16)(pw.d * (float)pw.scs[2 * (g & 7)]);
+        const _Float16 a1 = (_Float16)(pw.d * (float)pw.scs[2 * (g & 7) + 1]);
         const f16x2 off = {(_Float16)1056.f, (_Float16)1056.f};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -183,9 +208,9 @@ __device__ __forceinline__ void dequant32_to_f16(const moe2::EW& w, size_t row, 
 }
 
 // Grouped MoE gate+up+SiLU WMMA kernel.
-// Tile: BM=64 (2 M-waves x up to 2 M-subtiles of 16), BN=64 (4 N-waves of 16), BK=64. 256 threads = 8 waves (2x4).
-// Threads 0..127 dequantize wg into Bg while threads 128..255 dequantize wu into Bu simultaneously -> 1 barrier/K-step!
-// Grid: (F / 64 = 8, max_tiles), Block: 256.
+// Tile: BM=64 (4 M-waves of 16), BN=32 (2 N-waves of 16), BK=128. 256 threads = 8 waves (4x2).
+// 64B coalesced cache-line weight loads (4 lanes/row) + software-pipelined weight prefetch overlapped with WMMA!
+// Grid: (F / 32 = 16, max_tiles), Block: 256.
 template <int FG, int FU>
 __global__ void __launch_bounds__(256) moe_gateup_pf(
     moe2::EW wg, moe2::EW wu,
@@ -196,59 +221,41 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
     const MoETile tile = tiles[tidx];
-    const int n0 = blockIdx.x * 64;
+    const int n0 = blockIdx.x * 32;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wm0 = (wave >> 2) * 16;   // 0 or 16
-    const int wm1 = wm0 + 32;           // 32 or 48
-    const int wn = (wave & 3) * 16;     // 0, 16, 32, 48
-    const bool act0 = (wm0 == 0) || (tile.count > 16);
-    const bool act1 = tile.count > wm1;
+    const int wm = (wave >> 1) * 16;    // 0, 16, 32, 48
+    const int wn = (wave & 1) * 16;     // 0, 16
+    const bool act = tile.count > wm;
     const bool has_hi = tile.count > 32;
 
     constexpr int PAD = 8;
-    __shared__ alignas(16) _Float16 As[64][64 + PAD];   // 9.2 KB
-    __shared__ alignas(16) _Float16 Bg[64][64 + PAD];   // 9.2 KB
-    __shared__ alignas(16) _Float16 Bu[64][64 + PAD];   // 9.2 KB  -> total 27.6 KB LDS
-    __shared__ int tok_s[64];
+    __shared__ alignas(16) _Float16 As[64][128 + PAD];   // 17.4 KB
+    __shared__ alignas(16) _Float16 Bg[32][128 + PAD];   //  8.7 KB
+    __shared__ alignas(16) _Float16 Bu[32][128 + PAD];   //  8.7 KB -> total 34.8 KB LDS
 
-    if (tid < 64) tok_s[tid] = (tid < tile.count) ? sorted_tok[tile.start + tid] : -1;
-    __syncthreads();
-
-    f32x8 cg0 = {}, cu0 = {}, cg1 = {}, cu1 = {};
+    f32x8 cg = {}, cu = {};
     const size_t g_base = (size_t)tile.exp * wg.stride + n0;
     const size_t u_base = (size_t)tile.exp * wu.stride + n0;
 
-    // As: 2 passes of 32x64 floats (256 threads -> 8 threads/row, 8 floats/thread)
+    // As: 2 passes of 32x128 floats (256 threads -> 8 threads/row, 16 floats/thread = 4 x float4)
     const int a_row0 = tid >> 3;         // 0..31
-    const int a_col  = (tid & 7) << 3;   // 0, 8, ..., 56
-    const int tok0 = tok_s[a_row0];
-    const int tok1 = tok_s[a_row0 + 32];
+    const int a_col  = (tid & 7) << 4;   // 0, 16, ..., 112
+    const int tok0 = (a_row0 < tile.count) ? sorted_tok[tile.start + a_row0] : -1;
+    const int tok1 = (a_row0 + 32 < tile.count) ? sorted_tok[tile.start + a_row0 + 32] : -1;
+    // Bg/Bu: 128 threads cover 32 rows x 4 g-chunks (4 adjacent lanes = 64B contiguous per row!)
     const int b_tid = tid & 127;
-    const int b_row = b_tid >> 1;        // 0..63
-    const int b_half = b_tid & 1;        // 0 or 1
+    const int b_row = b_tid >> 2;        // 0..31
+    const int b_q   = b_tid & 3;         // 0, 1, 2, 3
     const bool is_up = tid >= 128;
 
-    for (int k0 = 0; k0 < moe::H; k0 += 64) {
-        if (tok0 >= 0) {
-            const float4* xp = reinterpret_cast<const float4*>(X + (size_t)tok0 * xs + k0 + a_col);
-            const float4 v0 = xp[0], v1 = xp[1];
-            const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
-            const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
-            const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
-            const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
-            uint4 pk;
-            __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
-            __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
-            *reinterpret_cast<uint4*>(&As[a_row0][a_col]) = pk;
-        } else {
-            st_f16x8(&As[a_row0][a_col], f16x8{});
-        }
-        if (has_hi) {
-            if (tok1 >= 0) {
-                const float4* xp = reinterpret_cast<const float4*>(X + (size_t)tok1 * xs + k0 + a_col);
-                const float4 v0 = xp[0], v1 = xp[1];
+    auto load_a_row = [&](int r, int tok, int k0) {
+        if (tok >= 0) {
+            const float4* xp = reinterpret_cast<const float4*>(X + (size_t)tok * xs + k0 + a_col);
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
                 const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
                 const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
                 const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
@@ -256,53 +263,60 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
                 uint4 pk;
                 __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
                 __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
-                *reinterpret_cast<uint4*>(&As[a_row0 + 32][a_col]) = pk;
-            } else {
-                st_f16x8(&As[a_row0 + 32][a_col], f16x8{});
+                *reinterpret_cast<uint4*>(&As[r][a_col + q * 8]) = pk;
             }
+        } else {
+            const f16x8 z = {};
+            st_f16x8(&As[r][a_col], z);
+            st_f16x8(&As[r][a_col + 8], z);
         }
+    };
 
-        const int g = (k0 >> 5) + b_half;
-        if (!is_up) dequant32_to_f16<FG, moe::H>(wg, g_base + b_row, g, &Bg[b_row][b_half * 32]);
-        else        dequant32_to_f16<FU, moe::H>(wu, u_base + b_row, g, &Bu[b_row][b_half * 32]);
+    PrefW<FG, moe::H> pwg;
+    PrefW<FU, moe::H> pwu;
+    if (!is_up) pwg = prefetch_w32<FG, moe::H>(wg, g_base + b_row, b_q);
+    else        pwu = prefetch_w32<FU, moe::H>(wu, u_base + b_row, b_q);
+
+    const int lr = lane & 15;
+    for (int k0 = 0; k0 < moe::H; k0 += 128) {
+        load_a_row(a_row0, tok0, k0);
+        if (has_hi) load_a_row(a_row0 + 32, tok1, k0);
+
+        const int g = (k0 >> 5) + b_q;
+        if (!is_up) dequant32_pref_to_f16<FG, moe::H>(pwg, g, &Bg[b_row][b_q * 32]);
+        else        dequant32_pref_to_f16<FU, moe::H>(pwu, g, &Bu[b_row][b_q * 32]);
         __syncthreads();
 
-        if (act0) {
-            const int lr = lane & 15;
+        // Prefetch next K-tile weights while WMMA runs on current LDS tile
+        if (k0 + 128 < moe::H) {
+            const int ng = ((k0 + 128) >> 5) + b_q;
+            if (!is_up) pwg = prefetch_w32<FG, moe::H>(wg, g_base + b_row, ng);
+            else        pwu = prefetch_w32<FU, moe::H>(wu, u_base + b_row, ng);
+        }
+
+        if (act) {
 #pragma unroll
-            for (int ks = 0; ks < 64; ks += 16) {
+            for (int ks = 0; ks < 128; ks += 16) {
                 const f16x16 bg = ld_f16x16(&Bg[wn + lr][ks]);
                 const f16x16 bu = ld_f16x16(&Bu[wn + lr][ks]);
-                const f16x16 a0 = ld_f16x16(&As[wm0 + lr][ks]);
-                cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg0);
-                cu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu0);
-                if (act1) {
-                    const f16x16 a1 = ld_f16x16(&As[wm1 + lr][ks]);
-                    cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, cg1);
-                    cu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, cu1);
-                }
+                const f16x16 a0 = ld_f16x16(&As[wm + lr][ks]);
+                cg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, cg);
+                cu = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, cu);
             }
         }
         __syncthreads();
     }
 
-    if (act0) {
+    if (act) {
         const int lc = lane & 15;
         const int lh = lane >> 4;
         const int cn = n0 + wn + lc;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int rm0 = wm0 + 2 * i + lh;
-            if (rm0 < tile.count) {
-                const float gv = cg0[i];
-                eh[(size_t)(tile.start + rm0) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu0[i]);
-            }
-            if (act1) {
-                const int rm1 = wm1 + 2 * i + lh;
-                if (rm1 < tile.count) {
-                    const float gv = cg1[i];
-                    eh[(size_t)(tile.start + rm1) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu1[i]);
-                }
+            const int rm = wm + 2 * i + lh;
+            if (rm < tile.count) {
+                const float gv = cg[i];
+                eh[(size_t)(tile.start + rm) * moe::F + cn] = __float2half((gv / (1.f + __expf(-gv))) * cu[i]);
             }
         }
     }
@@ -310,6 +324,7 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
 
 // Grouped MoE down WMMA kernel: eh[pair, 512] * W_down[exp, 2048, 512]^T * sorted_w[pair] -> fp16 moe_y[(tok*8+slot), 2048].
 // Tile: BM=64 (up to 4 M-subtiles of 16), BN=128 (8 N-waves of 16), BK=64. 256 threads = 8 waves.
+// Software-pipelined weight prefetch overlapped with WMMA!
 // Grid: (H / 128 = 16, max_tiles), Block: 256.
 template <int FD>
 __global__ void __launch_bounds__(256) moe_down_pf(
@@ -330,7 +345,7 @@ __global__ void __launch_bounds__(256) moe_down_pf(
 
     constexpr int PAD = 8;
     __shared__ alignas(16) _Float16 As[64][64 + PAD];   // 9.2 KB
-    __shared__ alignas(16) _Float16 Bs[128][64 + PAD];  // 18.4 KB -> total 27.6 KB LDS
+    __shared__ alignas(16) _Float16 Bs[128][64 + PAD];  // 18.4 KB -> total 27.6 KB LDS (2 WGs/CU!)
 
     f32x8 c[4] = {};
     const size_t d_base = (size_t)tile.exp * wd.stride + n0;
@@ -340,6 +355,9 @@ __global__ void __launch_bounds__(256) moe_down_pf(
     const int b_row = tid >> 1;          // 0..127
     const int b_half = tid & 1;          // 0 or 1
 
+    PrefW<FD, moe::F> pwd = prefetch_w32<FD, moe::F>(wd, d_base + b_row, b_half);
+
+    const int lr = lane & 15;
     for (int k0 = 0; k0 < moe::F; k0 += 64) {
         if (a_row0 < tile.count)
             st_f16x8(&As[a_row0][a_col], *reinterpret_cast<const f16x8*>(eh + (size_t)(tile.start + a_row0) * moe::F + k0 + a_col));
@@ -352,10 +370,13 @@ __global__ void __launch_bounds__(256) moe_down_pf(
                 st_f16x8(&As[a_row0 + 32][a_col], f16x8{});
         }
         const int g = (k0 >> 5) + b_half;
-        dequant32_to_f16<FD, moe::F>(wd, d_base + b_row, g, &Bs[b_row][b_half * 32]);
+        dequant32_pref_to_f16<FD, moe::F>(pwd, g, &Bs[b_row][b_half * 32]);
         __syncthreads();
 
-        const int lr = lane & 15;
+        if (k0 + 64 < moe::F) {
+            pwd = prefetch_w32<FD, moe::F>(wd, d_base + b_row, ((k0 + 64) >> 5) + b_half);
+        }
+
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
             const f16x16 b = ld_f16x16(&Bs[wn + lr][ks]);

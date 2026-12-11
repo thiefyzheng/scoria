@@ -158,7 +158,7 @@ int main() {
         CK(hipMalloc(&dLo, (size_t)M * 256 * 4));
         CK(hipMalloc(&dInj, (size_t)M * 4 * 4));
         CK(hipMalloc(&dMix, (size_t)M * NE * 4));
-        scoria::pf::hc_down_pf<<<dim3((260 + 31) / 32, (M + 63) / 64), 128>>>(dWt, dSt, dXn, dLo, dInj, M, true);
+        scoria::pf::hc_down_pf<<<dim3((260 + 31) / 32, (M + 31) / 32), 128>>>(dWt, dSt, dXn, dLo, dInj, M, true);
         scoria::pf::hc_up_mix_pf<<<dim3(NE / 64, (M + 127) / 128), 256>>>(dWu, dSu, dLo, dXn, dMix, M);
         CK(hipDeviceSynchronize());
         std::vector<float> hLo((size_t)M * 256), hInj((size_t)M * 4), hMix((size_t)M * NE);
@@ -219,13 +219,13 @@ int main() {
         CK(hipMemset(dWu, 1, (size_t)8192 * 256));
         CK(hipMemset(dSu, 0, (size_t)8192 * 4 * 2));
         for (int i = 0; i < 5; ++i) {
-            scoria::pf::hc_down_pf<<<dim3((260 + 31) / 32, (M + 63) / 64), 128>>>(dWt, dSt, dXn, dLo, dInj, M, true);
+            scoria::pf::hc_down_pf<<<dim3((260 + 31) / 32, (M + 31) / 32), 128>>>(dWt, dSt, dXn, dLo, dInj, M, true);
             scoria::pf::hc_up_mix_pf<<<dim3(2048 / 64, (M + 127) / 128), 256>>>(dWu, dSu, dLo, dXn, dMix, M);
         }
         hipEvent_t t0, t1, t2; CK(hipEventCreate(&t0)); CK(hipEventCreate(&t1)); CK(hipEventCreate(&t2));
         CK(hipEventRecord(t0));
         for (int i = 0; i < 50; ++i)
-            scoria::pf::hc_down_pf<<<dim3((260 + 31) / 32, (M + 63) / 64), 128>>>(dWt, dSt, dXn, dLo, dInj, M, true);
+            scoria::pf::hc_down_pf<<<dim3((260 + 31) / 32, (M + 31) / 32), 128>>>(dWt, dSt, dXn, dLo, dInj, M, true);
         CK(hipEventRecord(t1));
         for (int i = 0; i < 50; ++i)
             scoria::pf::hc_up_mix_pf<<<dim3(2048 / 64, (M + 127) / 128), 256>>>(dWu, dSu, dLo, dXn, dMix, M);
