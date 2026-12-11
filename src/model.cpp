@@ -427,7 +427,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         mtp_yh_ = dalloc<float>((size_t)MMAX * hc::HD);
         if (getenv("SCORIA_VERBOSE")) fprintf(stderr, "MTP: draft head %d rows\n", Nd);
     }
-    if (opt_.lock_ple && pack_.has("layers.1.ple.ple_embedding.table")) {
+    if (pack_.has("layers.1.ple.ple_embedding.table")) {
         const long pg = sysconf(_SC_PAGESIZE);
         auto range = [&](const Part& p, uint8_t** a, size_t* n) {
             uint8_t* lo = (uint8_t*)((uintptr_t)p.host & ~(uintptr_t)(pg - 1));
@@ -444,12 +444,19 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         const Part& tp = pack_.t("layers.1.ple.ple_embedding.table").part("data");
         uint8_t* a; size_t n;
         range(tp, &a, &n);
-        const auto l0 = std::chrono::steady_clock::now();
-        madvise(a, n, MADV_WILLNEED);
-        const int rc = mlock(a, n);
-        fprintf(stderr, "PLE table: %.1f GiB %s in %.1f s (paged out %.1f GiB of gpu-resident file pages)\n", n / 1073741824.0,
-                rc == 0 ? "locked in RAM" : "NOT locked (mlock failed)",
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count(), dropped / 1073741824.0);
+        if (opt_.lock_ple) {
+            const auto l0 = std::chrono::steady_clock::now();
+            madvise(a, n, MADV_WILLNEED);
+            const int rc = mlock(a, n);
+            if (rc != 0) madvise(a, n, MADV_RANDOM);
+            fprintf(stderr, "PLE table: %.1f GiB %s in %.1f s (paged out %.1f GiB of gpu-resident file pages)\n", n / 1073741824.0,
+                    rc == 0 ? "locked in RAM" : "NOT locked (mlock failed; MADV_RANDOM enabled)",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count(), dropped / 1073741824.0);
+        } else {
+            madvise(a, n, MADV_RANDOM);
+            fprintf(stderr, "PLE table: %.1f GiB mmap MADV_RANDOM (paged out %.1f GiB of gpu-resident file pages)\n",
+                    n / 1073741824.0, dropped / 1073741824.0);
+        }
     }
     spec_m_ = std::min(opt_.spec_max, (int)MMAX);
     if (spec_m_ > 0) {
