@@ -745,24 +745,30 @@ def init(argv=None):
     VISION_SWAP = A.vision_swap if A.vision_device == "cuda" else 0
     if A.vision:
         sys.path.insert(0, HERE)
-        from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
-        if A.vision_device == "cuda":
-            vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
-            if os.path.exists(vlib):
-                VISION_LIB = vlib
-                if VISION_SWAP <= 0:
-                    try:
-                        VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
-                    except Exception as e:
-                        print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
-                        VISION = VisionEncoderCPU(A.model_dir)
-                else:
-                    print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
-            else:
-                print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
-                VISION = VisionEncoderCPU(A.model_dir)
+        try:
+            from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+        except ImportError as e:
+            print(f"vision disabled (optional dependency missing: {e}; text serving works normally)",
+                  file=sys.stderr, flush=True)
+            VISION_SWAP = 0
         else:
-            VISION = VisionEncoderCPU(A.model_dir)
+            if A.vision_device == "cuda":
+                vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
+                if os.path.exists(vlib):
+                    VISION_LIB = vlib
+                    if VISION_SWAP <= 0:
+                        try:
+                            VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
+                        except Exception as e:
+                            print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
+                            VISION = VisionEncoderCPU(A.model_dir)
+                    else:
+                        print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
+                else:
+                    print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
+                    VISION = VisionEncoderCPU(A.model_dir)
+            else:
+                VISION = VisionEncoderCPU(A.model_dir)
             print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
 
 
