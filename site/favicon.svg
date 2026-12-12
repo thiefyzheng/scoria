@@ -1,48 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Scoria Logo">
   <defs>
-    <linearGradient id="red-hi" x1="20" y1="26" x2="72" y2="100" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#b91c1c"/>
-      <stop offset="100%" stop-color="#7f1111"/>
+    <linearGradient id="scoria-frame" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#5C0A0A" />
+      <stop offset="55%" stop-color="#8F1111" />
+      <stop offset="100%" stop-color="#B91C1C" />
     </linearGradient>
-    <linearGradient id="red-mid" x1="12" y1="96" x2="118" y2="118" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#881111"/>
-      <stop offset="100%" stop-color="#540808"/>
+
+    <linearGradient id="scoria-core" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F97316" />
+      <stop offset="100%" stop-color="#FBBF24" />
     </linearGradient>
-    <linearGradient id="red-dark" x1="68" y1="30" x2="118" y2="118" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a31616"/>
-      <stop offset="55%" stop-color="#6e0d0d"/>
-      <stop offset="100%" stop-color="#450606"/>
-    </linearGradient>
-    <linearGradient id="gold-s" x1="50" y1="60" x2="78" y2="92" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fbbf24"/>
-      <stop offset="55%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#d97706"/>
-    </linearGradient>
-    <linearGradient id="ember" x1="56" y1="6" x2="86" y2="28" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fbbf24"/>
-      <stop offset="55%" stop-color="#ea580c"/>
-      <stop offset="100%" stop-color="#b91c1c"/>
-    </linearGradient>
+
+    <mask id="s-cutout">
+      <rect width="256" height="256" fill="#fff" />
+      <g transform="translate(128, 152) scale(1.55)" fill="#000" stroke="#000" stroke-width="11" stroke-linejoin="miter">
+        <path d="M 14.5 -25 L -8.5 -25 L -26 5.25 L -6.5 5.25 L -0.5 -5.25 L -7.8 -5.25 L -2.4 -14.5 L 8.4 -14.5 Z" />
+        <path d="M -14.5 25 L 8.5 25 L 26 -5.25 L 6.5 -5.25 L 0.5 5.25 L 7.8 5.25 L 2.4 14.5 L -8.4 14.5 Z" />
+      </g>
+    </mask>
   </defs>
 
-  <!-- Stylized geometric volcanic plume / ember shards erupting from the top caldera fissure -->
-  <polygon points="62,22 68,8 74,17 69,24" fill="url(#ember)"/>
-  <polygon points="75,20 84,11 85,20 79,25" fill="#dc2626"/>
-  <polygon points="52,23 55,14 59,20 57,24" fill="#991b1b"/>
+  <path mask="url(#s-cutout)" d="M 9 228
+       L 62.1 136
+       L 40 136
+       L 74.8 114
+       L 52.8 114
+       L 87.5 92
+       L 119 37.5
+       L 151 56
+       L 73.1 191
+       L 182.9 191
+       L 135.5 108.9
+       L 156.9 71.9
+       L 247 228
+       Z" fill="url(#scoria-frame)" />
 
-  <!-- Faceted dark crimson volcanic cone with notched caldera rim & diagonal fissure -->
-  <!-- Left main slope (notched caldera top) -->
-  <polygon points="48,28 57,26 63,30 71,27 38,98 10,118" fill="url(#red-hi)"/>
-  <!-- Outer left bevel facet -->
-  <polygon points="48,28 54,27 21,109 10,118" fill="#dc2626" opacity="0.24"/>
-  <!-- Bottom base bar -->
-  <polygon points="38,98 90,98 118,118 10,118" fill="url(#red-mid)"/>
-  <!-- Right flank shard separated by diagonal volcanic fissure -->
-  <polygon points="78,31 118,118 90,98 67,53" fill="url(#red-dark)"/>
-  <!-- Upper-right facet highlight -->
-  <polygon points="78,31 83,42 71,60 67,53" fill="#dc2626" opacity="0.30"/>
-
-  <!-- Sharp, upright, angular molten-gold 'S' centered cleanly inside the hollow caldera -->
-  <polygon points="73,63 56,63 52,70 56,78 70,78 71,82 68,86 53,86 50,91 71,91 77,83 73,73 59,73 58,70 60,68 71,68"
-           fill="url(#gold-s)"/>
+  <g transform="translate(128, 152) scale(1.55)" fill="url(#scoria-core)">
+    <path d="M 14.5 -25 L -8.5 -25 L -26 5.25 L -6.5 5.25 L -0.5 -5.25 L -7.8 -5.25 L -2.4 -14.5 L 8.4 -14.5 Z" />
+    <path d="M -14.5 25 L 8.5 25 L 26 -5.25 L 6.5 -5.25 L 0.5 5.25 L 7.8 5.25 L 2.4 14.5 L -8.4 14.5 Z" />
+  </g>
 </svg>

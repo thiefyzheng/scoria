@@ -1,4 +1,4 @@
-# scoria
+# <img src="docs/logo.svg" alt="scoria logo" width="28" height="28" align="absmiddle"> scoria
 
 A C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) on a single **AMD RX 7900 XTX** (`gfx1100`).
 
