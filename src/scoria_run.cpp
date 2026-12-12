@@ -15,12 +15,26 @@
 
 #include "model.h"
 
+static void print_usage(FILE* f) {
+    fprintf(f,
+            "usage: scoria-run PACK (--ids a,b,c | --ids-file FILE) [--gen N] [--dump FILE]\n"
+            "                  [--ctx N] [--kv 8|16] [--profile q5-stream|q5k-max]\n"
+            "                  [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
+            "                  [--prefill [C]] [--batch M] [--seek N] [--quiet] [-h|--help]\n");
+}
+
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: scoria-run PACK --ids a,b,c [--gen N] [--dump FILE] [--ctx N] [--kv 8|16]\n"
-                        "                  [--profile q5-stream|q5k-max] [--kv-stream] [--kv-cache-g N]\n");
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            print_usage(stdout);
+            return 0;
+        }
+    }
+    if (argc < 2) {
+        print_usage(stderr);
         return 2;
     }
+    const char* pack = nullptr;
     std::vector<int> ids;
     int gen = 0, ctx = 8192;
     const char* dump = nullptr;
@@ -32,31 +46,54 @@ int main(int argc, char** argv) {
     int kv_stream = -1, kv_cache_g = 0;
     bool ctx_set = false, kv_set = false, cache_g_set = false;
     std::string profile;
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "--ids") && i + 1 < argc) {
-            for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
-        } else if (!strcmp(argv[i], "--gen") && i + 1 < argc) gen = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
-        else if (!strcmp(argv[i], "--seek") && i + 1 < argc) seek = atoi(argv[++i]);
+    auto need_arg = [&](int& i, const char* flag) -> char* {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "scoria-run: missing value for '%s'\n", flag);
+            print_usage(stderr);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--ids")) {
+            for (char* p = strtok(need_arg(i, "--ids"), ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
+        } else if (!strcmp(argv[i], "--gen")) gen = atoi(need_arg(i, "--gen"));
+        else if (!strcmp(argv[i], "--dump")) dump = need_arg(i, "--dump");
+        else if (!strcmp(argv[i], "--seek")) seek = atoi(need_arg(i, "--seek"));
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
-        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) { kvb = atoi(argv[++i]); kv_set = true; }
+        else if (!strcmp(argv[i], "--kv")) { kvb = atoi(need_arg(i, "--kv")); kv_set = true; }
         else if (!strcmp(argv[i], "--kv-stream")) kv_stream = 1;
         else if (!strcmp(argv[i], "--no-kv-stream")) kv_stream = 0;
-        else if (!strcmp(argv[i], "--kv-cache-g") && i + 1 < argc) { kv_cache_g = atoi(argv[++i]); cache_g_set = true; }
-        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
-        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--kv-cache-g")) { kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
+        else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
+        else if (!strcmp(argv[i], "--batch")) batch = atoi(need_arg(i, "--batch"));
         else if (!strcmp(argv[i], "--prefill")) {
             prefill_chunk = -1;
             if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') prefill_chunk = atoi(argv[++i]);
         }
-        else if (!strcmp(argv[i], "--ids-file") && i + 1 < argc) {
-            FILE* f = fopen(argv[++i], "r");
+        else if (!strcmp(argv[i], "--ids-file")) {
+            FILE* f = fopen(need_arg(i, "--ids-file"), "r");
             if (!f) { perror("ids-file"); return 2; }
             int v; char c;
             while (fscanf(f, "%d", &v) == 1) { ids.push_back(v); if (fscanf(f, "%c", &c) != 1) break; }
             fclose(f);
         }
-        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { ctx = atoi(argv[++i]); ctx_set = true; }
+        else if (!strcmp(argv[i], "--ctx")) { ctx = atoi(need_arg(i, "--ctx")); ctx_set = true; }
+        else if (argv[i][0] == '-') {
+            fprintf(stderr, "scoria-run: unknown option '%s'\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        } else if (!pack) {
+            pack = argv[i];
+        } else {
+            fprintf(stderr, "scoria-run: unexpected argument '%s'\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        }
+    }
+    if (!pack || argc < 3) {
+        print_usage(stderr);
+        return 2;
     }
     scoria::ModelOptions opt;
     opt.max_ctx = ctx;
@@ -73,7 +110,7 @@ int main(int argc, char** argv) {
     if (keep) opt.spec_max = scoria::Model::MMAX;
     if (getenv("SCORIA_MTP")) { opt.mtp = true; opt.draft_vocab = getenv("SCORIA_MTP"); }
     auto t0 = std::chrono::steady_clock::now();
-    scoria::Model m(argv[1], opt);
+    scoria::Model m(pack, opt);
     size_t vfree = 0, vtot = 0;
     (void)hipMemGetInfo(&vfree, &vtot);
     printf("loaded in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",

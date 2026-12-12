@@ -272,3 +272,41 @@ def test_http_unload_proxies_backend_error(http):
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(req, timeout=10)
     assert e.value.code == 502 and "error" in json.load(e.value)
+
+
+# --------------------------------------------------------------------------- regressions
+def test_dashboard_server_daemon_threads():
+    assert D.DashboardServer.daemon_threads is True
+    assert "daemon_threads" not in D.H.__dict__
+
+
+def test_gpu_sysfs_no_cards_returns_unavailable(monkeypatch):
+    monkeypatch.setattr(D.glob, "glob", lambda pattern: [])
+    res = D._gpu_sysfs()
+    assert res["available"] is False
+
+
+def test_gpu_rocm_picks_largest_vram_and_handles_empty(monkeypatch):
+    class FakeRun:
+        def __init__(self, out):
+            self.stdout = json.dumps(out)
+
+    monkeypatch.setattr(D.glob, "glob", lambda pattern: [])
+    monkeypatch.setattr(D.subprocess, "run", lambda *a, **kw: FakeRun({}))
+    assert D._gpu_rocm()["available"] is False
+
+    rocm_out = {
+        "card0": {"Card Series": "iGPU", "GPU use (%)": "10", "VRAM Total Memory (B)": str(512 * 2**20)},
+        "card1": {"Card Series": "RX 7900 XTX", "GPU use (%)": "88", "VRAM Total Memory (B)": str(24 * 2**30),
+                  "VRAM Total Used Memory (B)": str(12 * 2**30)},
+    }
+    monkeypatch.setattr(D.subprocess, "run", lambda *a, **kw: FakeRun(rocm_out))
+    got = D._gpu_rocm()
+    assert got["available"] is True and got["name"] == "RX 7900 XTX" and got["use"] == 88.0
+    assert got["vram_total_gb"] == 24.0 and got["vram_used_gb"] == 12.0
+
+
+def test_page_escapes_html_and_guards_render_speed():
+    assert "const esc=" in D.PAGE
+    assert "Number.isFinite(p.t)" in D.PAGE
+

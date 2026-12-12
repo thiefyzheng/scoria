@@ -25,9 +25,12 @@ CACHE_BLK_TOK = 512  # tokens per content-addressed SSD KV block (scoria_serve.c
 
 
 def build_parser():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8095)
-    ap.add_argument("--host", default="127.0.0.1")
+    ap = argparse.ArgumentParser(
+        description="Live stats dashboard for a running scoria server (GPU, prefix cache, SSD cache, and request log).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument("--port", type=int, default=8095, help="HTTP listen port for the dashboard UI")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     ap.add_argument("--backend", default="http://127.0.0.1:8090", help="base URL of the serve.py server")
     ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"), help="serve.py request log (JSONL)")
     ap.add_argument("--cache-dir", default=os.environ.get("SCORIA_CACHE_DIR", ""),
@@ -106,8 +109,8 @@ def _num(x):
     return float(m.group()) if m else None
 
 
-def _vram_bytes():
-    """(used, total) bytes from the largest sysfs VRAM entry (the dGPU)."""
+def _vram_card():
+    """(card_name, used, total) from the largest sysfs VRAM entry (the dGPU), or None."""
     best = None
     for tot_p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
         try:
@@ -117,35 +120,63 @@ def _vram_bytes():
             used = int(open(tot_p.replace("mem_info_vram_total", "mem_info_vram_used")).read().strip())
         except Exception:
             continue
-        if best is None or total > best[1]:
-            best = (used, total)
+        card = os.path.basename(os.path.dirname(os.path.dirname(tot_p)))
+        if best is None or total > best[2]:
+            best = (card, used, total)
     return best
 
 
+def _vram_bytes():
+    """(used, total) bytes from the largest sysfs VRAM entry (the dGPU)."""
+    vc = _vram_card()
+    return (vc[1], vc[2]) if vc else None
+
+
 def _gpu_sysfs():
+    vc = _vram_card()
+    busy_paths = sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"))
+    if not vc and not busy_paths:
+        return {"available": False, "source": "sysfs", "error": "no GPU cards found"}
     out = {"available": True, "source": "sysfs", "name": "AMD GPU"}
-    vt = _vram_bytes()
-    if vt:
-        used, total = vt
+    if vc:
+        card, used, total = vc
         out.update(vram_used_gb=round(used / 2**30, 2), vram_total_gb=round(total / 2**30, 2),
                    vram_pct=round(100 * used / total, 1))
-    for p in sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")):
-        try:
-            out["use"] = _num(open(p).read())
-            break
-        except Exception:
-            pass
+        p = f"/sys/class/drm/{card}/device/gpu_busy_percent"
+        if os.path.exists(p):
+            try:
+                out["use"] = _num(open(p).read())
+            except Exception:
+                pass
+    if "use" not in out:
+        for p in busy_paths:
+            try:
+                out["use"] = _num(open(p).read())
+                break
+            except Exception:
+                pass
     return out
 
 
 def _gpu_rocm():
-    flags = ["--showuse", "--showmemuse", "--showtemp", "--showpower",
+    flags = ["--showuse", "--showmemuse", "--showmeminfo", "vram", "--showtemp", "--showpower",
              "--showclocks", "--showfan", "--showproductname", "--json"]
     r = subprocess.run(["rocm-smi"] + flags, capture_output=True, text=True, timeout=5)
     d = json.loads(r.stdout)
-    card = next((v for k, v in d.items() if k.startswith("card")), None)
+    cards = [(k, v) for k, v in d.items() if k.startswith("card") and isinstance(v, dict)]
+    if not cards:
+        return {"available": False, "source": "rocm-smi", "error": "no GPU cards found"}
+    vc = _vram_card()
+    card = None
+    best_vram = -1.0
+    for _, v in cards:
+        tot = _num(v.get("VRAM Total Memory (B)"))
+        if tot is not None and tot > best_vram:
+            best_vram, card = tot, v
+    if card is None and vc:
+        card = next((v for k, v in cards if k == vc[0]), None)
     if card is None:
-        raise RuntimeError("no card in rocm-smi output")
+        card = cards[0][1]
     out = {"available": True, "source": "rocm-smi"}
     g = lambda *keys: next((_num(card[k]) for k in keys if k in card), None)
     out["name"] = str(card.get("Card Series") or card.get("Card Model") or "AMD GPU").strip()
@@ -159,9 +190,12 @@ def _gpu_rocm():
     out["fan_pct"] = g("Fan speed (%)")
     out["sclk"] = g("sclk clock speed:")
     out["mclk"] = g("mclk clock speed:")
-    vt = _vram_bytes()
-    if vt:
-        used, total = vt
+    tot_b = g("VRAM Total Memory (B)")
+    used_b = g("VRAM Total Used Memory (B)")
+    if tot_b and used_b is not None:
+        out.update(vram_used_gb=round(used_b / 2**30, 2), vram_total_gb=round(tot_b / 2**30, 2))
+    elif vc:
+        _, used, total = vc
         out.update(vram_used_gb=round(used / 2**30, 2), vram_total_gb=round(total / 2**30, 2))
     return out
 
@@ -179,10 +213,13 @@ def gpu_stats():
             return _gpu_cache["data"]
         try:
             data = _gpu_rocm()
+            if not data.get("available"):
+                raise RuntimeError(data.get("error") or "no GPU cards found")
         except Exception as e:
             try:
                 data = _gpu_sysfs()
-                data["error"] = "rocm-smi unavailable (%s); sysfs fallback" % e
+                if data.get("available"):
+                    data["error"] = "rocm-smi unavailable (%s); sysfs fallback" % e
             except Exception as e2:
                 data = {"available": False, "error": str(e2)}
         _gpu_cache["t"], _gpu_cache["data"] = now, data
@@ -511,6 +548,7 @@ tbody tr:last-child td{border-bottom:none}
 </div>
 <script>
 const $=s=>document.querySelector(s);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>n==null?'—':Number(n).toLocaleString('en-US',{maximumFractionDigits:0});
 const f1=n=>n==null?'—':Number(n).toFixed(1);
 const f0=n=>n==null?'—':Math.round(Number(n)).toString();
@@ -586,16 +624,16 @@ function render(d){
 }
 function kpi(v,l,s){return '<div class="kpi"><div class="v">'+v+'</div><div class="l">'+l+'</div>'+(s||'')+'</div>'}
 function row(k,v){return '<div class="row"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>'}
-function empty(w,h,msg){return `<svg viewBox="0 0 ${w} ${h}"><text x="${w/2}" y="${h/2}" fill="${MUTE}" font-size="13" text-anchor="middle">${msg||'no data'}</text></svg>`}
+function empty(w,h,msg){return `<svg viewBox="0 0 ${w} ${h}"><text x="${w/2}" y="${h/2}" fill="${MUTE}" font-size="13" text-anchor="middle">${esc(msg||'no data')}</text></svg>`}
 
 function renderGpu(g){
   const el=$('#c-gpu');
-  if(!g||!g.available){el.innerHTML='<h2>GPU</h2><div class="sub">'+((g&&g.error)||'unavailable')+'</div>';return}
+  if(!g||!g.available){el.innerHTML='<h2>GPU</h2><div class="sub">'+esc((g&&g.error)||'unavailable')+'</div>';return}
   let h='<h2>GPU</h2><div class="big">'+(g.use!=null?f0(g.use)+'<small style="font-size:14px;color:var(--mute)">% busy</small>':'—')+'</div>';
   if(g.vram_pct!=null){
     const col=g.vram_pct>92?'var(--bad)':g.vram_pct>75?'var(--warn)':AMBER;
     h+='<div class="bar"><i style="width:'+Math.min(100,g.vram_pct)+'%;background:'+col+'"></i></div>'+
-       '<div class="sub" style="margin-top:4px">VRAM '+g.vram_pct+'%'+(g.vram_used_gb!=null?' · '+f1(g.vram_used_gb)+' / '+f1(g.vram_total_gb)+' GB':'')+'</div>';
+       '<div class="sub" style="margin-top:4px">VRAM '+f1(g.vram_pct)+'%'+(g.vram_used_gb!=null?' · '+f1(g.vram_used_gb)+' / '+f1(g.vram_total_gb)+' GB':'')+'</div>';
   }
   h+='<div style="margin-top:8px">';
   if(g.temp_edge!=null)h+=row('Temp edge / junction',f0(g.temp_edge)+'°C / '+f0(g.temp_junction)+'°C');
@@ -603,7 +641,7 @@ function renderGpu(g){
   if(g.fan_pct!=null)h+=row('Fan',f0(g.fan_pct)+'%');
   if(g.sclk!=null)h+=row('Clock SCLK / MCLK',f0(g.sclk)+' / '+f0(g.mclk)+' MHz');
   if(g.mem_activity!=null)h+=row('Mem activity',f0(g.mem_activity)+'%');
-  h+='</div><div class="sub" style="margin-top:6px">'+(g.name||'')+'</div>';
+  h+='</div><div class="sub" style="margin-top:6px">'+esc(g.name||'')+'</div>';
   el.innerHTML=h;
 }
 
@@ -611,7 +649,7 @@ function renderCache(c,p){
   const el=$('#c-cache');
   const hr=p&&p.requests?row('Hit rate (log)',pctv(p.hit_rate)+' · '+fmt(p.hits)+' / '+fmt(p.requests)+' req')+
     (p.saved_prefill_s!=null?row('Prefill avoided','~'+f1(p.saved_prefill_s)+' s'):''):'';
-  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+((c&&c.error)||'server offline')+'</div>'+hr;return}
+  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+esc((c&&c.error)||'server offline')+'</div>'+hr;return}
   const u=c.util_pct!=null?c.util_pct:0;
   el.innerHTML='<h2>Prefix cache</h2>'+
     row('Entries',fmt(c.entries)+(c.avg_entry_mb!=null?' · '+f1(c.avg_entry_mb)+' MB avg':''))+
@@ -620,12 +658,12 @@ function renderCache(c,p){
     '<div style="height:6px"></div>'+hr+
     row('Engine hits',fmt(c.hits)+(c.avg_reused_per_hit!=null?' · '+fmt(c.avg_reused_per_hit)+' tok/hit':''))+
     row('Tokens reused',fmt(c.reused_tokens))+
-    row('Entry TTL',c.ttl_s+' s');
+    row('Entry TTL',esc(c.ttl_s)+' s');
 }
 
 function renderSsd(s){
   const el=$('#c-ssd');
-  if(!s||!s.available){el.innerHTML='<h2>SSD block cache</h2><div class="sub">'+((s&&s.error)||'not configured')+'</div>';return}
+  if(!s||!s.available){el.innerHTML='<h2>SSD block cache</h2><div class="sub">'+esc((s&&s.error)||'not configured')+'</div>';return}
   const u=s.fs_used_pct!=null?s.fs_used_pct:0;
   el.innerHTML='<h2>SSD block cache</h2>'+
     row('Snapshots',fmt(s.snapshots)+' · '+f1(s.snapshot_mb)+' MB')+
@@ -634,16 +672,16 @@ function renderSsd(s){
     row('On disk',f1(s.total_gb)+' GB')+
     (s.fs_total_gb!=null?row('Filesystem',f1(s.fs_free_gb)+' GB free / '+f0(s.fs_total_gb)+' GB')+
       '<div class="bar"><i style="width:'+Math.min(100,u)+'%;background:'+(u>90?'var(--bad)':PURPLE)+'"></i></div>':'')+
-    '<div class="sub" style="margin-top:6px">'+s.dir+(s.newest_t?' · last write '+clock(s.newest_t):'')+'</div>';
+    '<div class="sub" style="margin-top:6px">'+esc(s.dir)+(s.newest_t?' · last write '+esc(clock(s.newest_t)):'')+'</div>';
 }
 
 function renderServer(s){
   const pm=phaseMeta(s);
-  const state='<span style="color:'+pm.color+';font-weight:600">'+(s.online&&s.loaded?'● ':'○ ')+pm.label+(pm.detail?' ('+pm.detail+')':'')+'</span>';
+  const state='<span style="color:'+pm.color+';font-weight:600">'+(s.online&&s.loaded?'● ':'○ ')+esc(pm.label)+(pm.detail?' ('+esc(pm.detail)+')':'')+'</span>';
   $('#c-server').innerHTML='<h2>Server</h2>'+
     row('Activity',state)+
-    row('Backend','<span class="tag">'+s.backend.replace(/^https?:\/\//,'')+'</span>')+
-    row('Model','<span class="tag">'+(s.model||'—')+'</span>')+
+    row('Backend','<span class="tag">'+esc(s.backend.replace(/^https?:\/\//,''))+'</span>')+
+    row('Model','<span class="tag">'+esc(s.model||'—')+'</span>')+
     (s.ctx?row('Context',fmt(s.ctx)+' tok'):'')+
     (s.last_load_s!=null?row('Last load',f1(s.last_load_s)+' s'):'')+
     (s.online?'<div style="margin-top:10px"><button onclick="toggleModel()" '+(_switching?'disabled ':'')+
@@ -655,11 +693,12 @@ function renderServer(s){
 // dual-axis time chart: tok/s (left, amber area) + reuse % (right, 0-100 blue line)
 function renderSpeed(tl){
   const el=$('#ch-speed');
-  if(!tl||tl.length<1){el.innerHTML=empty(700,230,'no requests logged yet');return}
+  const valid=(tl||[]).filter(p=>p&&p.t!=null&&Number.isFinite(p.t));
+  if(valid.length<1){el.innerHTML=empty(700,230,'no requests logged yet');return}
   const W=700,H=230,P={l:46,r:46,t:14,b:26};
-  const t0=tl[0].t,t1=tl[tl.length-1].t;
+  const t0=valid[0].t,t1=valid[valid.length-1].t;
   const X=t=>P.l+(t1>t0?(t-t0)/(t1-t0):0)*(W-P.l-P.r);
-  const vs=tl.map(p=>p.tok_s).filter(v=>v!=null);
+  const vs=valid.map(p=>p.tok_s).filter(v=>v!=null);
   let vMin=0,vMax=100;
   if(vs.length){vMin=Math.max(0,Math.floor((Math.min(...vs)-10)/50)*50);vMax=Math.ceil((Math.max(...vs)+10)/50)*50;if(vMax<=vMin)vMax=vMin+50;}
   const Y=v=>H-P.b-(v-vMin)/(vMax-vMin)*(H-P.t-P.b);
@@ -673,12 +712,12 @@ function renderSpeed(tl){
   }
   for(let i=0;i<=4;i++){const t=t0+(t1-t0)*i/4;g+=`<text x="${X(t).toFixed(1)}" y="${H-8}" fill="${MUTE}" font-size="10" text-anchor="middle">${hhmm(t)}</text>`;}
   // reuse line
-  const rpts=tl.filter(p=>p.t!=null);
+  const rpts=valid;
   if(rpts.length>1){
     g+='<path d="'+rpts.map((p,i)=>(i?'L':'M')+X(p.t).toFixed(1)+' '+YR((p.reuse||0)*100).toFixed(1)).join(' ')+'" fill="none" stroke="'+BLUE+'" stroke-width="1.6" opacity="0.9"/>';
   }
   // tok/s area + line
-  const pts=tl.filter(p=>p.tok_s!=null);
+  const pts=valid.filter(p=>p.tok_s!=null);
   if(pts.length>1){
     const line=pts.map((p,i)=>(i?'L':'M')+X(p.t).toFixed(1)+' '+Y(p.tok_s).toFixed(1)).join(' ');
     g+='<path d="'+line+' L '+X(pts[pts.length-1].t).toFixed(1)+' '+Y(vMin).toFixed(1)+' L '+X(pts[0].t).toFixed(1)+' '+Y(vMin).toFixed(1)+' Z" fill="'+AMBER+'" opacity="0.13"/>';
@@ -755,10 +794,10 @@ function renderTable(rows){
   if(!rows||!rows.length){t.innerHTML='<tbody><tr><td style="color:var(--muted)">no requests logged yet</td></tr>';return}
   let h='<thead><tr><th>time</th><th>prompt</th><th>reused</th><th>gen</th><th>tok/s</th><th>prefill</th><th>accept</th><th>tools</th><th>effort</th><th>stop</th></tr></thead><tbody>';
   for(const r of rows){
-    h+='<tr><td>'+clock(r.t)+'</td><td>'+fmt(r.prompt)+'</td><td>'+fmt(r.reused)+'</td><td>'+fmt(r.n_gen)+'</td>'+
+    h+='<tr><td>'+esc(clock(r.t))+'</td><td>'+fmt(r.prompt)+'</td><td>'+fmt(r.reused)+'</td><td>'+fmt(r.n_gen)+'</td>'+
        `<td><b>${f1(r.tok_s)}</b></td><td>${f0(r.prefill_ms)} ms</td><td>${pctv(r.accept)}</td>`+
-       `<td>${r.tool_calls||0}</td><td><span class="tag">${r.effort||'—'}</span></td>`+
-       `<td><span class="tag ${r.reason||''}">${r.reason||'—'}</span></td></tr>`;
+       `<td>${fmt(r.tool_calls||0)}</td><td><span class="tag">${esc(r.effort||'—')}</span></td>`+
+       `<td><span class="tag ${esc(r.reason||'')}">${esc(r.reason||'—')}</span></td></tr>`;
   }
   t.innerHTML=h+'</tbody>';
 }
@@ -768,9 +807,12 @@ load();setInterval(load,2000);
 
 
 # --------------------------------------------------------------------------- http
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    daemon_threads = True
 
     def log_message(self, *a):
         pass
@@ -840,4 +882,4 @@ def configure(argv=None):
 if __name__ == "__main__":
     configure()
     print("scoria dashboard on http://%s:%d/  (backend %s, log %s)" % (A.host, A.port, BE, A.log), flush=True)
-    ThreadingHTTPServer((A.host, A.port), H).serve_forever()
+    DashboardServer((A.host, A.port), H).serve_forever()

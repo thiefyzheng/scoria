@@ -6,7 +6,7 @@ Serves one page at / and passes /v1/* through to the backend (same origin, so no
 The page renders streamed `reasoning_content` (collapsible), `content`, and `tool_calls` deltas (merged by index,
 arguments concatenated as OpenAI streams them). Importing this module has no side effects (tests rely on it).
 """
-import argparse, http.client, json, urllib.parse
+import argparse, http.client, json, posixpath, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PAGE = r"""<!DOCTYPE html>
@@ -89,14 +89,15 @@ function statsLine(s,t0,tFirst,t1){
 // ---- end pure stream helpers ----
 if(typeof document!=='undefined'){
 const log=document.getElementById('log'),inp=document.getElementById('in'),send=document.getElementById('send');
-let history=[],busy=false,ctl=null;
+let history=[],busy=false,ctl=null,chatGen=0;
 function el(cls){const d=document.createElement('div');d.className='msg '+cls;log.appendChild(d);return d}
-document.getElementById('clear').onclick=()=>{if(ctl)ctl.abort();history=[];log.innerHTML=''};
+document.getElementById('clear').onclick=()=>{chatGen++;if(ctl)ctl.abort();history=[];log.innerHTML=''};
 inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit()}});
 document.getElementById('f').onsubmit=async e=>{
   e.preventDefault();
   if(busy){ctl&&ctl.abort();return}
   const text=inp.value.trim();if(!text)return;inp.value='';
+  const gen=chatGen;
   el('user').textContent=text;history.push({role:'user',content:text});
   const box=el('bot'),det=document.createElement('details'),sum=document.createElement('summary'),th=document.createElement('div'),
     out=document.createElement('div'),tools=document.createElement('div'),st=document.createElement('div');
@@ -104,6 +105,7 @@ document.getElementById('f').onsubmit=async e=>{
   busy=true;send.textContent='Stop';ctl=new AbortController();
   const s=newState();let t0=performance.now(),tFirst=null,nTools=0;
   const render=()=>{
+    if(gen!==chatGen)return;
     if(s.reasoning){det.style.display='';th.textContent=s.reasoning}
     out.textContent=s.content+(s.error?(s.content?'\n':'')+'[error: '+s.error+']':'');
     const tc=toolCalls(s);
@@ -124,10 +126,12 @@ document.getElementById('f').onsubmit=async e=>{
       for(const ev of evs)applyEvent(s,ev);
       if(evs.length)render();
       if(done)break}
-  }catch(err){if(err.name!=='AbortError'){s.error=err.message;render()}}
+  }catch(err){if(err.name!=='AbortError'&&gen===chatGen){s.error=err.message;render()}}
   finally{
-    try{sum.textContent='thinking ('+s.reasoning.length+' chars)';st.textContent=statsLine(s,t0,tFirst,performance.now())}catch(e){}
-    if(s.content||toolCalls(s).length)history.push(assistantMessage(s));
+    if(gen===chatGen){
+      try{sum.textContent='thinking ('+s.reasoning.length+' chars)';st.textContent=statsLine(s,t0,tFirst,performance.now())}catch(e){}
+      if(s.content||toolCalls(s).length)history.push(assistantMessage(s));
+    }
     busy=false;send.textContent='Send';ctl=null}};
 }
 </script></body></html>"""
@@ -155,26 +159,33 @@ def make_handler(backend):
             self.end_headers()
             self.wfile.write(body)
 
+        def _norm_path(self):
+            sp = urllib.parse.urlsplit(self.path)
+            raw = urllib.parse.unquote(sp.path)
+            return posixpath.normpath(raw), sp.query
+
         def do_GET(self):
-            path = urllib.parse.urlsplit(self.path).path
+            path, query = self._norm_path()
             if path.startswith("/v1/"):
-                return self._proxy("GET")
+                return self._proxy("GET", path, query)
             if path in PAGE_PATHS:
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             self._send(404, b"not found\n", "text/plain; charset=utf-8")
 
         def do_POST(self):
-            if not urllib.parse.urlsplit(self.path).path.startswith("/v1/"):
+            path, query = self._norm_path()
+            if not path.startswith("/v1/"):
                 return self._send(404, b"not found\n", "text/plain; charset=utf-8")
-            self._proxy("POST")
+            self._proxy("POST", path, query)
 
-        def _proxy(self, method):
+        def _proxy(self, method, norm_path, query=""):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
             hdrs = {k: self.headers[k] for k in FORWARD_HEADERS if self.headers.get(k)}
             hdrs.setdefault("Content-Type", "application/json")
+            target = prefix + norm_path + (f"?{query}" if query else "")
             c = conn_cls(be.hostname, be.port, timeout=3600)
             try:
-                c.request(method, prefix + self.path, body=body or None, headers=hdrs)
+                c.request(method, target, body=body or None, headers=hdrs)
                 r = c.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 c.close()
@@ -208,12 +219,19 @@ def make_server(host, port, backend):
     return ThreadingHTTPServer((host, port), make_handler(backend))
 
 
+def build_parser():
+    ap = argparse.ArgumentParser(
+        description="Minimal browser chat UI proxying /v1/* to a running scoria server.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument("--port", type=int, default=8092, help="HTTP listen port for the chat UI")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
+    ap.add_argument("--backend", default="http://127.0.0.1:8090", help="base URL of the serve.py server")
+    return ap
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8092)
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--backend", default="http://127.0.0.1:8090")
-    a = ap.parse_args(argv)
+    a = build_parser().parse_args(argv)
     srv = make_server(a.host, a.port, a.backend)
     print(f"scoria chat on http://{a.host}:{a.port}/ -> {a.backend}", flush=True)
     srv.serve_forever()

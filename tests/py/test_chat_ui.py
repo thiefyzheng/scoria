@@ -410,3 +410,21 @@ def test_client_disconnect_mid_stream_aborts_backend(ui, backend):
     assert backend.aborted.wait(5)
     r, data = req(ui, "GET", "/")   # and the UI server keeps serving
     assert r.status == 200
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/v1/../unload"),
+    ("GET", "/v1/../health"),
+    ("POST", "/v1/%2e%2e/unload"),
+    ("GET", "/v1/a/../../cache"),
+])
+def test_path_traversal_rejected(ui, backend, method, path):
+    r, _ = req(ui, method, path, body=(b"{}" if method == "POST" else None))
+    assert r.status == 404
+    assert backend.requests == []
+
+
+def test_new_chat_gen_guard_present():
+    script = _script()
+    assert "chatGen++" in script and "if(gen===chatGen)" in script
+

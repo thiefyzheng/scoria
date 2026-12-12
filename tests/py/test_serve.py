@@ -408,3 +408,107 @@ def test_run_client_disconnect_is_clean(served, capsys):
     assert "Traceback" not in err and "client disconnected" in err
     assert h.close_connection is True
     assert e.phase == "idle" and e.p.stdout.readline().startswith("S "), "engine must be drained after disconnect"
+
+
+# ----------------------------------------------------------------------------------------------- regressions
+def test_log_creates_missing_parent_dir(monkeypatch, tmp_path):
+    p = tmp_path / "nested" / "sub" / "serve-log.jsonl"
+    monkeypatch.setattr(serve.A, "log", str(p))
+    serve.log({"t": 1, "ok": True})
+    assert json.loads(p.read_text().strip()) == {"t": 1, "ok": True}
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.com/img.png", "javascript:alert(1)", "/etc/hosts"])
+def test_load_pil_image_rejects_non_http_schemes(url):
+    with pytest.raises(ValueError, match="unsupported image URL scheme"):
+        serve.load_pil_image(url)
+
+
+def test_post_seed_null_and_bad_sampling_params(monkeypatch, tmp_path):
+    monkeypatch.setattr(serve.A, "log", str(tmp_path / "log.jsonl"))
+    tok = FakeTok()
+    tok.apply_chat_template = lambda *a, **kw: {"input_ids": [1, 2, 3]}
+    monkeypatch.setattr(serve, "TOK", tok)
+    monkeypatch.setattr(serve, "THINK_C", THINK_C)
+    monkeypatch.setattr(serve, "TOOL_O", TOOL_O)
+    monkeypatch.setattr(serve, "Q", None)
+
+    def post(payload):
+        raw_body = json.dumps(payload).encode()
+        e = fake_engine(["R 0 3 1.0\n", "T 1065\n", "D stop 1 1.0 1\n"])
+        monkeypatch.setattr(serve, "ENGINE", e)
+        sock = FakeSock()
+        h = mk_handler(sock)
+        h.path = "/v1/chat/completions"
+        h.headers = {"Content-Length": str(len(raw_body))}
+        h.rfile = io.BytesIO(raw_body)
+        h.do_POST()
+        head, body = sock.getvalue().split(b"\r\n\r\n", 1)
+        status = int(head.split(b" ", 2)[1])
+        return status, json.loads(body)
+
+    status, data = post({"messages": [{"role": "user", "content": "hi"}], "seed": None})
+    assert status == 200 and data["choices"][0]["message"]["content"] == "A"
+
+    for bad in ({"max_tokens": "abc"}, {"temperature": "hot"}, {"top_p": "nope"}, {"top_k": "x"}, {"seed": "bad"}):
+        st, err = post({"messages": [{"role": "user", "content": "hi"}], **bad})
+        assert st == 400 and "invalid sampling parameter" in err["error"]["message"]
+
+
+def test_cache_stats_handles_oserror_and_empty_line():
+    e = fake_engine(["\n"])
+    assert e.cache_stats()["loaded"] is False
+
+    class BrokenStdin:
+        def write(self, _):
+            raise BrokenPipeError("broken")
+
+        def flush(self):
+            pass
+
+    e2 = fake_engine([])
+    e2.p.stdin = BrokenStdin()
+    res = e2.cache_stats()
+    assert res["loaded"] is False and "pipe error" in res["error"]
+
+
+# ----------------------------------------------------------------------------------------------- CLI / Engine cmd
+def test_cli_defaults_and_help(monkeypatch, capsys):
+    monkeypatch.setenv("SCORIA_CACHE_DIR", "/tmp/scoria-cache-test")
+    a = serve.build_parser().parse_args(["model.scoria"])
+    assert a.port == 8090
+    assert a.kv_stream is None
+    assert a.mtp is None
+    assert a.draft_vocab == ""
+    assert a.cache_dir == "/tmp/scoria-cache-test"
+
+    with pytest.raises(SystemExit) as exc:
+        serve.build_parser().parse_args(["--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "OpenAI-compatible HTTP chat server" in out
+    assert "(default: 8090)" in out
+    assert "--no-kv-stream" in out
+    assert "--mtp" in out
+    assert "--draft-vocab" in out
+
+
+def test_engine_cmd_forwards_kv_stream_mtp_and_draft_vocab(monkeypatch):
+    def build_cmd(argv):
+        args = serve.build_parser().parse_args(["model.scoria", "--lazy-load", *argv])
+        monkeypatch.setattr(serve, "A", args)
+        return serve.Engine().cmd
+
+    cmd_default = build_cmd([])
+    assert "--kv-stream" not in cmd_default and "--no-kv-stream" not in cmd_default
+    assert "--mtp" not in cmd_default and "--draft-vocab" not in cmd_default
+
+    cmd_on = build_cmd(["--kv-stream", "--mtp", "4", "--draft-vocab", "vocab.bin"])
+    assert "--kv-stream" in cmd_on and "--no-kv-stream" not in cmd_on
+    assert cmd_on[cmd_on.index("--mtp") + 1] == "4"
+    assert cmd_on[cmd_on.index("--draft-vocab") + 1] == "vocab.bin"
+
+    cmd_off = build_cmd(["--no-kv-stream"])
+    assert "--no-kv-stream" in cmd_off and "--kv-stream" not in cmd_off
+
+

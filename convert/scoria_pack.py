@@ -198,6 +198,124 @@ def dec_q4g32(p, shape):
     return (u * s).reshape(shape)
 
 
+def _gptq_quant(w, H, bits, group_size, blocksize=128, damp=0.01):
+    """Vectorized GPTQ (Cholesky Hessian error-feedback) symmetric per-group quantizer.
+    Returns (u [rows, K] uint8 in [0, 2**bits), scales [rows, K // group_size] float16),
+    or None if Cholesky fails even after increased damping."""
+    k = w.shape[-1]
+    assert k % group_size == 0, f"K={k} not divisible by group_size={group_size}"
+    assert H.shape == (k, k), f"H shape {tuple(H.shape)} != ({k}, {k})"
+    device = w.device
+    W = w.float().reshape(-1, k).clone()
+    rows = W.shape[0]
+    half = 1 << (bits - 1)
+
+    H64 = H.to(device=device, dtype=torch.float64)
+    H64 = 0.5 * (H64 + H64.T)
+    if not torch.isfinite(H64).all():
+        return None
+    diag = torch.diag(H64)
+    dead = diag == 0
+    if dead.any():
+        H64 = H64.clone()
+        H64[dead, dead] = 1.0
+        diag = torch.diag(H64)
+    mean_diag = float(diag.mean().item())
+    if not (mean_diag > 0.0) or not np.isfinite(mean_diag):
+        return None
+
+    Hinv = None
+    diag_idx = torch.arange(k, device=device)
+    for mult in (1.0, 10.0, 100.0, 1000.0):
+        Hd = H64.clone()
+        Hd[diag_idx, diag_idx] += (damp * mult) * mean_diag
+        try:
+            L = torch.linalg.cholesky(Hd)
+            Hinv64 = torch.cholesky_inverse(L)
+            cand = torch.linalg.cholesky(Hinv64, upper=True).to(dtype=torch.float32)
+            if torch.isfinite(cand).all() and (torch.diag(cand) > 0).all():
+                Hinv = cand
+                break
+        except RuntimeError:
+            continue
+    if Hinv is None:
+        return None
+
+    bs = max(group_size, (int(blocksize) // group_size) * group_size)
+    u_all = torch.empty((rows, k), dtype=torch.uint8, device=device)
+    scales = torch.empty((rows, k // group_size), dtype=torch.float16, device=device)
+    df = None
+    inv = None
+
+    for i1 in range(0, k, bs):
+        i2 = min(i1 + bs, k)
+        count = i2 - i1
+        W1 = W[:, i1:i2].clone()
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = Hinv[i1:i2, i1:i2]
+
+        for i in range(count):
+            col = i1 + i
+            if col % group_size == 0:
+                gw = W1[:, i:i + group_size]
+                idx = gw.abs().argmax(dim=-1, keepdim=True)
+                m = torch.gather(gw, -1, idx)
+                d16 = (m / -float(half)).to(torch.float16)
+                scales[:, col // group_size] = d16.squeeze(-1)
+                df = d16.float().squeeze(-1)
+                inv = torch.where(df != 0, 1.0 / df, torch.zeros_like(df))
+
+            w_col = W1[:, i]
+            q_int = torch.round(w_col * inv).clamp(-half, half - 1)
+            q_val = q_int * df
+            u_all[:, col] = (q_int + half).to(torch.uint8)
+            err = (w_col - q_val) / Hinv1[i, i]
+            Err1[:, i] = err
+            if i + 1 < count:
+                W1[:, i + 1:] -= err.unsqueeze(1) * Hinv1[i, i + 1:].unsqueeze(0)
+
+        if i2 < k:
+            W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
+
+    return u_all, scales
+
+
+def enc_q4g32_gptq(w, H, blocksize=128, damp=0.01):
+    """GPTQ (Cholesky Hessian error-feedback) quantizer producing the exact q4g32 layout
+    ({'codes', 'scales'}) compatible with dec_q4g32 and existing C++/HIP kernels.
+    Falls back to RTN enc_q4g32 if Cholesky fails even after increased damping."""
+    if w.ndim == 3 and H.ndim == 3:
+        parts = [enc_q4g32_gptq(w[e], H[e], blocksize=blocksize, damp=damp) for e in range(w.shape[0])]
+        return {k: torch.cat([p[k] for p in parts], dim=0).contiguous() for k in ("codes", "scales")}
+    res = _gptq_quant(w, H, bits=4, group_size=32, blocksize=blocksize, damp=damp)
+    if res is None:
+        return enc_q4g32(w)
+    u, scales = res
+    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+    return {"codes": packed, "scales": scales.contiguous()}
+
+
+def enc_q5g64_gptq(w, H, blocksize=128, damp=0.01):
+    """GPTQ (Cholesky Hessian error-feedback) quantizer producing the exact q5g64 layout
+    ({'codes', 'hbits', 'scales'}) compatible with dec_q5g64 and existing C++/HIP kernels.
+    Falls back to RTN enc_q5g64 if Cholesky fails even after increased damping."""
+    if w.ndim == 3 and H.ndim == 3:
+        parts = [enc_q5g64_gptq(w[e], H[e], blocksize=blocksize, damp=damp) for e in range(w.shape[0])]
+        return {k: torch.cat([p[k] for p in parts], dim=0).contiguous() for k in ("codes", "hbits", "scales")}
+    res = _gptq_quant(w, H, bits=5, group_size=64, blocksize=blocksize, damp=damp)
+    if res is None:
+        return enc_q5g64(w)
+    u, scales = res
+    k = w.shape[-1]
+    lo = u & 15
+    packed = (lo[:, 0::2] | (lo[:, 1::2] << 4)).contiguous()
+    hb = (u >> 4).reshape(-1, k // 8, 8)
+    bits = torch.zeros(hb.shape[:-1], dtype=torch.uint8, device=u.device)
+    for j in range(8):
+        bits |= hb[..., j] << j
+    return {"codes": packed, "hbits": bits.reshape(-1, k // 8).contiguous(), "scales": scales.contiguous()}
+
+
 def _groups(w, g):
     k = w.shape[-1]
     return w.float().reshape(-1, k // g, g)

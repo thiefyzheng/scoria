@@ -4,7 +4,7 @@
 # Reference: Q8_0 everywhere (KLD vs BF16 ~1e-3, well below the gaps measured here).
 # usage: kld_study.sh [step...]   steps: ref imatrix base variants eval   (default: all)
 set -euo pipefail
-Q=${Q:-$HOME/qwen4}
+Q=${Q:-${SCORIA_WORKSPACE:-$(cd "$(dirname "$0")/../.." && pwd)}}
 BIN=${BIN:-$Q/llama.cpp/build-vk/bin}
 G=$Q/gguf; D=$Q/data; R=$G/kld; mkdir -p "$R"
 BF16=$G/Qwen4-35B-A3B-BF16.gguf

@@ -7,9 +7,9 @@ Streams reasoning as `reasoning_content`, text as `content`, and each tool call 
 `stop` sequences (held back across token boundaries so they never leak). Every request is logged to a JSONL
 file with its prompt reuse, prefill time and decode speed.
 
-usage: serve.py PACK [--port 8080] [--ctx 65536] [--model-dir DIR] [--log FILE] [--effort high]
+usage: serve.py PACK [--port 8090] [--ctx 65536] [--model-dir DIR] [--log FILE] [--effort high]
 """
-import argparse, base64, contextlib, hashlib, io, json, os, re, signal, struct, subprocess, sys, threading, time, urllib.request, uuid
+import argparse, base64, contextlib, hashlib, io, json, os, re, shlex, signal, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,40 +18,50 @@ WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.
 
 
 def build_parser():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("pack")
-    ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--host", default="127.0.0.1")
+    ap = argparse.ArgumentParser(
+        description="OpenAI-compatible HTTP chat server backed by scoria-serve.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument("pack", help="path to .scoria model pack")
+    ap.add_argument("--port", type=int, default=8090, help="HTTP listen port")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
                     help="VRAM/quality preset: q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache) "
                          "or q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache)")
     ap.add_argument("--ctx", type=int, default=None, help="max context length (default 65536, or 262144 with --profile)")
-    ap.add_argument("--kv", type=int, default=0)
-    ap.add_argument("--kv-stream", action="store_true", help="enable Host-RAM QSA KV streaming")
+    ap.add_argument("--kv", type=int, default=0, help="KV cache precision in bits (8, 16, or 0 for auto)")
+    ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
+                    help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
     ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
-    ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"))
-    ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b")
-    ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"))
+    ap.add_argument("--mtp", type=int, default=None, help="speculative decoding MTP draft depth K")
+    ap.add_argument("--draft-vocab", default="", help="path to MTP draft vocabulary file")
+    ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"),
+                    help="Hugging Face checkpoint directory for tokenizer, chat template, and vision weights")
+    ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b",
+                    help="model ID reported by /v1/models and chat completions")
+    ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"),
+                    help="JSONL file path for per-request metrics logging")
     ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
     ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
     ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
     ap.add_argument("--cache-mb", type=int, default=4096, help="prefix cache budget in MiB (0 disables)")
     ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
-    ap.add_argument("--cache-dir", default="", help="persist prefix cache snapshots to this SSD directory (empty = host RAM)")
+    ap.add_argument("--cache-dir", default=os.environ.get("SCORIA_CACHE_DIR", ""),
+                    help="persist prefix cache snapshots to this SSD directory (empty = host RAM; default $SCORIA_CACHE_DIR)")
     ap.add_argument("--idle-unload", type=int, default=0,
                     help="unload scoria-serve (freeing all VRAM) after N idle seconds; auto-reloads on next request (0 disables)")
     ap.add_argument("--lazy-load", action="store_true",
                     help="start HTTP server immediately without loading weights until the first request or POST /load")
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
-                    help="enable vision encoder (default: on, CPU offload; use --vision-device cuda for opt-in 5060M)")
+                    help="enable vision encoder (CPU by default; pass --vision-device cuda for an auxiliary CUDA GPU)")
     ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda"],
-                    help="vision encoder device: cpu (default, XTX-only systems) or cuda (opt-in RTX 5060M)")
+                    help="vision encoder device: cpu (recommended for single-GPU RX 7900 XTX) or cuda (auxiliary NVIDIA GPU)")
     ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
                     help="CUDA vision encoder precision (when --vision-device cuda)")
     ap.add_argument("--vision-lib", default="",
                     help="path to libscoria_vision.so (default: next to --engine-bin)")
     ap.add_argument("--vision-swap", type=int, default=0,
-                    help="Path B dynamic swap: suspend K prefill layers on 5060M and load vision on-demand (0 = resident Path A)")
+                    help="dynamically suspend K CUDA-offloaded layers to load vision on demand (0 = keep vision resident)")
     return ap
 
 
@@ -82,11 +92,17 @@ class Engine:
             cmd += ["--ctx", str(A.ctx)]
         if A.kv:
             cmd += ["--kv", str(A.kv)]
-        if A.kv_stream:
+        if A.kv_stream is True:
             cmd += ["--kv-stream"]
+        elif A.kv_stream is False:
+            cmd += ["--no-kv-stream"]
         if A.kv_cache_g:
             cmd += ["--kv-cache-g", str(A.kv_cache_g)]
-        extra = A.engine_args.split()
+        extra = shlex.split(A.engine_args)
+        if A.mtp is not None and "--mtp" not in extra:
+            cmd += ["--mtp", str(A.mtp)]
+        if A.draft_vocab and "--draft-vocab" not in extra:
+            cmd += ["--draft-vocab", A.draft_vocab]
         if "--cache-mb" not in extra:
             cmd += ["--cache-mb", str(A.cache_mb)]
         if "--cache-ttl" not in extra:
@@ -210,12 +226,16 @@ class Engine:
             if not self.is_loaded():
                 return {"loaded": False, "entries": 0, "used_mb": 0.0, "budget_mb": float(A.cache_mb),
                         "ttl_s": A.cache_ttl, "hits": 0, "reused_tokens": 0}
-            self.p.stdin.write("S\n")
-            self.p.stdin.flush()
-            line = self.p.stdout.readline()
-            if not line or not line.startswith("S "):
+            try:
+                self.p.stdin.write("S\n")
+                self.p.stdin.flush()
+                line = self.p.stdout.readline()
+            except OSError as e:
+                self.p = None
+                return {"loaded": False, "error": f"engine pipe error: {e}"}
+            f = line.split() if line else []
+            if len(f) < 7 or f[0] != "S":
                 return {"loaded": False, "error": line.strip() if line else "engine exited"}
-            f = line.split()
             return {"loaded": True, "entries": int(f[1]), "used_mb": float(f[2]), "budget_mb": float(f[3]),
                     "ttl_s": int(f[4]), "hits": int(f[5]), "reused_tokens": int(f[6])}
 
@@ -236,17 +256,24 @@ class Engine:
 
     def generate(self, prompt, max_new, temp, top_p, top_k, seed, prefix_hints=(), vision_arg=None):
         """yields ('R', dict) once, then ('T', [ids]) ..., then ('D', dict). Caller holds self.lock."""
-        self._start_locked()
-        self.last_used = time.monotonic()
-        self.set_phase("prefilling", {"prompt": len(prompt)})
-        if prefix_hints:
-            self.p.stdin.write("P " + str(len(prefix_hints)) + " " + " ".join(str(x) for x in prefix_hints) + "\n")
-        if vision_arg is not None:
-            shm_path, rope_delta = vision_arg
-            self.p.stdin.write(f"V {shm_path} {rope_delta}\n")
-        req = [max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
-        self.p.stdin.write("G " + " ".join(str(x) for x in req) + "\n")
-        self.p.stdin.flush()
+        handed_off = False
+        try:
+            self._start_locked()
+            self.last_used = time.monotonic()
+            self.set_phase("prefilling", {"prompt": len(prompt)})
+            if prefix_hints:
+                self.p.stdin.write("P " + str(len(prefix_hints)) + " " + " ".join(str(x) for x in prefix_hints) + "\n")
+            if vision_arg is not None:
+                shm_path, rope_delta = vision_arg
+                self.p.stdin.write(f"V {shm_path} {rope_delta}\n")
+            req = [max_new, temp, top_p, top_k, seed, len(STOPS), *STOPS, len(prompt), *prompt]
+            self.p.stdin.write("G " + " ".join(str(x) for x in req) + "\n")
+            self.p.stdin.flush()
+            handed_off = True
+        finally:
+            if not handed_off and vision_arg is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(vision_arg[0])
         finished = False
         try:
             gen_count = 0
@@ -256,6 +283,8 @@ class Engine:
                     self.p = None
                     raise RuntimeError("engine exited")
                 f = line.split()
+                if not f:
+                    continue
                 if f[0] == "T":
                     toks = [int(x) for x in f[1:]]
                     gen_count += len(toks)
@@ -306,10 +335,14 @@ class Engine:
 
 
 def load_pil_image(url: str):
-    from PIL import Image
     if url.startswith("data:"):
+        from PIL import Image
         _, b64 = url.split(",", 1)
         return Image.open(io.BytesIO(base64.b64decode(b64)))
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported image URL scheme: {scheme!r}")
+    from PIL import Image
     with urllib.request.urlopen(url, timeout=15) as r:
         return Image.open(io.BytesIO(r.read()))
 
@@ -722,6 +755,7 @@ def init(argv=None):
 
 
 def log(rec):
+    os.makedirs(os.path.dirname(os.path.abspath(A.log)), exist_ok=True)
     with open(A.log, "a") as f:
         f.write(json.dumps(rec) + "\n")
 
@@ -780,82 +814,99 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         except ValueError as e:
             return self._json(400, {"error": {"message": f"bad request body: {e}"}})
+        if not isinstance(body, dict):
+            return self._json(400, {"error": {"message": "bad request body: expected JSON object"}})
+        shm_path = None
+        vision_arg = None
+        vision_ms = 0.0
         try:
-            msgs, images = norm_messages(body.get("messages", []))
-            tools = body.get("tools") or []
-            if body.get("tool_choice") == "none":
-                tools = []   # the template has no "don't call" switch; not advertising the tools is the closest match
-            stop = norm_stop(body.get("stop"))
-            effort = effort_of(body)
-            prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
-                                             return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
-            if prompt and isinstance(prompt[0], list):
-                prompt = prompt[0]
-            vision_arg = None
-            vision_ms = 0.0
-            if images and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
-                ENGINE.set_phase("vision", {"images": len(images)})
-                tv0 = time.time()
-                try:
-                    embeds, grids = encode_images_cached(images)
-                finally:
-                    if ENGINE.phase == "vision":
-                        ENGINE.set_phase("idle" if ENGINE.is_loaded() else "unloaded")
-                vision_ms = (time.time() - tv0) * 1000.0
-                # Expand each 248056 placeholder to (t * gh * gw) // 4 tokens
-                expanded = []
-                gi = 0
-                for tid in prompt:
-                    if tid == 248056 and gi < len(grids):
-                        t, gh, gw = grids[gi]
-                        expanded.extend([248056] * ((t * gh * gw) // 4))
-                        gi += 1
+            try:
+                msgs, images = norm_messages(body.get("messages", []))
+                tools = body.get("tools") or []
+                if body.get("tool_choice") == "none":
+                    tools = []   # the template has no "don't call" switch; not advertising the tools is the closest match
+                stop = norm_stop(body.get("stop"))
+                effort = effort_of(body)
+                prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
+                                                 return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
+                if prompt and isinstance(prompt[0], list):
+                    prompt = prompt[0]
+                if images and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
+                    ENGINE.set_phase("vision", {"images": len(images)})
+                    tv0 = time.time()
+                    try:
+                        embeds, grids = encode_images_cached(images)
+                    finally:
+                        if ENGINE.phase == "vision":
+                            ENGINE.set_phase("idle" if ENGINE.is_loaded() else "unloaded")
+                    vision_ms = (time.time() - tv0) * 1000.0
+                    # Expand each 248056 placeholder to (t * gh * gw) // 4 tokens
+                    expanded = []
+                    gi = 0
+                    for tid in prompt:
+                        if tid == 248056 and gi < len(grids):
+                            t, gh, gw = grids[gi]
+                            expanded.extend([248056] * ((t * gh * gw) // 4))
+                            gi += 1
+                        else:
+                            expanded.append(tid)
+                    prompt = expanded
+                    pos3, rope_delta = compute_mrope_3d(prompt, grids)
+                    shm_path = f"/dev/shm/scoria_vis_{os.getpid()}_{uuid.uuid4().hex[:12]}.bin"
+                    with open(shm_path, "wb") as f:
+                        f.write(struct.pack("<ii", embeds.shape[0], len(prompt)))
+                        f.write(embeds.tobytes())
+                        f.write(pos3.tobytes())
+                    vision_arg = (shm_path, rope_delta)
+                prefix_hints = []
+                sys_msgs = []
+                for m in msgs:
+                    if m.get("role") == "system":
+                        sys_msgs.append(m)
                     else:
-                        expanded.append(tid)
-                prompt = expanded
-                pos3, rope_delta = compute_mrope_3d(prompt, grids)
-                shm_path = f"/dev/shm/scoria_vis_{os.getpid()}_{uuid.uuid4().hex[:12]}.bin"
-                with open(shm_path, "wb") as f:
-                    f.write(struct.pack("<ii", embeds.shape[0], len(prompt)))
-                    f.write(embeds.tobytes())
-                    f.write(pos3.tobytes())
-                vision_arg = (shm_path, rope_delta)
-            prefix_hints = []
-            sys_msgs = []
-            for m in msgs:
-                if m.get("role") == "system":
-                    sys_msgs.append(m)
-                else:
-                    break
-            if (sys_msgs or tools) and len(sys_msgs) < len(msgs):
-                try:
-                    sys_ids = TOK.apply_chat_template(sys_msgs, tools=tools, add_generation_prompt=False, tokenize=True,
-                                                      return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
-                    if sys_ids and isinstance(sys_ids[0], list):
-                        sys_ids = sys_ids[0]
-                    k = 0
-                    lim = min(len(sys_ids), len(prompt) - 1)
-                    while k < lim and sys_ids[k] == prompt[k]:
-                        k += 1
-                    if k >= 128:
-                        prefix_hints.append(k)
-                except Exception:
-                    pass
-        except Exception as e:
-            return self._json(400, {"error": {"message": f"render failed: {e}"}})
-        thinking = bool(prompt) and prompt[-1] == THINK_O
-        max_new = body.get("max_completion_tokens") or body.get("max_tokens") or 32768
-        max_new = max(1, min(int(max_new), ENGINE.ctx - len(prompt) - 1))
-        temp = body.get("temperature", GEN.get("temperature", 1.0))
-        temp = 0.0 if temp is None else float(temp)
-        top_p = float(body.get("top_p", GEN.get("top_p", 1.0)) or 1.0)
-        top_k = int(body.get("top_k", GEN.get("top_k", 0)) or 0)
-        seed = int(body.get("seed", time.time_ns() & 0xffffffff))
-        stream = bool(body.get("stream"))
-        rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
-        with ENGINE.lock:
-            self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints,
-                      vision_arg, vision_ms, stop=stop, tools=tools)
+                        break
+                if (sys_msgs or tools) and len(sys_msgs) < len(msgs):
+                    try:
+                        sys_ids = TOK.apply_chat_template(sys_msgs, tools=tools, add_generation_prompt=False, tokenize=True,
+                                                          return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
+                        if sys_ids and isinstance(sys_ids[0], list):
+                            sys_ids = sys_ids[0]
+                        k = 0
+                        lim = min(len(sys_ids), len(prompt) - 1)
+                        while k < lim and sys_ids[k] == prompt[k]:
+                            k += 1
+                        if k >= 128:
+                            prefix_hints.append(k)
+                    except Exception:
+                        pass
+            except Exception as e:
+                return self._json(400, {"error": {"message": f"render failed: {e}"}})
+            thinking = bool(prompt) and prompt[-1] == THINK_O
+            try:
+                raw_max = body.get("max_completion_tokens")
+                if raw_max is None:
+                    raw_max = body.get("max_tokens")
+                max_new = 32768 if raw_max is None else int(raw_max)
+                max_new = max(1, min(max_new, ENGINE.ctx - len(prompt) - 1))
+                temp = body.get("temperature", GEN.get("temperature", 1.0))
+                temp = 0.0 if temp is None else float(temp)
+                raw_top_p = body.get("top_p", GEN.get("top_p", 1.0))
+                top_p = 1.0 if raw_top_p is None else float(raw_top_p)
+                raw_top_k = body.get("top_k", GEN.get("top_k", 0))
+                top_k = 0 if raw_top_k is None else int(raw_top_k)
+                raw_seed = body.get("seed")
+                seed = (time.time_ns() & 0xffffffff) if raw_seed is None else int(raw_seed)
+            except (ValueError, TypeError) as e:
+                return self._json(400, {"error": {"message": f"invalid sampling parameter: {e}"}})
+            stream = bool(body.get("stream"))
+            rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+            with ENGINE.lock:
+                self._run(prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints,
+                          vision_arg, vision_ms, stop=stop, tools=tools)
+        finally:
+            if shm_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(shm_path)
 
     def _chunk(self, rid, created, delta, finish=None, usage=None):
         self.wfile.write(sse_chunk_bytes(rid, created, A.model_id, delta, finish, usage))

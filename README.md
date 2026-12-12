@@ -13,7 +13,7 @@ Inspired by [Basalt](https://github.com/jesdga95/basalt), but built specifically
 | Prefill — 512 / 2K / 8K / 32K | 3,079 / 4,492 / **4,817** / **5,050** tok/s | 2,791 / 3,514 / 3,455 / — tok/s |
 | 1M context decode (Host-RAM KV stream) | 74.8 tok/s (22.3 GiB VRAM, bit-exact) | — |
 
-Key kernel microbenchmarks on `gfx1100` (see [PREFILL-RESULTS.md](PREFILL-RESULTS.md) for the full breakdown):
+Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md) for the full breakdown):
 
 | Kernel | Shape / Setup | Throughput / Latency |
 |---|---|---|
@@ -34,14 +34,15 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 ## What's in the box
 
 - **Quantization & memory layout:** `i8g64` dense layers, `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`) or repacked llama.cpp K-quant (`Q4_K`/`Q5_K`/`Q6_K`) MoE experts, and the 20.3 GiB PLE n-gram table kept in host RAM.
-- **Up to 1M context on 24 GiB:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile q5-stream`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([EXP-KV-STREAM.md](EXP-KV-STREAM.md)).
+- **Up to 1M context on 24 GiB:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile q5-stream`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md)).
 - **OpenAI-compatible server & SSD prefix cache:** `scoria-serve` + `tools/serve.py` support streaming chat completions, thinking tags, `stop` sequences, Qwen4 `tool_calls` (JSON and XML), instant cancel on disconnect, on-demand VRAM unload/reload (`/unload`, `/load`, `--idle-unload`), and a content-addressed 512-token SSD prefix cache (`--cache-dir`) with LRU/TTL and automatic pinning for repeated system/tool prefixes.
-- **Multimodal & optional dual-GPU:** 3D mRoPE + OpenAI `image_url` support. By default, the ViT runs lazily on CPU with zero XTX VRAM and no CUDA dependency. Building with `-DSCORIA_CUDA=ON` adds optional RTX 5060M ViT execution (`--vision-device cuda`) and 10–12 layer FP8+NVFP4 prefill offload ([EXP-5060M-COMBINED.md](EXP-5060M-COMBINED.md)).
+- **Multimodal & optional second-GPU offload:** 3D mRoPE + OpenAI `image_url` support. Vision (ViT) runs lazily on **CPU by default** (zero XTX VRAM, pure ROCm build with no CUDA dependency), with an optional GPU vision mode (`--vision-device cuda` when built with `-DSCORIA_CUDA=ON`). Second-card prefill offload (`SCORIA_5060M_LAYERS`) is strictly **opt-in** and has only been tested on a secondary NVIDIA GPU (RTX 5060M) so far ([docs/EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md)).
 - **Dashboard & chat UI:** `tools/dashboard.py` tracks live prefill/decode activity, prefix-cache hit rates, SSD block usage, and VRAM load/unload controls; `tools/chat_ui.py` is a lightweight browser UI with reasoning and tool-call rendering.
 
 ## Requirements
 
-- **GPU:** AMD RX 7900 XTX (24 GiB, `gfx1100`) with ROCm / HIP and `cmake >= 3.21`. No CUDA required for the default build.
+- **GPU:** Single AMD RX 7900 XTX (24 GiB, `gfx1100`) with ROCm / HIP and `cmake >= 3.21`. No CUDA or second GPU required.
+  - *Desktop VRAM note (no iGPU):* If your RX 7900 XTX also drives your desktop compositor (~0.5–2 GiB VRAM), use `--kv 8 --kv-cache-g 2048` with `q5-stream` or use the smaller `g4u5d5` pack (~1 GiB smaller than `q5-stream`) to leave comfortable headroom.
 - **Host RAM:** 48–64 GiB+ recommended (20.3 GiB for the mlocked PLE table, plus mapped host RAM when KV streaming is active).
 - **Python:** `pip install -r requirements.txt` for conversion, tokenization, serving, and CPU vision.
 
@@ -56,7 +57,7 @@ python convert/convert.py --model Qwen4-35B-A3B --out model-q5.scoria --profile 
 
 # 3. Serve OpenAI-compatible API (CPU vision + 24h SSD prefix cache)
 python tools/serve.py model-q5.scoria --profile q5-stream --port 8090 \
-    --cache-dir ~/qwen4/kvcache --cache-mb 32768 --cache-ttl 86400
+    --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
 
 # 4. Optional live stats & VRAM control dashboard
 python tools/dashboard.py --port 8095 --backend http://127.0.0.1:8090
@@ -70,7 +71,9 @@ python convert/convert.py --model Qwen4-35B-A3B --out model-q5k.scoria \
 python tools/serve.py model-q5k.scoria --profile q5k-max --port 8090
 ```
 
-For opt-in dual-GPU (RX 7900 XTX + RTX 5060M):
+### Optional second-GPU offload (opt-in, NVIDIA only tested so far)
+
+If you have a secondary NVIDIA GPU alongside your RX 7900 XTX, you can opt into CUDA vision (`--vision-device cuda`) and secondary-GPU prefill layer offload (tested on an RTX 5060M):
 
 ```bash
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DSCORIA_CUDA=ON && cmake --build build -j
@@ -78,14 +81,21 @@ SCORIA_5060M_LAYERS=10 python tools/serve.py model-q5.scoria --profile q5-stream
     --kv 8 --kv-cache-g 4096 --vision-device cuda --port 8090
 ```
 
-The Python scripts look for checkpoints, `llama.cpp`, and data in the parent directory of this repo; set `SCORIA_WORKSPACE` to override.
+### Updating
+
+```bash
+git pull && cmake --build build -j
+```
+
+Existing `.scoria` packs remain compatible across engine updates (the pack header format is versioned in [docs/FORMAT.md](docs/FORMAT.md)). The Python scripts look for checkpoints, `llama.cpp`, and data in the parent directory of this repo; set `SCORIA_WORKSPACE` to override.
 
 ## Repo layout
 
 - `src/` — core engine (`model.cpp`, `scoria_run.cpp`, `scoria_serve.cpp`), HIP kernels (`src/kernels/`), and optional CUDA offload (`cuda_stage.cpp`, `vision_5060m.cpp`)
-- `convert/` — BF16 safetensors (and optional GGUF K-quant experts) to `.scoria` pack ([FORMAT.md](FORMAT.md))
+- `convert/` — BF16 safetensors (and optional GGUF K-quant experts) to `.scoria` pack ([docs/FORMAT.md](docs/FORMAT.md))
+- `docs/` — architecture ([DESIGN.md](docs/DESIGN.md)), pack format ([FORMAT.md](docs/FORMAT.md)), and experiment reports ([PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md), [EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md), [EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md))
 - `tools/` — OpenAI server (`serve.py`), dashboard (`dashboard.py`), browser chat (`chat_ui.py`), vision wrapper (`vision_5060m.py`), systemd user units, and benchmark scripts
 - `ref/` — CPU reference forward pass and KLD scoring harness
 - `tests/`, `bench/` — HIP kernel unit tests, Python pytest suite (`tests/py/`), and microbenchmarks
 
-More detail in [DESIGN.md](DESIGN.md), [FORMAT.md](FORMAT.md), [PREFILL-RESULTS.md](PREFILL-RESULTS.md), [EXP-KV-STREAM.md](EXP-KV-STREAM.md), and [EXP-5060M-COMBINED.md](EXP-5060M-COMBINED.md).
+More detail in [docs/DESIGN.md](docs/DESIGN.md), [docs/FORMAT.md](docs/FORMAT.md), [docs/PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md), [docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md), and [docs/EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md).

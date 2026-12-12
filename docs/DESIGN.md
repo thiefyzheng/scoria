@@ -297,7 +297,7 @@ Per-row int8 (`i8row`) has 2–4× the weight error of `i8g64`, so the pack uses
 
 The per-family costs are not additive: each family alone costs about as much as all of them together. The residual
 stream amplifies any small weight perturbation to a 7–11% relative difference by layer 39. The fp16-rounding control
-run tells whether this is a sensitivity floor or a real int8 cost (results in MORNING.md).
+run tells whether this is a sensitivity floor or a real int8 cost (results in [notes/MORNING.md](notes/MORNING.md)).
 
 Either way, llama.cpp KLDs measured against a Q8_0 reference understate the distance to BF16 by roughly the dense
 int8 term.

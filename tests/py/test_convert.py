@@ -166,3 +166,78 @@ def test_encode_decode_roundtrip(enc, shape, tol):
     assert tuple(dec.shape) == shape
     rel = float((w - dec).pow(2).mean().sqrt() / w.pow(2).mean().sqrt())
     assert rel < tol, f"{enc}: rel_err={rel:.4f} >= {tol}"
+
+
+@pytest.mark.parametrize("enc,fn_name,shape,tol", [
+    ("q5g64", "enc_q5g64_gptq", (16, 128), 0.10),
+    ("q4g32", "enc_q4g32_gptq", (16, 128), 0.18),
+    ("q5g64", "enc_q5g64_gptq", (2, 8, 128), 0.10),
+    ("q4g32", "enc_q4g32_gptq", (2, 8, 64), 0.18),
+])
+def test_gptq_roundtrip_layout_and_dtypes(enc, fn_name, shape, tol):
+    SP = _import_sp()
+    import torch
+    torch.manual_seed(7)
+    w = torch.randn(shape, dtype=torch.float32)
+    k = shape[-1]
+    x = torch.randn(256, k, dtype=torch.float32)
+    H = x.T @ x
+    enc_fn = getattr(SP, fn_name)
+    parts = enc_fn(w, H, blocksize=128, damp=0.01)
+    expected = SP.part_sizes(enc, shape)
+    assert set(parts.keys()) == set(expected.keys())
+    assert parts["codes"].dtype == torch.uint8
+    assert parts["scales"].dtype == torch.float16
+    if enc == "q5g64":
+        assert parts["hbits"].dtype == torch.uint8
+    for pname, sz in expected.items():
+        assert parts[pname].is_contiguous()
+        assert parts[pname].numel() * parts[pname].element_size() == sz
+    dec = SP.decode(parts, enc, shape)
+    assert tuple(dec.shape) == shape
+    assert torch.isfinite(dec).all()
+    rel = float((w - dec).pow(2).mean().sqrt() / w.pow(2).mean().sqrt())
+    assert rel < tol, f"{fn_name}: rel_err={rel:.4f} >= {tol}"
+
+
+@pytest.mark.parametrize("enc,rtn_name,gptq_name", [
+    ("q5g64", "enc_q5g64", "enc_q5g64_gptq"),
+    ("q4g32", "enc_q4g32", "enc_q4g32_gptq"),
+])
+def test_gptq_beats_rtn_on_correlated_activations(enc, rtn_name, gptq_name):
+    SP = _import_sp()
+    import torch
+    torch.manual_seed(42)
+    N, K, T = 32, 128, 512
+    W = torch.randn(N, K, dtype=torch.float32)
+    Z = torch.randn(T, 16, dtype=torch.float32)
+    A = torch.randn(16, K, dtype=torch.float32)
+    X = Z @ A + 0.1 * torch.randn(T, K, dtype=torch.float32)
+    H = X.T @ X
+
+    p_rtn = getattr(SP, rtn_name)(W)
+    p_gptq = getattr(SP, gptq_name)(W, H, blocksize=128, damp=0.01)
+
+    W_rtn = SP.decode(p_rtn, enc, W.shape)
+    W_gptq = SP.decode(p_gptq, enc, W.shape)
+
+    err_rtn = float(((W - W_rtn) @ X.T).norm())
+    err_gptq = float(((W - W_gptq) @ X.T).norm())
+    assert err_gptq < err_rtn, f"{gptq_name}: GPTQ err {err_gptq:.4f} not < RTN err {err_rtn:.4f}"
+
+
+@pytest.mark.parametrize("enc,rtn_name,gptq_name", [
+    ("q5g64", "enc_q5g64", "enc_q5g64_gptq"),
+    ("q4g32", "enc_q4g32", "enc_q4g32_gptq"),
+])
+def test_gptq_fallback_to_rtn_on_bad_hessian(enc, rtn_name, gptq_name):
+    SP = _import_sp()
+    import torch
+    torch.manual_seed(123)
+    W = torch.randn(8, 64, dtype=torch.float32)
+    H_bad = torch.full((64, 64), float("nan"), dtype=torch.float32)
+    p_rtn = getattr(SP, rtn_name)(W)
+    p_fb = getattr(SP, gptq_name)(W, H_bad)
+    assert set(p_fb.keys()) == set(p_rtn.keys())
+    for k in p_rtn:
+        assert torch.equal(p_fb[k], p_rtn[k])

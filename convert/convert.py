@@ -160,24 +160,28 @@ def rel_err(w, enc, parts, shape):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
-    ap.add_argument("--out", required=True)
+    ap = argparse.ArgumentParser(
+        description="Convert a BF16 Hugging Face Qwen4 safetensors checkpoint into a .scoria pack.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"),
+                    help="path to source BF16 safetensors checkpoint directory")
+    ap.add_argument("--out", required=True, help="output .scoria pack file path")
     ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
                     help="quality/VRAM preset: q5-stream (all-q5g64 5.25 bpw + i8g64 dense) "
                          "or q5k-max (Q5_K experts via --experts-gguf + i8g64 dense)")
-    ap.add_argument("--layers", type=int, default=None, help="only the first N decoder layers (test packs)")
-    ap.add_argument("--experts", default="q4g32", help="default for --expert-gate/--expert-up/--expert-down")
-    ap.add_argument("--expert-gate", default=None, help="q4g32 | q5g64")
-    ap.add_argument("--expert-up", default=None)
-    ap.add_argument("--expert-down", default=None)
+    ap.add_argument("--layers", type=int, default=None, help="only convert the first N decoder layers (for test packs)")
+    ap.add_argument("--experts", default="q4g32", help="default quantization for --expert-gate/--expert-up/--expert-down")
+    ap.add_argument("--expert-gate", default=None, help="quantization for routed expert gate_proj (q4g32 | q5g64)")
+    ap.add_argument("--expert-up", default=None, help="quantization for routed expert up_proj (q4g32 | q5g64)")
+    ap.add_argument("--expert-down", default=None, help="quantization for routed expert down_proj (q4g32 | q5g64)")
     ap.add_argument("--experts-gguf", default=None,
                     help="take the routed experts (Q4_K/Q5_K/Q6_K) from this llama.cpp GGUF (first shard)")
-    ap.add_argument("--dense", default="i8g64", help="i8g{32,64,128} or i8row")
-    ap.add_argument("--no-ple", dest="ple", action="store_false")
-    ap.add_argument("--no-vision", dest="vision", action="store_false")
-    ap.add_argument("--no-mtp", dest="mtp", action="store_false")
-    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--dense", default="i8g64", help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row)")
+    ap.add_argument("--no-ple", dest="ple", action="store_false", help="omit per-layer n-gram embedding (PLE) tables")
+    ap.add_argument("--no-vision", dest="vision", action="store_false", help="omit vision encoder weights")
+    ap.add_argument("--no-mtp", dest="mtp", action="store_false", help="omit multi-token prediction (MTP) draft head")
+    ap.add_argument("--threads", type=int, default=8, help="PyTorch CPU worker threads for quantization")
     a = ap.parse_args()
     if a.profile == "q5-stream":
         a.experts = "q5g64"

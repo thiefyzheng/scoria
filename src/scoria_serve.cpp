@@ -615,32 +615,71 @@ struct PrefixCache {
 
 }  // namespace
 
+static void print_usage(FILE* f) {
+    fprintf(f,
+            "usage: scoria-serve PACK [--profile q5-stream|q5k-max] [--ctx N] [--kv 8|16]\n"
+            "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
+            "                    [--mtp K] [--draft-vocab FILE]\n"
+            "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n"
+            "                    [--no-lock] [-h|--help]\n");
+}
+
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            print_usage(stdout);
+            return 0;
+        }
+    }
     if (argc < 2) {
-        fprintf(stderr, "usage: scoria-serve PACK [--profile q5-stream|q5k-max] [--ctx N] [--kv 8|16]\n"
-                        "                    [--kv-stream] [--kv-cache-g N] [--mtp K] [--draft-vocab FILE]\n"
-                        "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n");
+        print_usage(stderr);
         return 2;
     }
+    const char* pack = nullptr;
     scoria::ModelOptions opt;
     opt.max_ctx = 65536;
+    opt.lock_ple = true;
     int kmax = 0;
     PrefixCache cache;
     bool ctx_set = false, kv_set = false, cache_g_set = false;
     int kv_stream_arg = -1;
     std::string profile, cache_dir;
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { opt.max_ctx = atoi(argv[++i]); ctx_set = true; }
-        else if (!strcmp(argv[i], "--kv") && i + 1 < argc) { opt.kv_bits = atoi(argv[++i]); kv_set = true; }
+    auto need_arg = [&](int& i, const char* flag) -> const char* {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "scoria-serve: missing value for '%s'\n", flag);
+            print_usage(stderr);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--ctx")) { opt.max_ctx = atoi(need_arg(i, "--ctx")); ctx_set = true; }
+        else if (!strcmp(argv[i], "--kv")) { opt.kv_bits = atoi(need_arg(i, "--kv")); kv_set = true; }
         else if (!strcmp(argv[i], "--kv-stream")) kv_stream_arg = 1;
         else if (!strcmp(argv[i], "--no-kv-stream")) kv_stream_arg = 0;
-        else if (!strcmp(argv[i], "--kv-cache-g") && i + 1 < argc) { opt.kv_cache_g = atoi(argv[++i]); cache_g_set = true; }
-        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
-        else if (!strcmp(argv[i], "--mtp") && i + 1 < argc) kmax = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--draft-vocab") && i + 1 < argc) opt.draft_vocab = argv[++i];
-        else if (!strcmp(argv[i], "--cache-mb") && i + 1 < argc) cache.budget_bytes = (size_t)std::max(0, atoi(argv[++i])) << 20;
-        else if (!strcmp(argv[i], "--cache-ttl") && i + 1 < argc) cache.ttl_sec = std::max(0, atoi(argv[++i]));
-        else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) cache_dir = argv[++i];
+        else if (!strcmp(argv[i], "--kv-cache-g")) { opt.kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
+        else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
+        else if (!strcmp(argv[i], "--mtp")) kmax = atoi(need_arg(i, "--mtp"));
+        else if (!strcmp(argv[i], "--draft-vocab")) opt.draft_vocab = need_arg(i, "--draft-vocab");
+        else if (!strcmp(argv[i], "--cache-mb")) cache.budget_bytes = (size_t)std::max(0, atoi(need_arg(i, "--cache-mb"))) << 20;
+        else if (!strcmp(argv[i], "--cache-ttl")) cache.ttl_sec = std::max(0, atoi(need_arg(i, "--cache-ttl")));
+        else if (!strcmp(argv[i], "--cache-dir")) cache_dir = need_arg(i, "--cache-dir");
+        else if (!strcmp(argv[i], "--no-lock")) opt.lock_ple = false;
+        else if (argv[i][0] == '-') {
+            fprintf(stderr, "scoria-serve: unknown option '%s'\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        } else if (!pack) {
+            pack = argv[i];
+        } else {
+            fprintf(stderr, "scoria-serve: unexpected argument '%s'\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        }
+    }
+    if (!pack) {
+        print_usage(stderr);
+        return 2;
     }
     if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
         fprintf(stderr, "unknown --profile '%s' (expected: q5-stream | q5k-max)\n", profile.c_str());
@@ -648,11 +687,9 @@ int main(int argc, char** argv) {
     }
     if (kv_stream_arg >= 0) opt.kv_stream = kv_stream_arg;
     opt.mtp = kmax > 0;
-    opt.lock_ple = true;
-    for (int i = 2; i < argc; ++i) if (!strcmp(argv[i], "--no-lock")) opt.lock_ple = false;
     opt.spec_max = kmax > 0 ? kmax + 1 : 0;
-    scoria::Model m(argv[1], opt);
-    if (!cache_dir.empty()) cache.init_disk(cache_dir, argv[1], m.kv_int8(), opt.mtp);
+    scoria::Model m(pack, opt);
+    if (!cache_dir.empty()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
     scoria::Generator gen(m, kmax);
     m.warmup();
     fprintf(stderr, "scoria-serve: loaded, ctx %d, K/V %s, prefix cache %zu MiB (%s, ttl %d s)\n",
@@ -708,26 +745,34 @@ int main(int argc, char** argv) {
             continue;
         }
         if (cmd != "G") { printf("E unknown command\n"); fflush(stdout); continue; }
-        int max_new, n_stop, n_prompt;
+        int max_new = 0, n_stop = 0, n_prompt = 0;
         Sampler S;
-        uint64_t seed;
-        in >> max_new >> S.temp >> S.top_p >> S.top_k >> seed >> n_stop;
-        std::vector<int> stop(n_stop);
-        for (auto& x : stop) in >> x;
-        in >> n_prompt;
-        std::vector<int> prompt(n_prompt);
-        for (auto& x : prompt) in >> x;
-        S.rng.seed(seed);
+        uint64_t seed = 0;
         std::vector<int> hints;
         hints.swap(pending_hints);
         std::string vis_path;
         vis_path.swap(pending_vis_path);
         const int vis_delta = pending_vis_delta;
         pending_vis_delta = 0;
-        if (n_prompt < 1 || n_prompt >= opt.max_ctx) {
-            if (!vis_path.empty()) std::remove(vis_path.c_str());
+        auto cleanup_vis = [&]() { if (!vis_path.empty()) { std::remove(vis_path.c_str()); vis_path.clear(); } };
+        if (!(in >> max_new >> S.temp >> S.top_p >> S.top_k >> seed >> n_stop) || max_new < 0 || n_stop < 0 || n_stop > 1024) {
+            cleanup_vis();
+            printf("E bad G header\n"); fflush(stdout); continue;
+        }
+        std::vector<int> stop((size_t)n_stop);
+        bool ok = true;
+        for (auto& x : stop) { if (!(in >> x)) { ok = false; break; } }
+        if (!ok || !(in >> n_prompt) || n_prompt < 1 || n_prompt >= opt.max_ctx) {
+            cleanup_vis();
             printf("E prompt length %d\n", n_prompt); fflush(stdout); continue;
         }
+        std::vector<int> prompt((size_t)n_prompt);
+        for (auto& x : prompt) { if (!(in >> x)) { ok = false; break; } }
+        if (!ok) {
+            cleanup_vis();
+            printf("E truncated prompt\n"); fflush(stdout); continue;
+        }
+        S.rng.seed(seed);
         try {
             // Load optional 5060M vision embeddings + 3D mRoPE positions from shm file
             const bool has_vis = !vis_path.empty();
@@ -742,6 +787,9 @@ int main(int argc, char** argv) {
                 int hdr[2] = {};
                 if (fread(hdr, 4, 2, vf) != 2) { fclose(vf); std::remove(vis_path.c_str()); throw std::runtime_error("bad vision shm header"); }
                 n_img_tok = hdr[0]; n_pos3 = hdr[1];
+                if (n_img_tok < 0 || n_pos3 < 0 || n_img_tok > opt.max_ctx || n_pos3 > opt.max_ctx) {
+                    fclose(vf); std::remove(vis_path.c_str()); throw std::runtime_error("bad vision shm counts");
+                }
                 vis_emb.resize((size_t)n_img_tok * 2048);
                 vis_pos3.resize((size_t)n_pos3 * 3);
                 if (n_img_tok > 0 && fread(vis_emb.data(), 4, vis_emb.size(), vf) != vis_emb.size()) {
@@ -905,8 +953,11 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
             printf("E %s\n", e.what());
             fflush(stdout);
+            m.clear_vision_input();
             m.reset();
             snap_tokens.clear();
+            snap_vis_hashes.clear();
+            live_vis_hashes.clear();
         }
     }
     return 0;

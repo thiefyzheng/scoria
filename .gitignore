@@ -1,4 +1,11 @@
 build*/
 build/
 __pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.log
 *.scoria
+*.sckv
+*.blk
+

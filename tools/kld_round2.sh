@@ -3,7 +3,7 @@
 # Same reference logits, imatrix and eval as kld_study.sh. llama-quantize --tensor-type: first matching pattern wins.
 # Quantizes variant i+1 on the CPU while variant i is scored on the GPU.
 set -uo pipefail
-Q=${Q:-$HOME/qwen4}
+Q=${Q:-${SCORIA_WORKSPACE:-$(cd "$(dirname "$0")/../.." && pwd)}}
 BIN=${BIN:-$Q/llama.cpp/build-vk/bin}
 G=$Q/gguf; R=$G/kld
 BF16=$G/Qwen4-35B-A3B-BF16.gguf
