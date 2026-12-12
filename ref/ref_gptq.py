@@ -29,6 +29,7 @@ from transformers.masking_utils import create_compression_mask, create_recurrent
 
 WS = os.environ.get("SCORIA_WORKSPACE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 STATS = {}
+WEIGHT1 = False
 
 
 def experts_forward_with_hessian(self, hidden_states, top_k_index, top_k_weights):
@@ -39,6 +40,9 @@ def experts_forward_with_hessian(self, hidden_states, top_k_index, top_k_weights
         st["Hg"] = torch.zeros(E, self.hidden_dim, self.hidden_dim, dtype=torch.float32, device=dv)
         st["Hd"] = torch.zeros(E, self.intermediate_dim, self.intermediate_dim, dtype=torch.float32, device=dv)
         st["n"] = torch.zeros(E, dtype=torch.int64, device=dv)
+        if WEIGHT1:   # also the linear-in-r Hessians (MoEQuant's weighting)
+            st["Hg1"] = torch.zeros_like(st["Hg"])
+            st["Hd1"] = torch.zeros_like(st["Hd"])
     final = torch.zeros_like(hidden_states)
     mask = torch.nn.functional.one_hot(top_k_index, num_classes=E + 1).permute(2, 1, 0)
     hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
@@ -55,6 +59,10 @@ def experts_forward_with_hessian(self, hidden_states, top_k_index, top_k_weights
         st["Hg"][e].addmm_(xr.T, xr)
         st["Hd"][e].addmm_(hr.T, hr)
         st["n"][e] += x.shape[0]
+        if WEIGHT1:
+            x1, h1 = x.float() * r.sqrt(), h.float() * r.sqrt()
+            st["Hg1"][e].addmm_(x1.T, x1)
+            st["Hd1"][e].addmm_(h1.T, h1)
         y = nn.functional.linear(h, self.down_proj[e]) * top_k_weights[tok, pos, None]
         final.index_add_(0, tok, y.to(final.dtype))
     return final
@@ -192,11 +200,19 @@ def main():
     ap.add_argument("--prior", type=float, default=256.0, help="pseudo-tokens of the pooled Hessian per expert")
     ap.add_argument("--damp", type=float, default=0.01)
     ap.add_argument("--eb", type=int, default=32, help="experts per GPTQ batch")
+    ap.add_argument("--hessian-only", action="store_true",
+                    help="no GPTQ: save each layer's Hessians to OUT/H{layer}.pt (Hg, Hd: r^2-weighted; Hg1, Hd1: r-weighted)")
     a = ap.parse_args()
+    global WEIGHT1
+    WEIGHT1 = a.hessian_only
     torch.set_num_threads(a.threads)
     M.Qwen4MoeTextExperts.forward = experts_forward_with_hessian
     lo, hi = (int(v) for v in a.layers.split("-"))
     os.makedirs(a.out, exist_ok=True)
+    fname = "H{}.pt" if a.hessian_only else "L{}.pt"
+    if all(os.path.exists(os.path.join(a.out, fname.format(i))) for i in range(lo, hi + 1)):
+        print(f"layers {lo}-{hi} already in {a.out}; nothing to do", flush=True)
+        return
 
     cfg = Qwen4MoeTextConfig(**json.load(open(f"{a.model}/config.json"))["text_config"])
     cfg._attn_implementation = "eager"
@@ -240,8 +256,12 @@ def main():
             STATS.clear()
             for bt in batches:
                 bt["h"] = layer(bt["h"].to(dev), **bt["kw"]).cpu()
-            path = os.path.join(a.out, f"L{i}.pt")
-            if i >= lo and not os.path.exists(path):
+            path = os.path.join(a.out, fname.format(i))
+            if i >= lo and a.hessian_only and not os.path.exists(path):
+                torch.save({k: v.cpu() for k, v in STATS.items()}, path + ".tmp")
+                os.replace(path + ".tmp", path)
+                print(f"layer {i:2d} Hessians saved  t={time.time() - t0:.0f}s", flush=True)
+            elif i >= lo and not os.path.exists(path):
                 ex = next(m for m in layer.modules() if isinstance(m, M.Qwen4MoeTextExperts))
                 n = STATS["n"]
                 layer.to("cpu")   # room for the GPTQ batches
