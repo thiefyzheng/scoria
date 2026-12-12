@@ -116,3 +116,7 @@ target_link_libraries(gemv_m_bench PRIVATE hip::host)
 add_executable(scoria-serve src/scoria_serve.cpp)
 set_source_files_properties(src/scoria_serve.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(scoria-serve PRIVATE scoria_core)
+
+add_executable(mtp_resid bench/mtp_resid.cpp)
+set_source_files_properties(bench/mtp_resid.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(mtp_resid PRIVATE scoria_core)

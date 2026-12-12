@@ -186,6 +186,15 @@ private:
     Pack pack_;
     ModelOptions opt_;
     hipStream_t st_ = nullptr;
+    // commit() copies the kept token's recurrent state on cst_ (lowest priority, 1 block per buffer), overlapping the
+    // MTP drafts that follow on st_ (they never touch that state); every other entry point waits for it first
+    // (join_commit; by then the copy has normally finished). Code round, k=3: chain 1.23 -> 1.16 ms, ~+0.8% tok/s.
+    hipStream_t cst_ = nullptr;
+    hipEvent_t ev_vdone_ = nullptr, ev_commit_ = nullptr;
+    mutable bool commit_pending_ = false;
+    bool commit_async_ = true;   // SCORIA_COMMIT_SYNC=1: copy on st_ as before (A/B)
+    int commit_g_ = 1;           // blocks per state buffer for the async copy (SCORIA_COMMIT_G); more blocks crowd out the drafts
+    void join_commit() const;
     double upload_s_ = 0;
     int vocab_ = 0, n_layers_ = 0;
     std::vector<std::string> layer_types_;

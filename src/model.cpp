@@ -158,6 +158,15 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     const bool with_mtp = opt_.mtp;
     upload_s_ = pack_.upload([with_mtp](const Tensor& t) { return with_mtp || t.name.rfind("mtp.", 0) != 0; }, fuse);
     HIPCHECK(hipStreamCreate(&st_));
+    {   // lowest priority: the drafts' small kernels dispatch first, the copy fills idle CUs
+        int lo = 0, hi = 0;
+        HIPCHECK(hipDeviceGetStreamPriorityRange(&lo, &hi));
+        HIPCHECK(hipStreamCreateWithPriority(&cst_, hipStreamNonBlocking, getenv("SCORIA_COMMIT_PRIO0") ? 0 : lo));
+    }
+    HIPCHECK(hipEventCreateWithFlags(&ev_vdone_, hipEventDisableTiming));
+    HIPCHECK(hipEventCreateWithFlags(&ev_commit_, hipEventDisableTiming));
+    if (const char* e = getenv("SCORIA_COMMIT_SYNC")) commit_async_ = atoi(e) == 0;
+    if (const char* e = getenv("SCORIA_COMMIT_G")) commit_g_ = atoi(e);
 
     auto gam = [&](const std::string& n) {
         const Part& p = pack_.t(n).part("data");
@@ -582,7 +591,14 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     }
 }
 
+void Model::join_commit() const {
+    if (!commit_pending_) return;
+    HIPCHECK(hipEventSynchronize(ev_commit_));   // normally already done: the copy ran beside the drafts
+    commit_pending_ = false;
+}
+
 Model::~Model() {
+    if (cst_) hipStreamSynchronize(cst_);
     for (auto* w : L_) delete w;  // device buffers are released with the process (prototype)
 }
 
@@ -621,6 +637,7 @@ __global__ void fill_rand(__half* p, size_t n, uint32_t seed) {
 }
 
 void Model::seek(int pos) {
+    join_commit();
     uint32_t seed = 1;
     for (auto* w : L_) {
         if (w->gdn) continue;
@@ -651,6 +668,7 @@ void Model::seek(int pos) {
 }
 
 void Model::reset() {
+    join_commit();
     for (auto* w : L_)
         if (w->gdn) {
             HIPCHECK(hipMemset(w->conv[0], 0, gdn::CONV * 3 * 4));
@@ -672,14 +690,17 @@ void Model::reset() {
 }
 
 void Model::suspend_5060m(int k) {
+    join_commit();
     if (cuda_) cuda_->suspend_for_vision(k);
 }
 
 void Model::resume_5060m() {
+    join_commit();
     if (cuda_) cuda_->resume_after_vision();
 }
 
 void Model::set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta) {
+    join_commit();
     vis_embeds_.assign(img_embeds, img_embeds + (size_t)n_img_tokens * hc::NE);
     vis_pos3_.assign(pos3, pos3 + (size_t)n_pos3 * 3);
     vis_cursor_ = 0;
@@ -688,6 +709,7 @@ void Model::set_vision_input(const float* img_embeds, int n_img_tokens, const in
 }
 
 void Model::clear_vision_input() {
+    join_commit();
     vis_embeds_.clear();
     vis_pos3_.clear();
     vis_cursor_ = 0;
@@ -734,6 +756,7 @@ void Model::alloc_batch(Batch& b_) {
 }
 
 void Model::topk(bool batch, int M, const float** vals, const int** ids) {
+    join_commit();
     using namespace sample;
     if (!tk_pv_) {
         tk_pv_ = dalloc<float>((size_t)MMAX * TK_PARTS * TK);
@@ -754,6 +777,7 @@ void Model::topk(bool batch, int M, const float** vals, const int** ids) {
 }
 
 void Model::snapshot(int slot) {
+    join_commit();
     if (slot >= (int)snaps_.size()) snaps_.resize(slot + 1);
     Snap& s = snaps_[slot];
     const auto bufs = state_bufs();
@@ -765,6 +789,7 @@ void Model::snapshot(int slot) {
 }
 
 void Model::restore(int slot) {
+    join_commit();
     if (slot >= (int)snaps_.size() || snaps_[slot].pos < 0) throw std::runtime_error("restore: empty slot");
     Snap& s = snaps_[slot];
     const auto bufs = state_bufs();
@@ -776,6 +801,7 @@ void Model::restore(int slot) {
 }
 
 HostSnapshot Model::save_host() const {
+    join_commit();
     HostSnapshot snap;
     snap.pos = (int)tokens_.size();
     snap.rope_delta = rope_delta_;
@@ -846,6 +872,7 @@ HostSnapshot Model::save_host() const {
 }
 
 void Model::restore_host(const HostSnapshot& snap) {
+    join_commit();
     if (snap.kv8 != kv8_) throw std::runtime_error("restore_host: kv format mismatch");
     if (snap.pos < 0 || snap.pos > opt_.max_ctx) throw std::runtime_error("restore_host: pos out of range");
 
@@ -970,6 +997,7 @@ void Model::ple_embed_to(int pos, float* dst, int seg) {
 }
 
 int Model::step(int token, int pos) {
+    join_commit();
     if (pos != (int)tokens_.size()) throw std::runtime_error("positions must be fed in order");
     if (pos >= opt_.max_ctx) throw std::runtime_error("context full");
     tokens_.push_back(token);
@@ -1282,6 +1310,7 @@ static void stage_tokens(const uint16_t* E, const int* tokens, int M, float* emb
 }
 
 void Model::step_batch(const int* tokens, int M, int pos0, int* out) {
+    join_commit();
     if (M < 1 || M > MMAX) throw std::runtime_error("step_batch: M out of range");
     if (pos0 != (int)tokens_.size()) throw std::runtime_error("positions must be fed in order");
     if (pos0 + M > opt_.max_ctx) throw std::runtime_error("context full");
@@ -1310,6 +1339,7 @@ void Model::step_batch(const int* tokens, int M, int pos0, int* out) {
 }
 
 void Model::step_verify(const int* tokens, int M, int pos0, int* out) {
+    join_commit();
     if (M > spec_m_) throw std::runtime_error("step_verify: window larger than spec_max");
     vM_ = -1;
     try { step_batch(tokens, M, pos0, out); } catch (...) { vM_ = 0; throw; }
@@ -1331,6 +1361,7 @@ __global__ void __launch_bounds__(256) copy_list(CopyList L) {
 }
 
 void Model::commit(int a) {
+    join_commit();
     if (vM_ <= 0 || a < 0 || a >= vM_) throw std::runtime_error("commit: no verify window / bad count");
     const int np = vpos0_ + a + 1;
     CopyList L{};
@@ -1344,13 +1375,23 @@ void Model::commit(int a) {
     }
     if (has_ple_) { L.src[n] = pslot_[a]; L.dst[n] = ple_state_; L.n4[n++] = hc::HD * ple::ST / 4; }
     if (n > 64) throw std::runtime_error("commit: too many state buffers");
-    copy_list<<<dim3(64, n), 256, 0, st_>>>(L);
-    HIPCHECK(hipGetLastError());
+    if (commit_async_) {
+        HIPCHECK(hipEventRecord(ev_vdone_, st_));
+        HIPCHECK(hipStreamWaitEvent(cst_, ev_vdone_, 0));
+        copy_list<<<dim3(commit_g_, n), 256, 0, cst_>>>(L);
+        HIPCHECK(hipGetLastError());
+        HIPCHECK(hipEventRecord(ev_commit_, cst_));
+        commit_pending_ = true;
+    } else {
+        copy_list<<<dim3(64, n), 256, 0, st_>>>(L);
+        HIPCHECK(hipGetLastError());
+    }
     tokens_.resize(np);
     vM_ = 0;
 }
 
 const std::vector<float>& Model::batch_logits(int m) {
+    join_commit();
     if (blogits_m_ != m) {
         blogits_h_.resize(vocab_);
         HIPCHECK(hipMemcpy(blogits_h_.data(), b_.logits + (size_t)m * vocab_, (size_t)vocab_ * 4, hipMemcpyDeviceToHost));
@@ -1681,6 +1722,7 @@ void Model::enqueue_mtp(int M, bool topk, bool staged) {
 }
 
 void Model::warmup() {
+    join_commit();
     std::vector<int> t(MMAX, 11), out(MMAX);
     for (int par = 0; par < 2; ++par)
         for (int M = 1; M <= (int)MMAX; ++M) {
@@ -1725,6 +1767,7 @@ int Model::mtp_draft(bool from_main, int row0, const int* tokens, int M, int pos
 }
 
 const std::vector<float>& Model::logits() {
+    join_commit();
     if (!logits_valid_) {
         HIPCHECK(hipMemcpy(logits_h_.data(), logits_d_, vocab_ * 4, hipMemcpyDeviceToHost));
         logits_valid_ = true;
@@ -1832,6 +1875,7 @@ void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, 
 }
 
 int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, int prompt_len) {
+    join_commit();
     alloc_prefill();
     if (n < 1 || n > pf_->cap) throw std::runtime_error("prefill_chunk: n out of range");
     if (pos0 != (int)tokens_.size()) throw std::runtime_error("prefill_chunk: positions must be fed in order");
@@ -2187,6 +2231,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
 }
 
 int Model::mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0) {
+    join_commit();
     if (!mtp_) throw std::runtime_error("mtp_prefill_from_pf: model loaded without MTP");
     if (!pf_) throw std::runtime_error("mtp_prefill_from_pf: no prefill buffer");
     if (M < 1 || M > MMAX || pos0 + M > opt_.max_ctx) throw std::runtime_error("mtp_prefill_from_pf: bad window");
@@ -2200,6 +2245,7 @@ int Model::mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0) {
 }
 
 void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
+    join_commit();
     if (!mtp_) throw std::runtime_error("mtp_prefill_chunk: model loaded without MTP");
     if (!pf_) throw std::runtime_error("mtp_prefill_chunk: no prefill buffer");
     if (n < 1 || row0 < 0 || row0 + n > pf_->cap || pos0 + n > opt_.max_ctx)
