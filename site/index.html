@@ -201,7 +201,9 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
       </table>
     </div>
 
-    <p class="note"><strong>Quantization KLD (1,536-token wiki eval):</strong> <code>g4u5d5</code> (5.00 bpw) = 0.0577 vs BF16; <code>q5-stream</code> (5.25 bpw) = 0.0440 vs BF16; <code>q5k-max</code> (5.50 bpw) = 0.0327 vs Q8_0 (0.0123 on code).</p>
+    <p class="note"><strong>Quantization quality (whole pack vs BF16, 6 &times; 512 wiki tokens):</strong> <code>q5-stream</code> (<code>g5u5d5</code>, 5.25 bpw experts) KLD 0.0460, top-1 92.0%; <code>g4u5d5</code> (5.00 bpw experts) KLD 0.0610, top-1 90.4%. <code>q5k-max</code> is built from a Q5_K GGUF (not a published pack).</p>
+
+    <p class="note"><strong>Pack names:</strong> <code>qwen4-35b-a3b-g5u5d5-i8g64.scoria</code> spells out the quantization. <code>g5u5d5</code> gives the bits of the routed experts' <strong>g</strong>ate, <strong>u</strong>p and <strong>d</strong>own projections: <code>4</code> = <code>q4g32</code> (4-bit, one scale per 32 weights, 4.5 bpw), <code>5</code> = <code>q5g64</code> (5-bit, one scale per 64, 5.25 bpw). <code>i8g64</code> covers every other GPU matrix (attention, GDN, shared expert, lm_head): int8 with one scale per 64. Experts are about 90% of the GPU weights, so the digits set size and quality: <code>g5u5d5</code> (<code>q5-stream</code>) is 5.25 bpw, <code>g4u5d5</code> averages 5.0 bpw with gate at 4 bits, since up is the more sensitive half. Details: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/FORMAT.md">docs/FORMAT.md</a>.</p>
 
     <h2 id="setup">Setup (Linux + ROCm)</h2>
     <p class="note">One-liner (<a href="https://scoria.wzh.ng/install.sh">inspect script</a> &mdash; zero <code>sudo</code>, builds cleanly in <code>./scoria</code>, prompts before downloading):</p>

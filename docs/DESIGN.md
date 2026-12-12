@@ -146,8 +146,14 @@ GEMV kernels: wave32, dwordx4 loads, v_dot4/packed-fp16 math, split-K where M is
 
 ## Drafting
 
-MTP layer first (in the checkpoint). Draft head over a reduced draft vocabulary. Greedy output identical with
-drafting on/off. DFlash 2 drafter later if MTP acceptance on code/JSON is the limit.
+MTP layer first (in the checkpoint). Draft head over a reduced draft vocabulary. DFlash 2 drafter later if MTP
+acceptance on code/JSON is the limit.
+
+Drafting keeps the main model's own predictions, but it is not bitwise-identical to decoding without drafts: the
+multi-token verify step does not round exactly like single-token decode. Measured 2026-12-12 (q5 pack, greedy, two
+code/prose prompts): output with `--mtp` differs from `--mtp 0` within about 30 tokens and differs between draft
+depths. Each fixed depth (`SCORIA_FIXK=k`) is reproducible run to run. The default picks the depth from measured
+timings, so greedy output can differ between runs.
 
 ## Milestones
 

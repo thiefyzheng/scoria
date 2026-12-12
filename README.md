@@ -75,6 +75,29 @@ python convert/convert.py --model Qwen4-35B-A3B --out model-q5k.scoria \
 python tools/serve.py model-q5k.scoria --profile q5k-max --port 8090
 ```
 
+### How pack names work
+
+A pack name such as `qwen4-35b-a3b-g5u5d5-i8g64.scoria` spells out how each part of the model is quantized:
+
+| part | meaning |
+|---|---|
+| `g5` `u5` `d5` | bits for the routed experts' **g**ate, **u**p and **d**own projections. `4` = `q4g32` (4-bit, one f16 scale per 32 weights, 4.5 bpw); `5` = `q5g64` (5-bit, one f16 scale per 64 weights, 5.25 bpw) |
+| `i8g64` | all other GPU matrices (attention, GDN, shared expert, `lm_head`): int8 with one f16 scale per 64 weights |
+
+The experts are about 90% of the GPU weights, so the `g/u/d` digits decide the pack's size and quality. `g5u5d5`
+(used by `--profile q5-stream`) puts all experts at 5.25 bpw. `g4u5d5` averages 5.0 bpw: it gives gate the
+4-bit format because up is the more sensitive half. The format details are in [docs/FORMAT.md](docs/FORMAT.md).
+
+Quality of the published packs, whole pack against the BF16 model (`ref/ref_kld.py`, 6 × 512 tokens of
+wikitext-2 test, CPU reference):
+
+| pack | experts | dense | PLE table (host RAM) | KLD | top-1 | PPL ratio |
+|---|---|---|---|---:|---:|---:|
+| `qwen4-35b-a3b-g5u5d5-i8g64` (`q5-stream`) | `q5g64`, 5.25 bpw | `i8g64` | `q8_0` | 0.0460 | 92.0% | 1.003 |
+| `qwen4-35b-a3b-g4u5d5-i8g64` | gate `q4g32`, up/down `q5g64`, 5.00 bpw | `i8g64` | `q8_0` | 0.0610 | 90.4% | 1.004 |
+
+Per-tensor encodings and RAM/VRAM placement: [docs/FORMAT.md](docs/FORMAT.md). Converter commands: below.
+
 ### Converting finetuned / uncensored / custom Qwen4-35B-A3B checkpoints
 
 Any Hugging Face BF16 `Qwen4-35B-A3B` derivative works with `convert/convert.py`:
