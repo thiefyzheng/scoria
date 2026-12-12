@@ -121,6 +121,28 @@ def hinv_upper(H, damp):
     return out.to(dev)
 
 
+def search_scale(gw, wt, cands):
+    """q5g64 scale per group with a weighted-MSE search: d = (m / -16) * f for f in cands, keep the best.
+    gw [E, R, 64] group weights, wt [E, 1, 64] column weights -> d16, df, inv as q5g64_scale"""
+    idx = gw.abs().argmax(dim=-1, keepdim=True)
+    m = torch.gather(gw, -1, idx)
+    best, bd = None, None
+    for f in cands:
+        d = ((m / -16.0) * f).to(torch.float16).float()
+        inv = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
+        err = ((gw - torch.round(gw * inv).clamp(-16, 15) * d) ** 2 * wt).sum(-1, keepdim=True)
+        if best is None:
+            best, bd = err, d
+        else:
+            better = err < best
+            best = torch.where(better, err, best)
+            bd = torch.where(better, d, bd)
+    return bd.to(torch.float16), bd, torch.where(bd != 0, 1.0 / bd, torch.zeros_like(bd))
+
+
+SCALE_CANDS = None   # e.g. (0.80, 0.85, ..., 1.05): weighted-MSE scale search at each group start
+
+
 def gptq_q5g64(W, Hinv, bs=128):
     """W [E, R, K] fp32 (modified in place), Hinv [E, K, K] upper -> u uint8 [E, R, K], s f16 [E, R, K/64]"""
     E, R, K = W.shape
@@ -134,7 +156,12 @@ def gptq_q5g64(W, Hinv, bs=128):
         Hi1 = Hinv[:, i1:i2, i1:i2]
         for i in range(i2 - i1):
             col = i1 + i
-            if col % G == 0:
+            if col % G == 0 and SCALE_CANDS:
+                dg = torch.diagonal(Hinv, dim1=1, dim2=2)[:, col:col + G]
+                d16, df, inv = search_scale(W1[:, :, i:i + G], (1.0 / dg ** 2)[:, None, :], SCALE_CANDS)
+                s[:, :, col // G] = d16[..., 0]
+                df, inv = df[..., 0], inv[..., 0]
+            elif col % G == 0:
                 d16, df, inv = q5g64_scale(W1[:, :, i:i + G])
                 s[:, :, col // G] = d16[..., 0]
                 df, inv = df[..., 0], inv[..., 0]
@@ -168,9 +195,24 @@ def objective(W, Q, H):
     return torch.einsum("erk,ekl,erl->e", D, H, D)
 
 
-def quantize(W0, H, n, prior, damp, eb, dev):
-    """W0 [E, R, K] (CPU, any dtype) -> u, s on the CPU; also the objective for GPTQ vs plain rounding"""
+def hadamard(K, seed):
+    """orthonormal random-sign Hadamard, identical to ref_kld.hadamard (the R<enc> specs undo it)"""
+    Hm = torch.ones(1, 1, dtype=torch.float64)
+    while Hm.shape[0] < K:
+        Hm = torch.cat([torch.cat([Hm, Hm], 1), torch.cat([Hm, -Hm], 1)], 0)
+    g = torch.Generator().manual_seed(seed)
+    sg = (torch.randint(0, 2, (K,), generator=g) * 2 - 1).double()
+    return (Hm * sg[None, :] / K ** 0.5).float()
+
+
+def quantize(W0, H, n, prior, damp, eb, dev, R=None):
+    """W0 [E, R, K] (CPU, any dtype) -> u, s on the CPU; also the objective for GPTQ vs plain rounding.
+    R: optional [K, K] rotation of the input dim (quantize W R^T against R H R^T; the codes stay in that basis)"""
     E = W0.shape[0]
+    if R is not None:
+        Rd = R.to(H.device)
+        H = torch.stack([Rd @ H[e] @ Rd.T for e in range(E)])
+        W0 = torch.stack([W0[e].float() @ R.T for e in range(E)])
     Hs = shrink(H, n.to(H.device), prior)
     us, ss, og, orr = [], [], [], []
     for e0 in range(0, E, eb):
@@ -200,11 +242,16 @@ def main():
     ap.add_argument("--prior", type=float, default=256.0, help="pseudo-tokens of the pooled Hessian per expert")
     ap.add_argument("--damp", type=float, default=0.01)
     ap.add_argument("--eb", type=int, default=32, help="experts per GPTQ batch")
+    ap.add_argument("--rotate", action="store_true", help="random-sign Hadamard on the input dim (seed 1000+layer)")
+    ap.add_argument("--scale-search", action="store_true", help="weighted-MSE q5g64 scale search per group")
+    ap.add_argument("--only", default=None, choices=("gate_up", "down"), help="quantize one projection only")
     ap.add_argument("--hessian-only", action="store_true",
                     help="no GPTQ: save each layer's Hessians to OUT/H{layer}.pt (Hg, Hd: r^2-weighted; Hg1, Hd1: r-weighted)")
     a = ap.parse_args()
-    global WEIGHT1
+    global WEIGHT1, SCALE_CANDS
     WEIGHT1 = a.hessian_only
+    if a.scale_search:
+        SCALE_CANDS = tuple(0.80 + 0.025 * i for i in range(11))
     torch.set_num_threads(a.threads)
     M.Qwen4MoeTextExperts.forward = experts_forward_with_hessian
     lo, hi = (int(v) for v in a.layers.split("-"))
@@ -269,7 +316,10 @@ def main():
                 rec = {"n": n.cpu().clone(), "obj": {}}
                 for name, W0, H, prior in (("gate_up", ex.gate_up_proj.data, STATS["Hg"], a.prior),
                                            ("down", ex.down_proj.data, STATS["Hd"], a.prior)):
-                    u, s, og, orr = quantize(W0, H, n, prior, a.damp, a.eb, dev)
+                    if a.only and name != a.only:
+                        continue
+                    Rm = hadamard(W0.shape[-1], 1000 + i) if a.rotate else None
+                    u, s, og, orr = quantize(W0, H, n, prior, a.damp, a.eb, dev, Rm)
                     rec[name] = {"u": u, "s": s}
                     rec["obj"][name] = {"gptq": og, "rtn": orr}
                     print(f"layer {i:2d} {name:7s} calib error GPTQ/RTN {og.sum() / orr.sum():.3f} "

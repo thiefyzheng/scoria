@@ -56,6 +56,7 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
         return SP.fq_qbits_w(W.cpu(), 5, 64, imp.cpu()).to(dev)
     if name == "gptq":
         prior = float(opts.get("prior", 256)); damp = float(opts.get("damp", 0.01))
+        G.SCALE_CANDS = tuple(0.80 + 0.025 * i for i in range(11)) if opts.get("ss") else None
         out = []
         for e0 in range(0, W.shape[0], 32):
             Hs = Hc[e0:e0 + 32] + prior * POOLED   # shrink toward the whole layer's pooled per-token Hessian
@@ -91,8 +92,8 @@ def main():
     dev = torch.device(a.device)
     L = a.layer
     hk = "Hg" if a.which == "gate_up" else "Hd"
-    cal = torch.load(os.path.join(a.cal, f"H{L}.pt"))
-    test = torch.load(os.path.join(a.test, f"H{L}.pt"))
+    cal = torch.load(os.path.join(a.cal, f"H{L}.pt"), mmap=True)
+    test = torch.load(os.path.join(a.test, f"H{L}.pt"), mmap=True)
     ck = Ckpt(a.model)
     E = a.experts
     W = ck.get(f"{LM}layers.{L}.mlp.experts.{a.which}_proj")[:E].float().to(dev)
@@ -110,7 +111,10 @@ def main():
         hsel = hk + ("1" if opts.get("h") == "r1" else "")
         Hc = cal[hsel][:E].to(dev)
         tot = cal["n"].sum().clamp_min(1).double()
-        POOLED = (cal[hsel].double().sum(0) / tot).float().to(dev)
+        acc = torch.zeros(cal[hsel].shape[1:], dtype=torch.float64)
+        for e0 in range(0, cal[hsel].shape[0], 16):   # chunked: the whole layer in float64 would be 8.6 GB
+            acc += cal[hsel][e0:e0 + 16].double().sum(0)
+        POOLED = (acc / tot).float().to(dev)
         Wq_in, Ht_in = W, Ht
         if rot:
             Wq_in = W @ R.T
