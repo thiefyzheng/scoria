@@ -48,8 +48,8 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 
 ## Quick start
 
-> **Prebuilt pack wizard:** Run `python tools/serve.py --setup` (pass `--dry-run` to preview) to scan your RAM/VRAM,
-> pick the matching `.scoria` pack + `--profile`, and download it from Hugging Face automatically.
+> **One-liner setup (Linux + ROCm, zero `sudo`):** `curl -fsSL https://scoria.wzh.ng/install.sh | bash` ([inspect script](site/install.sh))
+> — or run `python tools/serve.py --setup` (`--dry-run` to preview) to scan your RAM/VRAM and pull the matching `.scoria` pack from Hugging Face.
 > Using an AI coding agent (Claude Code, Pi, Codex, Cursor)? Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
 
 ```bash

@@ -183,7 +183,9 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     <p class="note"><strong>Quantization KLD (1,536-token wiki eval):</strong> <code>g4u5d5</code> (5.00 bpw) = 0.0577 vs BF16; <code>q5-stream</code> (5.25 bpw) = 0.0440 vs BF16; <code>q5k-max</code> (5.50 bpw) = 0.0327 vs Q8_0 (0.0123 on code).</p>
 
     <h2 id="setup">Setup (Linux + ROCm)</h2>
-    <p class="note">Or run <code>python3 tools/serve.py --setup</code> to auto-scan RAM/VRAM and download the matching pack. Using Claude Code / Pi / Codex / Cursor? Point it at <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/AGENT-SETUP.md">docs/AGENT-SETUP.md</a>.</p>
+    <p class="note">One-liner (<a href="https://scoria.wzh.ng/install.sh">inspect script</a> &mdash; zero <code>sudo</code>, builds cleanly in <code>./scoria</code>, prompts before downloading):</p>
+    <div class="code"><button class="cp" data-t="c0">copy</button><pre id="c0">curl -fsSL https://scoria.wzh.ng/install.sh | bash</pre></div>
+    <p class="note">Or pick your host config below for manual commands. Using Claude Code / Pi / Codex / Cursor? Point it at <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/AGENT-SETUP.md">docs/AGENT-SETUP.md</a>.</p>
 
     <div class="tui">
       <div class="tui-row">
