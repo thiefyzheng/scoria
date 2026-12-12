@@ -1,0 +1,99 @@
+# Agent-Assisted Setup Guide (`scoria`)
+
+Want your coding agent (**Claude Code, Pi, Codex, Cursor, Aider, Antigravity**) to install, build, download weights, and smoke-test `scoria` for you? Paste this prompt into your agent inside the cloned `scoria` directory:
+
+> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading the ~44 GB weight pack.
+
+---
+
+## Runbook for AI Agents
+
+Follow these steps in order. Do **not** run `sudo` or download the ~44 GB `.scoria` pack without asking the user to confirm first.
+
+### Step 1: Hardware & Linux Preflight
+Run the built-in hardware scanner in dry-run mode:
+
+```bash
+python3 tools/serve.py --setup --dry-run
+```
+
+Verify the following before proceeding:
+1. **GPU:** Confirm an AMD RX 7900 XTX (`gfx1100`, 24 GiB VRAM) is present (`rocm-smi` or `/sys/class/drm/card*/device/mem_info_vram_total`).
+2. **KFD permissions:** Check `test -r /dev/kfd && test -w /dev/kfd`.
+   - If not accessible, ask the user to run `sudo usermod -aG render,video $USER` and log out/in (or run under `sg render`).
+3. **ROCm / HIP toolchain & CMake:** Check `which hipcc cmake`.
+   - If missing, detect the distro from `/etc/os-release` and present the appropriate command for the user to approve:
+     - **Ubuntu/Debian:** `sudo apt update && sudo apt install -y cmake rocm-hip-sdk`
+     - **Fedora:** `sudo dnf install -y cmake rocm-hip-devel hipcc`
+     - **Arch / CachyOS:** `sudo pacman -S --needed cmake rocm-hip-sdk`
+4. **Disk space:** Confirm at least **50 GiB** free at the download destination (`df -h .`).
+
+### Step 2: Build `scoria` (Pure ROCm/HIP — No CUDA Required)
+Build the C++/HIP binaries:
+
+```bash
+cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100
+cmake --build build -j
+```
+
+*(Only add `-DSCORIA_CUDA=ON` if the user explicitly asks for opt-in secondary NVIDIA GPU offload.)*
+
+Quick CLI sanity check:
+```bash
+./build/scoria-serve --help
+./build/scoria-run --help
+```
+
+### Step 3: Install Python Dependencies
+Prefer a virtual environment if system Python is externally managed (`PEP 668`):
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pip install huggingface_hub
+```
+
+### Step 4: Download the Recommended `.scoria` Pack + Tokenizer Files
+Use the pack and `--profile` recommended by `python3 tools/serve.py --setup --dry-run`:
+
+| Detected Host | Pack | Preset | Notes |
+|---|---|---|---|
+| ≥ 48 GiB RAM, dedicated XTX (≥ 22.8 GiB free VRAM) | `qwen4-35b-a3b-g5u5d5-i8g64.scoria` (44 GB) | `--profile q5-stream` | 5.25 bpw, 262K FP16 KV streaming |
+| ≥ 48 GiB RAM, single XTX driving desktop (< 22.8 GiB free VRAM) | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (43 GB) | `--profile desktop` | ~21.5 GiB total VRAM, keeps full FP16 KV |
+| 32 GiB RAM | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (43 GB) | `--profile ram32` | Disables PLE `mlock`, 65K VRAM-only KV |
+
+Confirm the ~44 GB download with the user, then run:
+```bash
+python3 tools/serve.py --setup --yes --dir ./Qwen4-35B-A3B-scoria
+```
+
+### Step 5: Start the Server & Smoke-Test
+Start the OpenAI-compatible server on port `8090` (CPU vision by default):
+
+```bash
+python3 tools/serve.py ./Qwen4-35B-A3B-scoria/<PACK>.scoria \
+    --model-dir ./Qwen4-35B-A3B-scoria \
+    --profile <PRESET> \
+    --port 8090 \
+    --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
+```
+
+Wait for `GET http://127.0.0.1:8090/health` to return `"loaded": true`, then run a minimal smoke test:
+
+```bash
+curl -s http://127.0.0.1:8090/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"scoria-qwen4-35b-a3b","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16}'
+```
+
+### Step 6: Optional Dashboard & Browser Chat UI
+```bash
+python3 tools/dashboard.py --port 8095 --backend http://127.0.0.1:8090
+python3 tools/chat_ui.py --port 8096 --backend http://127.0.0.1:8090
+```
+
+### Updating Later
+```bash
+git pull && cmake --build build -j
+```
+Existing `.scoria` packs remain compatible across updates.

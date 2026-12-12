@@ -9,7 +9,12 @@
 namespace scoria::gemv {
 
 typedef int v4i_t __attribute__((ext_vector_type(4)));
+typedef unsigned int v2u_t __attribute__((ext_vector_type(2)));
 template <bool NT> __device__ __forceinline__ v4i_t ld(const v4i_t* p) {
+    if constexpr (NT) return __builtin_nontemporal_load(p);
+    else return *p;
+}
+template <bool NT> __device__ __forceinline__ v2u_t ld2(const v2u_t* p) {
     if constexpr (NT) return __builtin_nontemporal_load(p);
     else return *p;
 }
@@ -143,6 +148,114 @@ __global__ void __launch_bounds__(32 * (K / 512)) i8s(const int8_t* __restrict__
         for (int i = 0; i < NW; ++i) a += red[i][threadIdx.x];
         y[row0 + threadIdx.x] = a;
     }
+}
+
+// q6g32 GEMV: symmetric 6-bit per group of 32 along K (q in [-31, 31], u = q + 32 in [1, 63]).
+// codes: low 4 bits packed 2/byte; hbits: top 2 bits packed 4/byte; scales: f16 per 32 elements.
+// General K (multiple of 32, K <= KMAX). grid ceil(N / (8*RPW)), block 256.
+template <int RPW, bool NT = true>
+__global__ void __launch_bounds__(256) q6g(const uint8_t* __restrict__ W, const uint8_t* __restrict__ H,
+                                           const __half* __restrict__ S, const float* __restrict__ x,
+                                           float* __restrict__ y, int N, int K) {
+    __shared__ float xs[KMAX];
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = x[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RPW;
+    if (row0 >= N) return;
+    const int NG = K / 32;
+    float acc[RPW] = {};
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (row0 + r >= N) break;
+        const v4i_t* wr = reinterpret_cast<const v4i_t*>(W + (size_t)(row0 + r) * (K / 2));
+        const v2u_t* hr = reinterpret_cast<const v2u_t*>(H + (size_t)(row0 + r) * (K / 4));
+        const __half* sr = S + (size_t)(row0 + r) * NG;
+        for (int g = lane; g < NG; g += 32) {
+            const v4i_t wc = ld<NT>(wr + g);
+            const v2u_t wh = ld2<NT>(hr + g);
+            const float* xp = xs + g * 32;
+            float a = 0.f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t cw = static_cast<uint32_t>(wc[q]);
+                const uint32_t hw = wh[q >> 1] >> ((q & 1) * 16);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int u = (int)((cw >> (4 * j)) & 15u) | (int)(((hw >> (2 * j)) & 3u) << 4);
+                    a += (float)(u - 32) * xp[q * 8 + j];
+                }
+            }
+            acc[r] += a * __half2float(sr[g]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float a = acc[r];
+        for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+        if (lane == 0 && row0 + r < N) y[row0 + r] = a;
+    }
+}
+
+// q6g32 GEMV with compile-time K (multiple of 1024, e.g. lm_head K=2048): each wave owns RPW rows and walks K in
+// 1024-element chunks; lane l takes group g = 32*c + l (16B codes + 8B hbits + 2B scale). NT loads bypass MALL.
+// grid ceil(N / (WPB*RPW)), block 32*WPB.
+template <int K, int RPW, bool NT = true>
+__device__ __forceinline__ void q6k_rows(const uint8_t* __restrict__ W, const uint8_t* __restrict__ H,
+                                         const __half* __restrict__ S, const float* __restrict__ x,
+                                         float* __restrict__ y, int N, int row0) {
+    static_assert(K % 1024 == 0, "K must be a multiple of 1024");
+    constexpr int NC = K / 1024, G = 32, NG = K / G;
+    const int lane = threadIdx.x & 31;
+    if (row0 >= N) return;
+    float acc[RPW] = {};
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int g = c * 32 + lane;
+        const int k0 = g * 32;
+        v4i_t wc[RPW];
+        v2u_t wh[RPW];
+        float sc[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = min(row0 + r, N - 1);
+            wc[r] = ld<NT>(reinterpret_cast<const v4i_t*>(W + (size_t)row * (K / 2) + g * 16));
+            wh[r] = ld2<NT>(reinterpret_cast<const v2u_t*>(H + (size_t)row * (K / 4) + g * 8));
+            sc[r] = __half2float(S[(size_t)row * NG + g]);
+        }
+        float a[RPW] = {};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float4 t0 = *reinterpret_cast<const float4*>(x + k0 + q * 8);
+            const float4 t1 = *reinterpret_cast<const float4*>(x + k0 + q * 8 + 4);
+            const float xv[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w};
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t cw = static_cast<uint32_t>(wc[r][q]);
+                const uint32_t hw = wh[r][q >> 1] >> ((q & 1) * 16);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int u = (int)((cw >> (4 * j)) & 15u) | (int)(((hw >> (2 * j)) & 3u) << 4);
+                    a[r] += (float)(u - 32) * xv[j];
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) acc[r] += a[r] * sc[r];
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float a = acc[r];
+        for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+        if (lane == 0 && row0 + r < N) y[row0 + r] = a;
+    }
+}
+
+template <int K, int RPW, int WPB = 8, bool NT = true>
+__global__ void __launch_bounds__(32 * WPB) q6k(const uint8_t* __restrict__ W, const uint8_t* __restrict__ H,
+                                                const __half* __restrict__ S, const float* __restrict__ x,
+                                                float* __restrict__ y, int N) {
+    q6k_rows<K, RPW, NT>(W, H, S, x, y, N, (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW);
 }
 
 // Small bf16 GEMV: y[n] = W[n] . x, wave per row, K % 256 == 0. grid ceil(N/8), block 256.

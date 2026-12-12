@@ -48,6 +48,10 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 
 ## Quick start
 
+> **Prebuilt pack wizard:** Run `python tools/serve.py --setup` (pass `--dry-run` to preview) to scan your RAM/VRAM,
+> pick the matching `.scoria` pack + `--profile`, and download it from Hugging Face automatically.
+> Using an AI coding agent (Claude Code, Pi, Codex, Cursor)? Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+
 ```bash
 # 1. Build (pure ROCm/HIP, no CUDA)
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
@@ -69,6 +73,20 @@ For maximum quality with `Q5_K` experts repacked from a GGUF + INT8 KV streaming
 python convert/convert.py --model Qwen4-35B-A3B --out model-q5k.scoria \
     --profile q5k-max --experts-gguf Qwen4-Q5_K-00001-of-XXXXX.gguf
 python tools/serve.py model-q5k.scoria --profile q5k-max --port 8090
+```
+
+### No-iGPU / Desktop VRAM & 32 GiB RAM presets
+
+- **No-iGPU desktop (`--profile desktop`):** When your single RX 7900 XTX also drives your display compositor, `--profile desktop` keeps full FP16 KV streaming in host RAM while shrinking the GPU hot-group cache to 2048 groups (**-510 MiB VRAM**, 256K default context). Pair it with a `g4u5d5` pack for **~21.5 GiB** total VRAM:
+
+```bash
+python tools/serve.py model-q5.scoria --profile desktop --port 8090
+```
+
+- **32 GiB host RAM (`--profile ram32`):** Disables `mlock` on the 20.3 GiB PLE table (`--no-lock`) and keeps a VRAM-only 65K INT8 KV cache (zero pinned host KV):
+
+```bash
+python tools/serve.py model-q5.scoria --profile ram32 --port 8090
 ```
 
 ### Optional second-GPU offload (opt-in, NVIDIA only tested so far)

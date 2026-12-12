@@ -512,3 +512,30 @@ def test_engine_cmd_forwards_kv_stream_mtp_and_draft_vocab(monkeypatch):
     assert "--no-kv-stream" in cmd_off and "--kv-stream" not in cmd_off
 
 
+@pytest.mark.parametrize("profile,expected_ctx", [
+    (None, 65536),
+    ("q5-stream", 262144),
+    ("q5k-max", 262144),
+    ("desktop", 262144),
+    ("ram32", 65536),
+])
+def test_profile_cli_parsing_default_ctx_and_forwarding(monkeypatch, profile, expected_ctx):
+    argv = ["model.scoria", "--lazy-load"]
+    if profile is not None:
+        argv += ["--profile", profile]
+    args = serve.build_parser().parse_args(argv)
+    assert args.profile == profile
+    assert args.ctx is None
+    assert serve.default_ctx(args.profile) == expected_ctx
+
+    args.ctx = serve.default_ctx(args.profile)
+    monkeypatch.setattr(serve, "A", args)
+    cmd = serve.Engine().cmd
+    if profile is not None:
+        assert cmd[cmd.index("--profile") + 1] == profile
+    else:
+        assert "--profile" not in cmd
+    assert cmd[cmd.index("--ctx") + 1] == str(expected_ctx)
+
+
+

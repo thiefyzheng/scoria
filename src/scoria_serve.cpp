@@ -617,7 +617,7 @@ struct PrefixCache {
 
 static void print_usage(FILE* f) {
     fprintf(f,
-            "usage: scoria-serve PACK [--profile q5-stream|q5k-max] [--ctx N] [--kv 8|16]\n"
+            "usage: scoria-serve PACK [--profile q5-stream|q5k-max|desktop|ram32] [--ctx N] [--kv 8|16]\n"
             "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
             "                    [--mtp K] [--draft-vocab FILE]\n"
             "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n"
@@ -682,7 +682,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
-        fprintf(stderr, "unknown --profile '%s' (expected: q5-stream | q5k-max)\n", profile.c_str());
+        fprintf(stderr, "unknown --profile '%s' (expected: q5-stream | q5k-max | desktop | ram32)\n", profile.c_str());
         return 2;
     }
     if (kv_stream_arg >= 0) opt.kv_stream = kv_stream_arg;

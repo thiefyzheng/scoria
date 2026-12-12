@@ -22,13 +22,18 @@ def build_parser():
         description="OpenAI-compatible HTTP chat server backed by scoria-serve.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("pack", help="path to .scoria model pack")
+    ap.add_argument("pack", nargs="?", default=None, help="path to .scoria model pack (optional with --setup)")
+    ap.add_argument("--setup", action="store_true",
+                    help="run hardware-scanning setup wizard (tools/setup.py) to recommend and download a model pack")
     ap.add_argument("--port", type=int, default=8090, help="HTTP listen port")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
-    ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
-                    help="VRAM/quality preset: q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache) "
-                         "or q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache)")
-    ap.add_argument("--ctx", type=int, default=None, help="max context length (default 65536, or 262144 with --profile)")
+    ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max", "desktop", "ram32"],
+                    help="VRAM/quality preset: q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache), "
+                         "q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache), "
+                         "desktop (no-iGPU single-XTX: FP16 KV stream + 2048-group cache, -510 MiB VRAM), or "
+                         "ram32 (32 GiB host RAM: no PLE mlock + VRAM-only 65K INT8 KV)")
+    ap.add_argument("--ctx", type=int, default=None,
+                    help="max context length (default 65536, or 262144 with --profile q5-stream|q5k-max|desktop)")
     ap.add_argument("--kv", type=int, default=0, help="KV cache precision in bits (8, 16, or 0 for auto)")
     ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
                     help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
@@ -710,13 +715,20 @@ def http_chunk(b):
 SSE_DONE = http_chunk(b"data: [DONE]\n\n") + b"0\r\n\r\n"
 
 
+def default_ctx(profile):
+    return 262144 if profile in ("q5-stream", "q5k-max", "desktop") else 65536
+
+
 def init(argv=None):
     """Parse args, load the tokenizer / chat encoder and start the engine (and optional vision encoder)."""
     global A, TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, ENGINE, VISION, VISION_LIB, VISION_SWAP
     global VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
-    A = build_parser().parse_args(argv)
+    ap = build_parser()
+    A = ap.parse_args(argv)
+    if not A.pack:
+        ap.error("the following arguments are required: pack (or pass --setup)")
     if A.ctx is None:
-        A.ctx = 262144 if A.profile else 65536
+        A.ctx = default_ctx(A.profile)
     from transformers import AutoTokenizer
     TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
     sys.path.insert(0, A.model_dir)
@@ -1017,6 +1029,16 @@ class H(BaseHTTPRequestHandler):
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--setup" in raw_argv:
+        setup_argv = [a for a in raw_argv if a != "--setup"]
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import setup as setup_wizard
+        rc = setup_wizard.main(setup_argv)
+        if rc:
+            sys.exit(rc)
+        return
     init(argv)
     srv = ThreadingHTTPServer((A.host, A.port), H)
 

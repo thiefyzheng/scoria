@@ -108,6 +108,70 @@ __global__ void __launch_bounds__(32 * (K / 512)) i8s_m(const int8_t* __restrict
     }
 }
 
+// as q6k_rows, M tokens: weights (K/1024 x RPW groups of 32) are loaded once into registers, then tokens run one
+// after another (bit-identical to M single q6k steps). grid ceil(N / (WPB*RPW)), block 32*WPB.
+template <int K, int RPW, int M, bool NT = true>
+__device__ __forceinline__ void q6k_m_rows(const uint8_t* __restrict__ W, const uint8_t* __restrict__ H,
+                                           const __half* __restrict__ S, const float* __restrict__ x, int xs,
+                                           float* __restrict__ y, int ys, int N, int row0) {
+    static_assert(K % 1024 == 0, "K must be a multiple of 1024");
+    constexpr int NC = K / 1024, G = 32, NG = K / G;
+    const int lane = threadIdx.x & 31;
+    if (row0 >= N) return;
+    v4i_t wc[NC][RPW];
+    v2u_t wh[NC][RPW];
+    float sc[NC][RPW];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = min(row0 + r, N - 1), g = c * 32 + lane;
+            wc[c][r] = ld<NT>(reinterpret_cast<const v4i_t*>(W + (size_t)row * (K / 2) + g * 16));
+            wh[c][r] = ld2<NT>(reinterpret_cast<const v2u_t*>(H + (size_t)row * (K / 4) + g * 8));
+            sc[c][r] = __half2float(S[(size_t)row * NG + g]);
+        }
+#pragma unroll 1
+    for (int m = 0; m < M; ++m) {
+        float acc[RPW] = {};
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int k0 = (c * 32 + lane) * 32;
+            float a[RPW] = {};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 t0 = *reinterpret_cast<const float4*>(x + (size_t)m * xs + k0 + q * 8);
+                const float4 t1 = *reinterpret_cast<const float4*>(x + (size_t)m * xs + k0 + q * 8 + 4);
+                const float xv[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w};
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const uint32_t cw = static_cast<uint32_t>(wc[c][r][q]);
+                    const uint32_t hw = wh[c][r][q >> 1] >> ((q & 1) * 16);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int u = (int)((cw >> (4 * j)) & 15u) | (int)(((hw >> (2 * j)) & 3u) << 4);
+                        a[r] += (float)(u - 32) * xv[j];
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) acc[r] += a[r] * sc[c][r];
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            float a = acc[r];
+            for (int o = 16; o; o >>= 1) a += __shfl_xor(a, o, 32);
+            if (lane == 0 && row0 + r < N) y[(size_t)m * ys + row0 + r] = a;
+        }
+    }
+}
+
+template <int K, int RPW, int M, int WPB = 8, bool NT = true>
+__global__ void __launch_bounds__(32 * WPB) q6k_m(const uint8_t* __restrict__ W, const uint8_t* __restrict__ H,
+                                                  const __half* __restrict__ S, const float* __restrict__ x, int xs,
+                                                  float* __restrict__ y, int ys, int N) {
+    q6k_m_rows<K, RPW, M, NT>(W, H, S, x, xs, y, ys, N, (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW);
+}
+
 // argmax over M rows of n floats (row m at x + m * xs): grid M, block 1024. Same tie rule as argmax.
 __global__ void __launch_bounds__(1024) argmax_m(const float* __restrict__ x, size_t xs, int n, int* __restrict__ out) {
     const float* xr = x + blockIdx.x * xs;

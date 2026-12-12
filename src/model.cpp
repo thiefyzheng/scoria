@@ -365,6 +365,19 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     };
     pad_mixer("hyper_connection_mixer.input_mix_weight_down.weight", &fin_codes_, &fin_scales_);
     gam_all_ = gam("hyper_connection_mixer.hc_norm.weight");
+    {
+        const Tensor& hd = pack_.t("lm_head.weight");
+        if (hd.enc == "q6g32") {
+            head_q6_ = true;
+            lm_head_q6_ = Q6Mat{(const uint8_t*)hd.part("codes").dev, (const uint8_t*)hd.part("hbits").dev,
+                                (const __half*)hd.part("scales").dev, (int)hd.shape[0], (int)hd.shape[1]};
+        } else if (hd.enc == "i8g64") {
+            head_q6_ = false;
+            lm_head_ = mat("lm_head.weight");
+        } else {
+            throw std::runtime_error("lm_head.weight: expected i8g64 or q6g32, got " + hd.enc);
+        }
+    }
     for (int l = 0, gi = 0; l < n_layers_; ++l) gdn_index_.push_back(L_[l]->gdn ? gi++ : -1);
     if (opt_.mtp) {
         mtp_ = make_layer("mtp.layers.0.", false);
@@ -396,19 +409,42 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         }
         if (dvocab_.empty()) for (int i = 0; i < vocab_; ++i) dvocab_.push_back(i);
         const int K = (int)hd.shape[1], Nd = (int)dvocab_.size();
-        std::vector<int8_t> c((size_t)Nd * K);
-        std::vector<uint16_t> sc((size_t)Nd * (K / 64));
-        const int8_t* hc0 = (const int8_t*)hd.part("codes").host;
-        const uint16_t* hs0 = (const uint16_t*)hd.part("scales").host;
-        for (int i = 0; i < Nd; ++i) {
-            std::memcpy(&c[(size_t)i * K], hc0 + (size_t)dvocab_[i] * K, K);
-            std::memcpy(&sc[(size_t)i * (K / 64)], hs0 + (size_t)dvocab_[i] * (K / 64), (K / 64) * 2);
+        if (head_q6_) {
+            const int cb = K / 2, hb = K / 4, sb = K / 32;
+            std::vector<uint8_t> c((size_t)Nd * cb);
+            std::vector<uint8_t> h((size_t)Nd * hb);
+            std::vector<uint16_t> sc((size_t)Nd * sb);
+            const uint8_t* hc0 = (const uint8_t*)hd.part("codes").host;
+            const uint8_t* hh0 = (const uint8_t*)hd.part("hbits").host;
+            const uint16_t* hs0 = (const uint16_t*)hd.part("scales").host;
+            for (int i = 0; i < Nd; ++i) {
+                std::memcpy(&c[(size_t)i * cb], hc0 + (size_t)dvocab_[i] * cb, cb);
+                std::memcpy(&h[(size_t)i * hb], hh0 + (size_t)dvocab_[i] * hb, hb);
+                std::memcpy(&sc[(size_t)i * sb], hs0 + (size_t)dvocab_[i] * sb, sb * 2);
+            }
+            uint8_t* dc = dalloc<uint8_t>(c.size());
+            uint8_t* dh = dalloc<uint8_t>(h.size());
+            __half* ds = dalloc<__half>(sc.size());
+            HIPCHECK(hipMemcpy(dc, c.data(), c.size(), hipMemcpyHostToDevice));
+            HIPCHECK(hipMemcpy(dh, h.data(), h.size(), hipMemcpyHostToDevice));
+            HIPCHECK(hipMemcpy(ds, sc.data(), sc.size() * 2, hipMemcpyHostToDevice));
+            dhead_q6_ = Q6Mat{dc, dh, ds, Nd, K};
+            dhead_ = Mat{nullptr, nullptr, Nd, K};
+        } else {
+            std::vector<int8_t> c((size_t)Nd * K);
+            std::vector<uint16_t> sc((size_t)Nd * (K / 64));
+            const int8_t* hc0 = (const int8_t*)hd.part("codes").host;
+            const uint16_t* hs0 = (const uint16_t*)hd.part("scales").host;
+            for (int i = 0; i < Nd; ++i) {
+                std::memcpy(&c[(size_t)i * K], hc0 + (size_t)dvocab_[i] * K, K);
+                std::memcpy(&sc[(size_t)i * (K / 64)], hs0 + (size_t)dvocab_[i] * (K / 64), (K / 64) * 2);
+            }
+            int8_t* dc = dalloc<int8_t>(c.size());
+            __half* ds = dalloc<__half>(sc.size());
+            HIPCHECK(hipMemcpy(dc, c.data(), c.size(), hipMemcpyHostToDevice));
+            HIPCHECK(hipMemcpy(ds, sc.data(), sc.size() * 2, hipMemcpyHostToDevice));
+            dhead_ = Mat{dc, ds, Nd, K};
         }
-        int8_t* dc = dalloc<int8_t>(c.size());
-        __half* ds = dalloc<__half>(sc.size());
-        HIPCHECK(hipMemcpy(dc, c.data(), c.size(), hipMemcpyHostToDevice));
-        HIPCHECK(hipMemcpy(ds, sc.data(), sc.size() * 2, hipMemcpyHostToDevice));
-        dhead_ = Mat{dc, ds, Nd, K};
         {   // draft-vocab embeddings on the device, for chained drafts without a host round trip
             const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
             std::vector<uint16_t> e((size_t)Nd * hc::NE);
@@ -890,6 +926,20 @@ void Model::gemv(const Mat& m, const float* x, float* y) {
     gemv::i8g<64, RPW, true><<<(m.N + 8 * RPW - 1) / (8 * RPW), 256, 0, st_>>>(m.codes, m.scales, x, y, m.N, m.K);
 }
 
+void Model::gemv_q6(const Q6Mat& m, const float* x, float* y) {
+    switch (m.K) {
+    case 2048: gemv::q6k<2048, 2><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.hbits, m.scales, x, y, m.N); return;
+    case 4096: gemv::q6k<4096, 2><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.hbits, m.scales, x, y, m.N); return;
+    }
+    constexpr int RPW = 2;
+    gemv::q6g<RPW, true><<<(m.N + 8 * RPW - 1) / (8 * RPW), 256, 0, st_>>>(m.codes, m.hbits, m.scales, x, y, m.N, m.K);
+}
+
+void Model::gemv_head(const float* x, float* y) {
+    if (head_q6_) gemv_q6(lm_head_q6_, x, y);
+    else gemv(lm_head_, x, y);
+}
+
 // host: hashed n-gram rows for the token at pos -> emb_h_ (f32 [16 heads x 128]) -> emb_d_
 void Model::ple_embed(int pos) { ple_embed_to(pos, ple_pin_); }
 
@@ -1144,7 +1194,7 @@ void Model::enqueue(int parity) {
                                                pending ? blk_ : nullptr, inject_, mixed_, inject_, acc_of(n_mix + 1), NB);
             mark("final hc mix");
         }
-        if (!skip("head")) gemv(mat("lm_head.weight"), mixed_, logits_d_);
+        if (!skip("head")) gemv_head(mixed_, logits_d_);
         mark("lm_head gemv");
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
         mark("argmax");
@@ -1187,6 +1237,21 @@ void Model::gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M
     switch (M) { SC_GM(1) SC_GM(2) SC_GM(3) SC_GM(4) SC_GM(5) SC_GM(6) SC_GM(7) SC_GM(8) }
 #undef SC_GM
     for (int t = 0; t < M; ++t) gemv(m, x + (size_t)t * xs, y + (size_t)t * ys);
+}
+
+void Model::gemv_m_q6(const Q6Mat& m, const float* x, int xs, float* y, int ys, int M) {
+#define SC_GM6(MM) \
+    case MM: \
+        if (m.K == 2048) { gemv::q6k_m<2048, 2, MM><<<(m.N + 15) / 16, 256, 0, st_>>>(m.codes, m.hbits, m.scales, x, xs, y, ys, m.N); return; } \
+        break;
+    switch (M) { SC_GM6(1) SC_GM6(2) SC_GM6(3) SC_GM6(4) SC_GM6(5) SC_GM6(6) SC_GM6(7) SC_GM6(8) }
+#undef SC_GM6
+    for (int t = 0; t < M; ++t) gemv_q6(m, x + (size_t)t * xs, y + (size_t)t * ys);
+}
+
+void Model::gemv_m_head(const float* x, int xs, float* y, int ys, int M) {
+    if (head_q6_) gemv_m_q6(lm_head_q6_, x, xs, y, ys, M);
+    else gemv_m(lm_head_, x, xs, y, ys, M);
 }
 
 void Model::run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::function<void()>& fn) {
@@ -1480,7 +1545,7 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
             gam_all_, acc_of(0, n_mix), pending ? B.blk : nullptr, B.inject, B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
     }
     mark("final hc");
-    gemv_m(mat("lm_head.weight"), B.mixed, hc::NE, B.logits, vocab_, M);
+    gemv_m_head(B.mixed, hc::NE, B.logits, vocab_, M);
     mark("lm_head");
     gemv::argmax_m<<<M, 1024, 0, st_>>>(B.logits, (size_t)vocab_, vocab_, B.argmax);
     HIPCHECK(hipMemcpyAsync(B.out_pin, B.argmax, M * 4, hipMemcpyDeviceToHost, st_));
@@ -1601,7 +1666,8 @@ void Model::enqueue_mtp(int M, bool topk, bool staged) {
             mtp_hc_up_.scales, B.res, mtp_hc_gam_, acc_of(0, n_mix), pending ? B.blk : nullptr, B.inject, B.mixed, B.inject,
             acc_of(0, n_mix + 1), NB);
     }
-    gemv_m(dhead_, B.mixed, hc::NE, B.logits, dhead_.N, M);
+    if (head_q6_) gemv_m_q6(dhead_q6_, B.mixed, hc::NE, B.logits, dhead_q6_.N, M);
+    else gemv_m(dhead_, B.mixed, hc::NE, B.logits, dhead_.N, M);
     gemv::argmax_m<<<M, 1024, 0, st_>>>(B.logits, (size_t)dhead_.N, dhead_.N, B.argmax);
     HIPCHECK(hipMemcpyAsync(B.out_pin, B.argmax, M * 4, hipMemcpyDeviceToHost, st_));
     if (topk) {   // the last pair's top 64 over the draft head
@@ -2099,7 +2165,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             fin_codes_, fin_scales_, xnh, p->lo, p->inject, 1, false);
         pf::hc_up_mix_pf<<<dim3(hc::NE / 64, 1), 256, 0, st_>>>(
             up.codes, up.scales, p->lo, xnh, p->mixed, 1);
-        gemv(mat("lm_head.weight"), p->mixed, logits_d_);
+        gemv_head(p->mixed, logits_d_);
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
         HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
         mark("pf final+head");

@@ -51,6 +51,22 @@ inline bool apply_profile(const std::string& name, ModelOptions& opt,
         if (!cache_g_set) opt.kv_cache_g = 4096;
         return true;
     }
+    if (name == "desktop") {
+        // Single-XTX driving desktop (no iGPU): keep full FP16 KV in host RAM, shrink GPU hot-group cache (-510 MiB VRAM).
+        if (!ctx_set) opt.max_ctx = 262144;
+        opt.kv_stream = 1;
+        if (!kv_set) opt.kv_bits = 16;
+        if (!cache_g_set) opt.kv_cache_g = 2048;
+        return true;
+    }
+    if (name == "ram32") {
+        // 32 GiB host RAM: don't mlock the 20.3 GiB PLE table and keep KV in VRAM (zero pinned host KV).
+        opt.lock_ple = false;
+        opt.kv_stream = 0;
+        if (!ctx_set) opt.max_ctx = 65536;
+        if (!kv_set) opt.kv_bits = 8;
+        return true;
+    }
     return false;
 }
 
@@ -138,8 +154,11 @@ public:
 
 private:
     struct Mat { const int8_t* codes; const __half* scales; int N, K; };
+    struct Q6Mat { const uint8_t* codes; const uint8_t* hbits; const __half* scales; int N, K; };
     struct LayerW;
     void gemv(const Mat& m, const float* x, float* y);
+    void gemv_q6(const Q6Mat& m, const float* x, float* y);
+    void gemv_head(const float* x, float* y);
     Mat mat(const std::string& name) const;
     Mat fmat(const std::vector<std::string>& names) const;   // fused upload group as one matrix
     const float* f32(const std::string& name) const;
@@ -160,6 +179,8 @@ private:
     void run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::function<void()>& fn);
     void load_mtp();
     void gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M);
+    void gemv_m_q6(const Q6Mat& m, const float* x, int xs, float* y, int ys, int M);
+    void gemv_m_head(const float* x, int xs, float* y, int ys, int M);
     void ple_embed_to(int pos, float* dst, int seg = -1);
 
     Pack pack_;
@@ -241,9 +262,14 @@ private:
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;
     std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)
+    // lm_head (i8g64 or q6g32)
+    bool head_q6_ = false;
+    Mat lm_head_{};
+    Q6Mat lm_head_q6_{};
     // MTP
     LayerW* mtp_ = nullptr;
     Mat mtp_fe_{}, mtp_fh_{}, mtp_hc_up_{}, dhead_{};
+    Q6Mat dhead_q6_{};
     float *mtp_we_ = nullptr, *mtp_wh_ = nullptr, *mtp_hc_gam_ = nullptr;
     int8_t* mtp_hc_codes_ = nullptr;
     __half* mtp_hc_scales_ = nullptr;

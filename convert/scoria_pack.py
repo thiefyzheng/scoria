@@ -51,6 +51,11 @@ def part_sizes(enc, shape):
         rows = int(np.prod(lead)) * n if lead else n
         assert k % 64 == 0
         return {"codes": rows * k // 2, "hbits": rows * k // 8, "scales": rows * (k // 64) * 2}
+    if enc == "q6g32":
+        *lead, n, k = shape
+        rows = int(np.prod(lead)) * n if lead else n
+        assert k % 32 == 0
+        return {"codes": rows * k // 2, "hbits": rows * k // 4, "scales": rows * (k // 32) * 2}
     if enc in ("q4k", "q5k", "q6k"):   # llama.cpp K-quant blocks of 256, repacked (kq_repack)
         *lead, n, k = shape
         rows = int(np.prod(lead)) * n if lead else n
@@ -188,6 +193,37 @@ def dec_q5g64(p, shape):
     u = (lo | (hi << 4)).float() - 16.0
     s = p["scales"].reshape(-1, k // 64, 1).float()
     return (u.reshape(-1, k // 64, 64) * s).reshape(shape)
+
+
+def enc_q6g32(w):
+    """symmetric int6 per group of 32 along the last dim; q in [-31, 31], scale = max(|x|) / 31 (f16).
+    Stored unsigned u = q + 32 in [1, 63]:
+      codes: low 4 bits packed 2 per byte (low nibble = even col, high nibble = odd col)
+      hbits: top 2 bits packed 4 per byte (bits [2*(j&3) .. 2*(j&3)+1] = (u >> 4) & 3)
+      scales: f16 per 32 elements."""
+    k = w.shape[-1]
+    g = w.float().reshape(-1, k // 32, 32)
+    s16 = (g.abs().amax(dim=-1, keepdim=True) / 31.0).to(torch.float16)
+    sf = s16.float()
+    inv = torch.where(sf != 0, 1.0 / sf, torch.zeros_like(sf))
+    q = torch.round(g * inv).clamp(-31, 31)
+    u = (q + 32).to(torch.uint8).reshape(-1, k)
+    lo = u & 15
+    codes = (lo[:, 0::2] | (lo[:, 1::2] << 4)).contiguous()
+    hi = (u >> 4).reshape(-1, k // 4, 4)
+    hbits = (hi[..., 0] | (hi[..., 1] << 2) | (hi[..., 2] << 4) | (hi[..., 3] << 6)).contiguous()
+    return {"codes": codes, "hbits": hbits, "scales": s16.reshape(-1, k // 32).contiguous()}
+
+
+def dec_q6g32(p, shape):
+    k = shape[-1]
+    c = p["codes"].reshape(-1, k // 2)
+    lo = torch.stack([c & 15, c >> 4], dim=-1).reshape(-1, k)
+    hb = p["hbits"].reshape(-1, k // 4)
+    hi = torch.stack([(hb >> (2 * j)) & 3 for j in range(4)], dim=-1).reshape(-1, k)
+    u = (lo | (hi << 4)).float() - 32.0
+    s = p["scales"].reshape(-1, k // 32, 1).float()
+    return (u.reshape(-1, k // 32, 32) * s).reshape(shape)
 
 
 def dec_q4g32(p, shape):
@@ -422,8 +458,8 @@ def enc_raw(w, enc):
     return {"data": w.to(dt).contiguous()}
 
 
-ENCODERS = {"i8row": enc_i8row, "i8row_t": enc_i8row_t, "q4g32": enc_q4g32, "q5g64": enc_q5g64, "q8_0": enc_q8_0}
-DECODERS = {"i8row": dec_i8row, "i8row_t": dec_i8row_t, "q4g32": dec_q4g32, "q5g64": dec_q5g64, "q8_0": dec_q8_0}
+ENCODERS = {"i8row": enc_i8row, "i8row_t": enc_i8row_t, "q4g32": enc_q4g32, "q5g64": enc_q5g64, "q6g32": enc_q6g32, "q8_0": enc_q8_0}
+DECODERS = {"i8row": dec_i8row, "i8row_t": dec_i8row_t, "q4g32": dec_q4g32, "q5g64": dec_q5g64, "q6g32": dec_q6g32, "q8_0": dec_q8_0}
 
 
 def _i8g(enc):
@@ -560,6 +596,7 @@ class Pack:
                "i8row_t": {"codes": torch.int8, "scales": torch.float32},
                "q4g32": {"codes": torch.uint8, "scales": torch.float16},
                "q5g64": {"codes": torch.uint8, "hbits": torch.uint8, "scales": torch.float16},
+               "q6g32": {"codes": torch.uint8, "hbits": torch.uint8, "scales": torch.float16},
                "q4k": {"codes": torch.uint8, "hdr": torch.uint8},
                "q5k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8},
                "q6k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8, "d": torch.float16},

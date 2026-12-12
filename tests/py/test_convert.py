@@ -135,6 +135,12 @@ def test_part_sizes_all_encodings():
     assert SP.part_sizes("i8g64_t", [10, 128]) == {"codes": 128 * 16, "scales": 2 * 16 * 2}
     assert SP.part_sizes("q4g32", [2, 8, 64]) == {"codes": 512, "scales": 64}
     assert SP.part_sizes("q5g64", [2, 8, 64]) == {"codes": 512, "hbits": 128, "scales": 32}
+    assert SP.part_sizes("q6g32", [2, 8, 64]) == {"codes": 512, "hbits": 256, "scales": 64}
+    assert SP.part_sizes("q6g32", [248320, 2048]) == {
+        "codes": 248320 * 1024,
+        "hbits": 248320 * 512,
+        "scales": 248320 * 128,
+    }
     assert SP.part_sizes("q4k", [2, 4, 256]) == {"codes": 1024, "hdr": 128}
     assert SP.part_sizes("q5k", [2, 4, 256]) == {"codes": 1024, "hdr": 128, "hbits": 256}
     assert SP.part_sizes("q6k", [2, 4, 256]) == {"codes": 1024, "hdr": 128, "hbits": 512, "d": 16}
@@ -150,6 +156,8 @@ def test_part_sizes_all_encodings():
     ("i8g64_t", (10, 128), 0.02),
     ("q4g32", (2, 8, 64), 0.15),
     ("q5g64", (2, 8, 128), 0.08),
+    ("q6g32", (16, 128), 0.04),
+    ("q6g32", (2, 8, 64), 0.04),
     ("q8_0", (8, 64), 0.02),
 ])
 def test_encode_decode_roundtrip(enc, shape, tol):
@@ -241,3 +249,46 @@ def test_gptq_fallback_to_rtn_on_bad_hessian(enc, rtn_name, gptq_name):
     assert set(p_fb.keys()) == set(p_rtn.keys())
     for k in p_rtn:
         assert torch.equal(p_fb[k], p_rtn[k])
+
+
+def test_q6g32_layout_size_and_accuracy():
+    SP = _import_sp()
+    import torch
+    torch.manual_seed(2026)
+    rows, k = 32, 256
+    w = torch.randn(rows, k, dtype=torch.float32)
+    w[0, :32] = 0.0  # all-zero group edge case
+    parts = SP.enc_q6g32(w)
+    expected = SP.part_sizes("q6g32", [rows, k])
+    assert set(parts.keys()) == {"codes", "hbits", "scales"}
+    assert parts["codes"].dtype == torch.uint8 and parts["codes"].is_contiguous()
+    assert parts["hbits"].dtype == torch.uint8 and parts["hbits"].is_contiguous()
+    assert parts["scales"].dtype == torch.float16 and parts["scales"].is_contiguous()
+    for pname, sz in expected.items():
+        assert parts[pname].numel() * parts[pname].element_size() == sz
+    # Total = 6.5 bpw
+    total_bytes = sum(expected.values())
+    assert total_bytes * 8 == rows * k * 6.5
+
+    # Verify bit-exact unpacking layout against manual element-by-element extraction
+    c = parts["codes"].reshape(rows, k // 2)
+    hb = parts["hbits"].reshape(rows, k // 4)
+    sc = parts["scales"].reshape(rows, k // 32).float()
+    manual = torch.empty((rows, k), dtype=torch.float32)
+    for j in range(k):
+        cb = c[:, j >> 1]
+        lo = (cb >> 4) if (j & 1) else (cb & 15)
+        hi = (hb[:, j >> 2] >> (2 * (j & 3))) & 3
+        u = (lo | (hi << 4)).to(torch.int32)
+        assert int(u.min()) >= 1 and int(u.max()) <= 63
+        manual[:, j] = (u.float() - 32.0) * sc[:, j >> 5]
+    dec = SP.dec_q6g32(parts, (rows, k))
+    assert torch.equal(dec, manual)
+    assert torch.all(dec[0, :32] == 0.0)
+    assert torch.isfinite(dec).all()
+
+    # Accuracy: strictly better than q5g64 and < 3% rel RMS error on normal weights
+    rel_q6 = float((w - dec).pow(2).mean().sqrt() / w.pow(2).mean().sqrt())
+    rel_q5 = float((w - SP.dec_q5g64(SP.enc_q5g64(w), (rows, k))).pow(2).mean().sqrt() / w.pow(2).mean().sqrt())
+    assert rel_q6 < 0.03, f"q6g32 rel_err={rel_q6:.4f} >= 0.03"
+    assert rel_q6 < rel_q5, f"q6g32 rel_err={rel_q6:.4f} not < q5g64 rel_err={rel_q5:.4f}"

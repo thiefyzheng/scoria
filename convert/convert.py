@@ -90,7 +90,7 @@ def plan(ck, a):
         elif k == f"{LM}embed_tokens.weight":
             enc, res = "bf16", "host"
         elif k == "lm_head.weight":
-            enc, res = a.dense, "gpu"
+            enc, res = a.head_enc, "gpu"
         elif a.experts_gguf and k.endswith(("experts.gate_up_proj", "experts.down_proj")):
             # routed experts from a llama.cpp GGUF's K-quant blocks (repacked, values unchanged)
             m = re.match(re.escape(LM) + r"layers\.(\d+)\.", k)
@@ -178,6 +178,8 @@ def main():
     ap.add_argument("--experts-gguf", default=None,
                     help="take the routed experts (Q4_K/Q5_K/Q6_K) from this llama.cpp GGUF (first shard)")
     ap.add_argument("--dense", default="i8g64", help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row)")
+    ap.add_argument("--head-enc", default=None, choices=["i8g64", "q6g32"],
+                    help="quantization for lm_head.weight (defaults to --dense)")
     ap.add_argument("--no-ple", dest="ple", action="store_false", help="omit per-layer n-gram embedding (PLE) tables")
     ap.add_argument("--no-vision", dest="vision", action="store_false", help="omit vision encoder weights")
     ap.add_argument("--no-mtp", dest="mtp", action="store_false", help="omit multi-token prediction (MTP) draft head")
@@ -192,6 +194,7 @@ def main():
             ap.error("--profile q5k-max requires --experts-gguf PATH (a Q5_K GGUF first shard)")
     torch.set_num_threads(a.threads)
     a.dense_t = a.dense + "_t"
+    a.head_enc = a.head_enc or a.dense
     a.expert_gate = a.expert_gate or a.experts
     a.expert_up = a.expert_up or a.experts
     a.expert_down = a.expert_down or a.experts
@@ -230,7 +233,7 @@ def main():
     def header_bytes(es):
         h = {"version": 1, "config": cfg,
              "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "expert_gate": a.expert_gate, "expert_up": a.expert_up,
-                           "expert_down": a.expert_down, "dense": a.dense,
+                           "expert_down": a.expert_down, "dense": a.dense, "head_enc": a.head_enc,
                            "experts_gguf": os.path.abspath(a.experts_gguf) if a.experts_gguf else None,
                            "ple": "q8_0" if a.ple else None, "rounding": "rtn", "layers": a.layers},
              "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi")} for e in es]}
@@ -291,7 +294,7 @@ def main():
                 if r is not None:
                     e["rel_err"] = round(r, 6)
             dt = time.time() - t1
-            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q8_0", "q4k", "q5k", "q6k") or i % 50 == 0:
+            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q6g32", "q8_0", "q4k", "q5k", "q6k") or i % 50 == 0:
                 print(f"[{i + 1}/{len(entries)}] {e['name']} {e['enc']} {e['shape']} "
                       f"err={e.get('rel_err')} {dt:.1f}s (t={time.time() - t0:.0f}s)", flush=True)
         hb = header_bytes(entries)
