@@ -110,3 +110,10 @@ A second optimization pass targeted the four largest remaining `C=1024` hotspots
 | `qsa_attn_pf` INT8 (`M=1024, sel=2048`, 10×) | 40.66 ms (4,066 us/layer) | **20.56 ms** (2,056 us/layer) | **1.98×** | `rel_err = 4.39e-4` |
 | `gemv_m_bench` `lm_head` (`M=1` / `M=4`) | — | **0.575 ms (913 GB/s)** / **0.600 ms (875 GB/s)** | 95% peak BW | — |
 | `test_kv_stream` (FP16 & INT8, hot + forced evict) | — | **0.000e+00 max diff** | bit-exact | 6/6 PASS (to 1M ctx) |
+
+### End-to-End `scoria-run` Verification (`g4u5d5`, mlocked PLE, `C=1024`)
+
+| Prompt Length | KV Format | Before (Dec 10) | After (Dec 12) | Wall-Clock | Plain Decode (64 tok) |
+|---:|---|---:|---:|---:|---:|
+| **8,192** | FP16 | 4,586.4 tok/s (1.786 s) | **4,816.7 tok/s** | **1.701 s** (212.6 ms/chunk) | 157.7 tok/s |
+| **32,768** | INT8 | 4,495.1 tok/s (7.290 s) | **5,049.7 tok/s** | **6.489 s** (202.8 ms/chunk) | 155.4 tok/s |

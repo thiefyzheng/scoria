@@ -151,7 +151,9 @@ int main() {
                     ref_mix[(size_t)m * NE + i] += 0.25 * (double)Xn[(size_t)m * K + gn] / (1.0 + exp(-g));
                 }
         }
-        float* dXn = dcopy(Xn);
+        std::vector<__half> Xn_h(Xn.size());
+        for (size_t i = 0; i < Xn.size(); ++i) Xn_h[i] = __float2half(Xn[i]);
+        __half* dXn = dcopy(Xn_h);
         int8_t *dWt = dcopy(Wt), *dWu = dcopy(Wu);
         __half *dSt = dcopy(St), *dSu = dcopy(Su);
         float *dLo, *dInj, *dMix;
@@ -202,9 +204,10 @@ int main() {
     // 5. Microbenchmark: hc_down_pf and hc_up_mix_pf at M=1024 (80x per chunk!)
     {
         const int M = 1024;
-        float *dXn, *dLo, *dInj, *dMix;
+        __half *dXn;
+        float *dLo, *dInj, *dMix;
         int8_t *dWt, *dWu; __half *dSt, *dSu;
-        CK(hipMalloc(&dXn,  (size_t)M * 8192 * 4));
+        CK(hipMalloc(&dXn,  (size_t)M * 8192 * 2));
         CK(hipMalloc(&dLo,  (size_t)M * 256 * 4));
         CK(hipMalloc(&dInj, (size_t)M * 4 * 4));
         CK(hipMalloc(&dMix, (size_t)M * 2048 * 4));
@@ -212,7 +215,7 @@ int main() {
         CK(hipMalloc(&dSt,  (size_t)128 * 272 * 2));
         CK(hipMalloc(&dWu,  (size_t)8192 * 256));
         CK(hipMalloc(&dSu,  (size_t)8192 * 4 * 2));
-        CK(hipMemset(dXn, 0, (size_t)M * 8192 * 4));
+        CK(hipMemset(dXn, 0, (size_t)M * 8192 * 2));
         CK(hipMemset(dLo, 0, (size_t)M * 256 * 4));
         CK(hipMemset(dWt, 1, (size_t)8192 * 272));
         CK(hipMemset(dSt, 0, (size_t)128 * 272 * 2));

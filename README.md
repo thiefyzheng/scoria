@@ -10,7 +10,7 @@ Inspired by [Basalt](https://github.com/jesdga95/basalt), but built specifically
 |---|---:|---:|
 | Plain decode | ~174 tok/s | ~94 tok/s |
 | Speculative decode (MTP) | 190–290 tok/s | — |
-| Prefill — 512 / 2K / 8K / 32K | 3,079 / 4,492 / 4,586 / 4,495 tok/s | 2,791 / 3,514 / 3,455 / — tok/s |
+| Prefill — 512 / 2K / 8K / 32K | 3,079 / 4,492 / **4,817** / **5,050** tok/s | 2,791 / 3,514 / 3,455 / — tok/s |
 | 1M context decode (Host-RAM KV stream) | 74.8 tok/s (22.3 GiB VRAM, bit-exact) | — |
 
 Key kernel microbenchmarks on `gfx1100` (see [PREFILL-RESULTS.md](PREFILL-RESULTS.md) for the full breakdown):
@@ -22,6 +22,14 @@ Key kernel microbenchmarks on `gfx1100` (see [PREFILL-RESULTS.md](PREFILL-RESULT
 | Prefill grouped MoE (`g4u5d5` / `g5u5d5` / `Q5_K`) | `E=32, M=128` (32 tok/expert) | 183.2 us / 224.8 us / 226.1 us |
 | Prefill chunked WY/UT GDN (`gdn_pf`) | `M=1024` | 852.2 us/layer (25.6 ms for 30 layers) |
 | Prefill Flash-QSA WMMA (`qsa_attn_pf`) | `M=1024, sel=2048` (FP16 / INT8 KV) | 2.60 ms / 2.06 ms per layer |
+
+End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python SWE suite graded against hidden edge-case `pytest` suites on the same RX 7900 XTX):
+
+| Engine & Quant (24 GiB XTX) | Context | Hidden SWE Pass | Wall-Clock | Avg Decode | Prefix Reuse |
+|---|---:|---:|---:|---:|---:|
+| **scoria `q5-stream`** (`--kv 8 --mtp 3`) | **262K** | **5 / 5 (100%)** | **171.6 s** | **224.6 tok/s** | **95.9%** |
+| `llama.cpp` Vulkan `UD-Q4_K_XL` (`q8_0` KV) | 32K | 5 / 5 (100%) | 210.3 s | 87.2 tok/s | 92.0% |
+| `llama.cpp` Vulkan `UD-Q5_K_XL` (`--n-cpu-moe 10`) | 32K | 4 / 5 (80%) | 380.2 s | 34.3 tok/s | 92.0% |
 
 ## What's in the box
 

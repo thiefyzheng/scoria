@@ -81,7 +81,7 @@ int main() {
     gdn_conv_pf<<<dim3(CONV / 256, M), 256>>>(M, dqkvz, TS, dcw, pc0, pc1, pq, pk, pv);
     gdn_l2_gate_pf<<<dim3(2 * NK + 1, M), 128>>>(pq, pk, dab, 2 * NV, dA, ddt, pg, pb);
     gdn_chunk_prep_pf<<<dim3(NV, n_chunks), 128>>>(M, pq, pk, pv, pg, pb, pP, pW, pU, pKsc, pG);
-    gdn_chunk_state_pf<<<dim3(NV, 2), 256>>>(M, n_chunks, pq, pP, pW, pU, pKsc, pG, prec, po);
+    gdn_chunk_state_pf<<<dim3(NV, 4), 128>>>(M, n_chunks, pq, pP, pW, pU, pKsc, pG, prec, po);
     gdn_norm_gate_pf<<<dim3(NV, M), 128>>>(po, dqkvz + CONV, TS, dnw, py, VD);
     CK(hipDeviceSynchronize());
 
@@ -100,7 +100,7 @@ int main() {
         gdn_conv_pf<<<dim3(CONV / 256, M), 256>>>(M, dqkvz, TS, dcw, pc0, pc1, pq, pk, pv);
         gdn_l2_gate_pf<<<dim3(2 * NK + 1, M), 128>>>(pq, pk, dab, 2 * NV, dA, ddt, pg, pb);
         gdn_chunk_prep_pf<<<dim3(NV, n_chunks), 128>>>(M, pq, pk, pv, pg, pb, pP, pW, pU, pKsc, pG);
-        gdn_chunk_state_pf<<<dim3(NV, 2), 256>>>(M, n_chunks, pq, pP, pW, pU, pKsc, pG, prec, po);
+        gdn_chunk_state_pf<<<dim3(NV, 4), 128>>>(M, n_chunks, pq, pP, pW, pU, pKsc, pG, prec, po);
         gdn_norm_gate_pf<<<dim3(NV, M), 128>>>(po, dqkvz + CONV, TS, dnw, py, VD);
     }
     CK(hipEventRecord(t1)); CK(hipEventSynchronize(t1));
@@ -123,7 +123,7 @@ int main() {
             gdn_conv_pf<<<dim3(CONV / 256, M2), 256>>>(M2, qkvz2, TS, dcw, pc0, pc1, pq2, pk2, pv2);
             gdn_l2_gate_pf<<<dim3(2 * NK + 1, M2), 128>>>(pq2, pk2, ab2, 2 * NV, dA, ddt, pg2, pb2);
             gdn_chunk_prep_pf<<<dim3(NV, nc2), 128>>>(M2, pq2, pk2, pv2, pg2, pb2, pP2, pW2, pU2, pKsc2, pG2);
-            gdn_chunk_state_pf<<<dim3(NV, 2), 256>>>(M2, nc2, pq2, pP2, pW2, pU2, pKsc2, pG2, prec, po2);
+            gdn_chunk_state_pf<<<dim3(NV, 4), 128>>>(M2, nc2, pq2, pP2, pW2, pU2, pKsc2, pG2, prec, po2);
             gdn_norm_gate_pf<<<dim3(NV, M2), 128>>>(po2, qkvz2 + CONV, TS, dnw, py2, VD);
         }
         CK(hipDeviceSynchronize());
@@ -132,7 +132,7 @@ int main() {
             gdn_conv_pf<<<dim3(CONV / 256, M2), 256>>>(M2, qkvz2, TS, dcw, pc0, pc1, pq2, pk2, pv2);
             gdn_l2_gate_pf<<<dim3(2 * NK + 1, M2), 128>>>(pq2, pk2, ab2, 2 * NV, dA, ddt, pg2, pb2);
             gdn_chunk_prep_pf<<<dim3(NV, nc2), 128>>>(M2, pq2, pk2, pv2, pg2, pb2, pP2, pW2, pU2, pKsc2, pG2);
-            gdn_chunk_state_pf<<<dim3(NV, 2), 256>>>(M2, nc2, pq2, pP2, pW2, pU2, pKsc2, pG2, prec, po2);
+            gdn_chunk_state_pf<<<dim3(NV, 4), 128>>>(M2, nc2, pq2, pP2, pW2, pU2, pKsc2, pG2, prec, po2);
             gdn_norm_gate_pf<<<dim3(NV, M2), 128>>>(po2, qkvz2 + CONV, TS, dnw, py2, VD);
         }
         CK(hipEventRecord(t1)); CK(hipEventSynchronize(t1));

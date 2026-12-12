@@ -1757,12 +1757,13 @@ void Model::gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int 
 
 void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
     PrefillBuf* p = pf_;
+    __half* xnh = reinterpret_cast<__half*>(p->xn);
     pf::hc_norm_combine_pf<<<dim3(hc::HC, M), 256, 0, st_>>>(
-        p->res, g, p->xn, pending ? p->blk : nullptr, p->inject);
+        p->res, g, xnh, pending ? p->blk : nullptr, p->inject);
     pf::hc_down_pf<<<dim3((hc::NO + 31) / 32, (M + 31) / 32), 128, 0, st_>>>(
-        dc, ds, p->xn, p->lo, p->inject, M, true);
+        dc, ds, xnh, p->lo, p->inject, M, true);
     pf::hc_up_mix_pf<<<dim3(hc::NE / 64, (M + 127) / 128), 256, 0, st_>>>(
-        up.codes, up.scales, p->lo, p->xn, p->mixed, M);
+        up.codes, up.scales, p->lo, xnh, p->mixed, M);
     pending = false;
 }
 
@@ -1899,7 +1900,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                 gq, gk, p->ab, 2 * gdn::NV, w->A_log, w->dt_bias, gg, gb);
             pf::gdn_chunk_prep_pf<<<dim3(gdn::NV, n_chunks), 128, 0, st_>>>(
                 n, gq, gk, gv, gg, gb, gP, gW, gU, gKsc, gG);
-            pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 2), 256, 0, st_>>>(
+            pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 4), 128, 0, st_>>>(
                 n, n_chunks, gq, gP, gW, gU, gKsc, gG, w->rec, go);
             pf::gdn_norm_gate_pf<<<dim3(gdn::NV, n), 128, 0, st_>>>(
                 go, p->tmp + gdn::CONV, TS, w->norm_w, gy, gdn::VD);
@@ -2095,12 +2096,13 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     if (want_logits) {
         // Run final hc mixer + lm_head on ONLY the last token (n - 1)
         const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+        __half* xnh = reinterpret_cast<__half*>(p->xn);
         pf::hc_norm_combine_pf<<<dim3(hc::HC, 1), 256, 0, st_>>>(
-            p->res + (size_t)(n - 1) * hc::HD, gam_all_, p->xn, nullptr, nullptr);
+            p->res + (size_t)(n - 1) * hc::HD, gam_all_, xnh, nullptr, nullptr);
         pf::hc_down_pf<<<dim3((hc::LR + 31) / 32, 1), 128, 0, st_>>>(
-            fin_codes_, fin_scales_, p->xn, p->lo, p->inject, 1, false);
+            fin_codes_, fin_scales_, xnh, p->lo, p->inject, 1, false);
         pf::hc_up_mix_pf<<<dim3(hc::NE / 64, 1), 256, 0, st_>>>(
-            up.codes, up.scales, p->lo, p->xn, p->mixed, 1);
+            up.codes, up.scales, p->lo, xnh, p->mixed, 1);
         gemv(mat("lm_head.weight"), p->mixed, logits_d_);
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
         HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));

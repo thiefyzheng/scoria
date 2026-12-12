@@ -166,13 +166,14 @@ __global__ void __launch_bounds__(256) gemm_i8g64(
     }
 }
 
-// Fused hc_down + silu/inject: computes v = 0.25 * (xn * Wt[8192, 272]).
+// Fused hc_down + silu/inject: computes v = 0.25 * (xn_f16 * Wt[8192, 272]).
 // Writes silu(v) to lo[M, 256] for cn < 256, and 2*sigmoid(v) to inject[M, 4] for 256 <= cn < 260.
+// Reads fp16 xn directly via 128-bit loads (zero f32->f16 conversion, 2x less xn traffic!).
 // BM=32, BN=32, BK=64: 288 blocks at M=1024 (= 3.0 x 96 CUs, zero wave tail), double-buffered LDS (18.4 KB, 1 barrier/K).
 // Grid: ((260 + 31) / 32 = 9, (M + 31) / 32), Block: 128.
 __global__ void __launch_bounds__(128) hc_down_pf(
     const int8_t* __restrict__ Wt, const __half* __restrict__ St,
-    const float* __restrict__ xn,
+    const __half* __restrict__ xn,
     float* __restrict__ lo, float* __restrict__ inject,
     int M, bool do_inject = true) {
     constexpr int BM = 32, BN = 32, BK = 64, PAD = 8, Np = 272, K = 8192;
@@ -202,20 +203,10 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
     const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
 
-    auto store_tile = [&](int buf, int kg, const float4 xv[4], uint4 wv) {
+    auto store_tile = [&](int buf, int kg, const f16x8 xv[2], uint4 wv) {
         if (m_ok) {
-#pragma unroll
-            for (int q = 0; q < 2; ++q) {
-                const float4 v0 = xv[2 * q], v1 = xv[2 * q + 1];
-                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
-                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
-                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
-                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
-                uint4 pk;
-                __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
-                __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
-                *reinterpret_cast<uint4*>(&As[buf][a_row][a_col + q * 8]) = pk;
-            }
+            st_f16x8(&As[buf][a_row][a_col], xv[0]);
+            st_f16x8(&As[buf][a_row][a_col + 8], xv[1]);
         } else {
             const f16x8 z = {};
             st_f16x8(&As[buf][a_row][a_col], z);
@@ -249,12 +240,12 @@ __global__ void __launch_bounds__(128) hc_down_pf(
         }
     };
 
-    auto load_global = [&](int kg, float4 xv[4], uint4& wv) {
+    auto load_global = [&](int kg, f16x8 xv[2], uint4& wv) {
         const int k0 = kg << 6;
         if (m_ok) {
-            const float4* xp = reinterpret_cast<const float4*>(xn + (size_t)gm * K + k0 + a_col);
-#pragma unroll
-            for (int q = 0; q < 4; ++q) xv[q] = xp[q];
+            const f16x8* xp = reinterpret_cast<const f16x8*>(xn + (size_t)gm * K + k0 + a_col);
+            xv[0] = xp[0];
+            xv[1] = xp[1];
         }
         if (gn0 + 15 < Np) {
             wv = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
@@ -262,7 +253,7 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     };
 
     {
-        float4 xv[4]; uint4 wv;
+        f16x8 xv[2]; uint4 wv;
         load_global(0, xv, wv);
         store_tile(0, 0, xv, wv);
     }
@@ -272,7 +263,7 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     for (int kg = 0; kg < k_groups; ++kg) {
         const int cur = kg & 1;
         const int nxt = cur ^ 1;
-        float4 nxv[4]; uint4 nwv;
+        f16x8 nxv[2]; uint4 nwv;
         if (kg + 1 < k_groups) load_global(kg + 1, nxv, nwv);
 
 #pragma unroll
@@ -309,7 +300,7 @@ __global__ void __launch_bounds__(128) hc_down_pf(
 // Grid: (2048 / 64 = 32, (M + 127) / 128), Block: 256.
 __global__ void __launch_bounds__(256) hc_up_mix_pf(
     const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
-    const float* __restrict__ lo, const float* __restrict__ xn,
+    const float* __restrict__ lo, const __half* __restrict__ xn,
     float* __restrict__ mixed, int M) {
     constexpr int BM = 128, BN = 64, BK = 64, PAD = 8, K = 256, NE = 2048, HD = 8192;
     __shared__ alignas(16) _Float16 As[BM][BK + PAD];   // 18.4 KB
@@ -405,14 +396,14 @@ __global__ void __launch_bounds__(256) hc_up_mix_pf(
             const int rm0 = m0 + wm + 2 * i + lh;
             const int rm1 = rm0 + 16;
             if (rm0 < M) {
-                const float* x0 = xn + (size_t)rm0 * HD + s * NE;
-                mix00[i] += x0[cn0] / (1.f + __expf(-g00[i]));
-                mix01[i] += x0[cn1] / (1.f + __expf(-g01[i]));
+                const __half* x0 = xn + (size_t)rm0 * HD + s * NE;
+                mix00[i] += __half2float(x0[cn0]) / (1.f + __expf(-g00[i]));
+                mix01[i] += __half2float(x0[cn1]) / (1.f + __expf(-g01[i]));
             }
             if (rm1 < M) {
-                const float* x1 = xn + (size_t)rm1 * HD + s * NE;
-                mix10[i] += x1[cn0] / (1.f + __expf(-g10[i]));
-                mix11[i] += x1[cn1] / (1.f + __expf(-g11[i]));
+                const __half* x1 = xn + (size_t)rm1 * HD + s * NE;
+                mix10[i] += __half2float(x1[cn0]) / (1.f + __expf(-g10[i]));
+                mix11[i] += __half2float(x1[cn1]) / (1.f + __expf(-g11[i]));
             }
         }
     }

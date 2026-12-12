@@ -313,9 +313,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
     }
 }
 
-// 4. State recurrence over chunks c = 0..n_chunks-1 (64 blocks = 1 wave on 96 CUs, fp16 128-bit intermediate loads).
-// Grid: (NV=32, 2), Block: 256 (8 waves).
-__global__ void __launch_bounds__(256) gdn_chunk_state_pf(
+// 4. State recurrence over chunks c = 0..n_chunks-1 (128 blocks x 4 waves, 23.3 KB LDS -> 2 WGs/CU -> all 128 blocks resident on 96 CUs!).
+// Grid: (NV=32, 4), Block: 128 (4 waves).
+__global__ void __launch_bounds__(128) gdn_chunk_state_pf(
     int M, int n_chunks,
     const float* __restrict__ Q,
     const __half* __restrict__ P_in,
@@ -327,17 +327,17 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_pf(
     float* __restrict__ O_out)
 {
     const int vh = blockIdx.x;
-    const int half_v = blockIdx.y;
+    const int qv = blockIdx.y;        // 0..3 (32 rows of S per block)
     const int kh = vh >> 1;
-    const int dv0 = half_v * 64;
+    const int dv0 = qv * 32;
     const int tid = threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31;
     const int lr = lane & 15, lc = lane & 15, lh = lane >> 4;
 
-    const int wm = (wave >> 2) * 32;   // 0 or 32
-    const int wn = (wave & 3) * 16;    // 0, 16, 32, 48
-    const int sm0 = (wave >> 1) * 16;  // 0, 16, 32, 48
-    const int sn0 = (wave & 1) * 64;   // 0 or 64
+    const int wm = (wave >> 1) * 32;  // 0 or 32 (2 M-subtiles of 16 -> covers 64)
+    const int wn = (wave & 1) * 16;   // 0 or 16 (covers 32)
+    const int sm0 = (wave >> 1) * 16; // 0 or 16 (covers 32 rows of S)
+    const int sn0 = (wave & 1) * 64;  // 0 or 64 (4 tiles of 16 -> covers 128 cols of S)
 
     f32x8 s_reg[4];
     float* rec_vh = rec + (size_t)(vh * gdn::D + dv0) * gdn::D;
@@ -351,16 +351,19 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_pf(
         }
     }
 
+    // Alias sKT (18.4 KB, Step 3 only) with {sS (8.7 KB) + sA (9.2 KB)} (17.9 KB, Steps 1-2 only) -> total 23.3 KB LDS (2 WGs/CU!)
     __shared__ alignas(16) union {
-        _Float16 sS[64][gdn::D + 8];
-        _Float16 sKT[gdn::D][GDN_C + 8];
+        struct {
+            alignas(16) _Float16 sS[32][gdn::D + 8];
+            alignas(16) _Float16 sA[GDN_C][64 + 8];
+        } p12;
+        alignas(16) _Float16 sKT[gdn::D][GDN_C + 8];
     } us;
-    __shared__ alignas(16) _Float16 sA[GDN_C][64 + 8];
-    __shared__ alignas(16) _Float16 sU[64][GDN_C + 8];
+    __shared__ alignas(16) _Float16 sU[32][GDN_C + 8];
     __shared__ float sG[GDN_C];
 
-    // 128-bit load mapping for [64, 64] fp16: 256 threads -> 8 threads/row (8 halfs/thread) x 2 passes = 64 rows
-    const int lr0 = tid >> 3;          // 0..31
+    // 128-bit load mapping for [64, 64] fp16: 128 threads -> 8 threads/row (8 halfs/thread) x 4 passes = 64 rows
+    const int lr0 = tid >> 3;          // 0..15
     const int lc0 = (tid & 7) << 3;    // 0, 8, ..., 56
 
     for (int ck = 0; ck < n_chunks; ++ck) {
@@ -374,22 +377,25 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_pf(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int row = sm0 + 2 * i + lh;
-                us.sS[row][col] = (_Float16)s_reg[t][i];
+                us.p12.sS[row][col] = (_Float16)s_reg[t][i];
             }
         }
         __syncthreads();
 
-        // 1) U_tile[64, 64] = U_raw[64, 64] - W[64, 128] * S_tile^T
+        // 1) U_tile[64, 32] = U_raw[64, 32] - W[64, 128] * S_tile[32, 128]^T
         const __half* Wp = W_in + h_idx * GDN_C * gdn::D;
         f32x8 ws0 = {}, ws1 = {};
         for (int d0 = 0; d0 < gdn::D; d0 += 64) {
-            st_f16x8(&sA[lr0][lc0], *reinterpret_cast<const f16x8*>(Wp + lr0 * gdn::D + d0 + lc0));
-            st_f16x8(&sA[lr0 + 32][lc0], *reinterpret_cast<const f16x8*>(Wp + (lr0 + 32) * gdn::D + d0 + lc0));
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int r = lr0 + p * 16;
+                st_f16x8(&us.p12.sA[r][lc0], *reinterpret_cast<const f16x8*>(Wp + r * gdn::D + d0 + lc0));
+            }
             __syncthreads();
             for (int ks = 0; ks < 64; ks += 16) {
-                const f16x16 a0 = ld_f16x16(&sA[wm + lr][ks]);
-                const f16x16 a1 = ld_f16x16(&sA[wm + 16 + lr][ks]);
-                const f16x16 b  = ld_f16x16(&us.sS[wn + lr][d0 + ks]);
+                const f16x16 a0 = ld_f16x16(&us.p12.sA[wm + lr][ks]);
+                const f16x16 a1 = ld_f16x16(&us.p12.sA[wm + 16 + lr][ks]);
+                const f16x16 b  = ld_f16x16(&us.p12.sS[wn + lr][d0 + ks]);
                 ws0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, ws0);
                 ws1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, ws1);
             }
@@ -405,39 +411,48 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_pf(
         }
         __syncthreads();
 
-        // 2) O_tile[64, 64] = diag(exp(G)) * Q[64, 128] * S_tile^T + P[64, 64] * U_tile
+        // 2) O_tile[64, 32] = diag(exp(G)) * Q[64, 128] * S_tile^T + P[64, 64] * U_tile
         f32x8 qs0 = {}, qs1 = {};
         for (int d0 = 0; d0 < gdn::D; d0 += 64) {
-            if (lr0 < len) {
-                const float4* qp = reinterpret_cast<const float4*>(Q + (size_t)(m0 + lr0) * gdn::KD + kh * gdn::D + d0 + lc0);
-                const float4 v0 = qp[0], v1 = qp[1];
-                st_f16x8(&sA[lr0][lc0], f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                                              (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
-            } else st_f16x8(&sA[lr0][lc0], f16x8{});
-            if (lr0 + 32 < len) {
-                const float4* qp = reinterpret_cast<const float4*>(Q + (size_t)(m0 + lr0 + 32) * gdn::KD + kh * gdn::D + d0 + lc0);
-                const float4 v0 = qp[0], v1 = qp[1];
-                st_f16x8(&sA[lr0 + 32][lc0], f16x8{(_Float16)v0.x, (_Float16)v0.y, (_Float16)v0.z, (_Float16)v0.w,
-                                                   (_Float16)v1.x, (_Float16)v1.y, (_Float16)v1.z, (_Float16)v1.w});
-            } else st_f16x8(&sA[lr0 + 32][lc0], f16x8{});
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int r = lr0 + p * 16;
+                if (r < len) {
+                    const float4* qp = reinterpret_cast<const float4*>(Q + (size_t)(m0 + r) * gdn::KD + kh * gdn::D + d0 + lc0);
+                    const float4 v0 = qp[0], v1 = qp[1];
+                    const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                    const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                    const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                    const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                    uint4 pk;
+                    __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+                    __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+                    *reinterpret_cast<uint4*>(&us.p12.sA[r][lc0]) = pk;
+                } else {
+                    st_f16x8(&us.p12.sA[r][lc0], f16x8{});
+                }
+            }
             __syncthreads();
             for (int ks = 0; ks < 64; ks += 16) {
-                const f16x16 a0 = ld_f16x16(&sA[wm + lr][ks]);
-                const f16x16 a1 = ld_f16x16(&sA[wm + 16 + lr][ks]);
-                const f16x16 b  = ld_f16x16(&us.sS[wn + lr][d0 + ks]);
+                const f16x16 a0 = ld_f16x16(&us.p12.sA[wm + lr][ks]);
+                const f16x16 a1 = ld_f16x16(&us.p12.sA[wm + 16 + lr][ks]);
+                const f16x16 b  = ld_f16x16(&us.p12.sS[wn + lr][d0 + ks]);
                 qs0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, qs0);
                 qs1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, qs1);
             }
             __syncthreads();
         }
         const __half* Pp = P_in + h_idx * GDN_C * GDN_C;
-        st_f16x8(&sA[lr0][lc0], *reinterpret_cast<const f16x8*>(Pp + lr0 * GDN_C + lc0));
-        st_f16x8(&sA[lr0 + 32][lc0], *reinterpret_cast<const f16x8*>(Pp + (lr0 + 32) * GDN_C + lc0));
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int r = lr0 + p * 16;
+            st_f16x8(&us.p12.sA[r][lc0], *reinterpret_cast<const f16x8*>(Pp + r * GDN_C + lc0));
+        }
         __syncthreads();
         f32x8 pu0 = {}, pu1 = {};
         for (int ks = 0; ks < GDN_C; ks += 16) {
-            const f16x16 a0 = ld_f16x16(&sA[wm + lr][ks]);
-            const f16x16 a1 = ld_f16x16(&sA[wm + 16 + lr][ks]);
+            const f16x16 a0 = ld_f16x16(&us.p12.sA[wm + lr][ks]);
+            const f16x16 a1 = ld_f16x16(&us.p12.sA[wm + 16 + lr][ks]);
             const f16x16 b  = ld_f16x16(&sU[wn + lr][ks]);
             pu0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, pu0);
             pu1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, pu1);
@@ -459,7 +474,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_pf(
             for (int i = 0; i < 8; ++i) s_reg[t][i] *= decay;
 
         const __half* Ksc = K_sc_in + h_idx * GDN_C * gdn::D;
-        for (int idx = tid; idx < GDN_C * gdn::D; idx += 256) {
+        for (int idx = tid; idx < GDN_C * gdn::D; idx += 128) {
             const int r = idx >> 7, d = idx & 127;
             us.sKT[d][r] = *reinterpret_cast<const _Float16*>(&Ksc[idx]);
         }

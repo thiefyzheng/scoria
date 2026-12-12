@@ -38,30 +38,35 @@ __global__ void __launch_bounds__(256) f32_to_fp16_pf(const float* __restrict__ 
 }
 
 // Pending residual combine (if blk != nullptr): res[m, s, i] += blk[m, i] * inject[m, s].
-// Then per-stream RMSNorm: xn[m, s, i] = res[m, s, i] * rsqrt(mean(res^2) + eps) * gam[s, i].
-// Grid: (HC=4, M), Block: 256 (8 elements per thread).
+// Then per-stream RMSNorm -> fp16 xn[m, s, i] = (half)(res[m, s, i] * rsqrt(mean(res^2) + eps) * gam[s, i]).
+// Vectorized float4 loads + 128-bit fp16 stores halve xn VRAM/L2 traffic (80x per chunk -> saves ~3.8 GB/chunk!).
+// Grid: (HC=4, M), Block: 256 (2 x float4 = 8 elements per thread).
 __global__ void __launch_bounds__(256) hc_norm_combine_pf(
-    float* __restrict__ res, const float* __restrict__ gam, float* __restrict__ xn,
+    float* __restrict__ res, const float* __restrict__ gam, __half* __restrict__ xn,
     const float* __restrict__ blk, const float* __restrict__ inject) {
     __shared__ float red[8];
     const int s = blockIdx.x;
     const int m = blockIdx.y;
     const int t = threadIdx.x;
-    float* rs = res + (size_t)m * hc::HD + s * hc::NE;
-    float* xs = xn + (size_t)m * hc::HD + s * hc::NE;
-    const float* gs = gam + s * hc::NE;
-    const float* bs = blk ? blk + (size_t)m * hc::NE : nullptr;
+    float4* rs = reinterpret_cast<float4*>(res + (size_t)m * hc::HD + s * hc::NE);
+    uint2*  xs = reinterpret_cast<uint2*>(xn + (size_t)m * hc::HD + s * hc::NE);
+    const float4* gs = reinterpret_cast<const float4*>(gam + s * hc::NE);
+    const float4* bs = blk ? reinterpret_cast<const float4*>(blk + (size_t)m * hc::NE) : nullptr;
     const float inj = blk ? inject[(size_t)m * 4 + s] : 0.f;
 
-    float v[8];
+    float4 v[2];
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int i = t + j * 256;
-        float r = rs[i];
-        if (bs) { r += bs[i] * inj; rs[i] = r; }
+    for (int j = 0; j < 2; ++j) {
+        const int idx = t + j * 256;
+        float4 r = rs[idx];
+        if (bs) {
+            const float4 b = bs[idx];
+            r.x += b.x * inj; r.y += b.y * inj; r.z += b.z * inj; r.w += b.w * inj;
+            rs[idx] = r;
+        }
         v[j] = r;
-        ss += r * r;
+        ss += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
     }
     for (int o = 16; o; o >>= 1) ss += __shfl_xor(ss, o, 32);
     if ((t & 31) == 0) red[t >> 5] = ss;
@@ -71,9 +76,15 @@ __global__ void __launch_bounds__(256) hc_norm_combine_pf(
     for (int w = 0; w < 8; ++w) tot += red[w];
     const float rinv = rsqrtf(tot / hc::NE + hc::EPS);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int i = t + j * 256;
-        xs[i] = v[j] * rinv * gs[i];
+    for (int j = 0; j < 2; ++j) {
+        const int idx = t + j * 256;
+        const float4 g = gs[idx];
+        const __half2 h0 = __float22half2_rn(make_float2(v[j].x * rinv * g.x, v[j].y * rinv * g.y));
+        const __half2 h1 = __float22half2_rn(make_float2(v[j].z * rinv * g.z, v[j].w * rinv * g.w));
+        uint2 pk;
+        __builtin_memcpy(&pk.x, &h0, 4);
+        __builtin_memcpy(&pk.y, &h1, 4);
+        xs[idx] = pk;
     }
 }
 
