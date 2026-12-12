@@ -71,7 +71,7 @@ textarea{flex:1;font:14.5px/1.5 var(--sans);resize:none;height:64px;padding:8px 
 </style></head><body>
 <header>
 <span class="brand"><img src="/favicon.svg" alt="" width="20" height="20"><b>scoria</b></span>
-<nav class="nav" aria-label="Views"><a href="/">Dashboard</a><a href="/chat" class="on">Chat</a></nav>
+<nav class="nav" aria-label="Views"><a href="/" class="on">Chat</a><a href="/dashboard">Dashboard</a></nav>
 <label>thinking <select id="effort"><option value="none">off</option><option value="low">low</option><option value="medium" selected>high</option><option value="xhigh">xhigh</option></select></label>
 <label>temp <input id="temp" type="number" step="0.1" min="0" value="0.7"></label>
 <label>max tokens <input id="max" type="number" step="256" min="16" value="4096"></label>

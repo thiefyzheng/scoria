@@ -611,7 +611,7 @@ tbody tr:last-child td{border-bottom:none}
 </style></head><body><div class="wrap">
 <header>
   <h1><img src="/favicon.svg" alt="" width="20" height="20">scoria <span class="dot">·</span> stats</h1>
-  <nav class="nav" aria-label="Views"><a href="/" class="on">Dashboard</a><a href="/chat">Chat</a></nav>
+  <nav class="nav" aria-label="Views"><a href="/">Chat</a><a href="/dashboard" class="on">Dashboard</a></nav>
   <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
   <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
   <div class="hdr-right">
@@ -1014,16 +1014,16 @@ class H(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "not found"})
                 return chat_ui.proxy_v1(self, BE, "GET", v1_path, query)
             path = raw_path.rstrip("/")
-            if path in ("", "/index.html"):
-                b = PAGE.encode()
+            if path in ("", "/index.html", "/chat"):
+                b = chat_ui.HTML.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(b)))
                 self.end_headers()
                 self.wfile.write(b)
-            elif path == "/chat":
-                b = chat_ui.HTML.encode()
+            elif path == "/dashboard":
+                b = PAGE.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")

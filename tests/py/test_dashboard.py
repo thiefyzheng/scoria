@@ -259,7 +259,7 @@ def test_http_stats_offline_backend(http):
 
 
 def test_http_page_and_404(http):
-    with urllib.request.urlopen(http + "/", timeout=10) as r:
+    with urllib.request.urlopen(http + "/dashboard", timeout=10) as r:
         page = r.read().decode()
     assert "renderSsd" in page and "prefix hit rate" in page and 'id="c-ssd"' in page
     with pytest.raises(urllib.error.HTTPError) as e:
@@ -277,10 +277,14 @@ def test_http_unload_proxies_backend_error(http):
 
 
 def test_http_chat_and_favicon(http):
+    with urllib.request.urlopen(http + "/", timeout=10) as r:
+        assert r.headers["Content-Type"].startswith("text/html")
+        root_chat = r.read().decode()
+    assert 'href="/"' in root_chat and 'href="/dashboard"' in root_chat and "/v1/chat/completions" in root_chat
     with urllib.request.urlopen(http + "/chat", timeout=10) as r:
         assert r.headers["Content-Type"].startswith("text/html")
         chat = r.read().decode()
-    assert 'href="/"' in chat and 'href="/chat"' in chat and "/v1/chat/completions" in chat
+    assert 'href="/"' in chat and 'href="/dashboard"' in chat and "/v1/chat/completions" in chat
     assert 'href="/favicon.svg"' in chat
     with urllib.request.urlopen(http + "/favicon.svg", timeout=10) as r:
         assert r.headers["Content-Type"] == "image/svg+xml"
