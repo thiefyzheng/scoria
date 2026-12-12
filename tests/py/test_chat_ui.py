@@ -46,10 +46,26 @@ def test_page_structure():
     assert "/v1/chat/completions" in p and "stream:true" in p
 
 
-def test_page_never_uses_innerhtml_for_model_output():
-    # model text (content / reasoning / tool args) must go through textContent; the only innerHTML is the clear
+def test_page_innerhtml_is_escaped_markdown_only():
+    # innerHTML is only used for clearing ('') or our XSS-escaped renderMd/escHtml output
     script = _script()
-    assert re.findall(r"innerHTML\s*=\s*([^;}]+)", script) == ["''"]
+    assigns = re.findall(r"innerHTML\s*=\s*([^;}]+)", script)
+    assert len(assigns) == 2
+    assert assigns[0] == "''"
+    assert "renderMd(" in assigns[1] and "escHtml(" in assigns[1]
+
+
+def test_render_md_formatting_and_xss_safety():
+    out = js(
+        "R = renderMd('# Title\\n\\n**bold** *em* `<b>x</b>` [ok](https://scoria.wzh.ng) [bad](javascript:alert(1))\\n\\n```py\\n<script>1</script>\\n```\\n\\n- one\\n- two');"
+    )
+    assert "<h1>Title</h1>" in out
+    assert "<strong>bold</strong>" in out and "<em>em</em>" in out
+    assert "<code>&lt;b&gt;x&lt;/b&gt;</code>" in out
+    assert '<a href="https://scoria.wzh.ng"' in out
+    assert 'href="javascript:' not in out
+    assert "<script>" not in out and "&lt;script&gt;1&lt;/script&gt;" in out
+    assert "<ul><li>one</li><li>two</li></ul>" in out
 
 
 def test_main_rejects_bad_args():

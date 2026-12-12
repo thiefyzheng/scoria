@@ -58,9 +58,24 @@ button:hover{border-color:#485161;color:#fff}
 button.primary{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
 button.primary:hover{background:#c93525;border-color:#c93525}
 #log{flex:1;overflow-y:auto;padding:22px 18px}
-.msg{max-width:860px;margin:0 auto 18px;white-space:pre-wrap;word-wrap:break-word}
-.user{background:var(--card);border:1px solid var(--bd);border-left:2px solid var(--red);padding:10px 14px}
-details{color:var(--muted);font:13px/1.5 var(--mono);border-left:1px solid var(--bd);padding-left:10px;margin-bottom:8px}
+.msg{max-width:860px;margin:0 auto 18px;word-wrap:break-word}
+.user{background:var(--card);border:1px solid var(--bd);border-left:2px solid var(--red);padding:10px 14px;white-space:pre-wrap}
+.md{line-height:1.65}
+.md p{margin:0 0 10px}.md p:last-child{margin-bottom:0}
+.md h1,.md h2,.md h3,.md h4{margin:14px 0 6px;color:#f3f6fa;line-height:1.3}
+.md h1{font-size:19px}.md h2{font-size:16.5px}.md h3{font-size:15px}
+.md ul,.md ol{margin:4px 0 10px;padding-left:22px}.md li{margin:2px 0}
+.md blockquote{margin:8px 0;padding:4px 12px;border-left:2px solid var(--red);color:var(--muted)}
+.md pre{background:#090b0e;border:1px solid var(--bd);padding:10px 12px;overflow-x:auto;margin:8px 0;font:12.5px/1.5 var(--mono);color:#d7dfe9}
+.md code{font:12.5px/1.4 var(--mono);background:var(--card);border:1px solid var(--bd);padding:1px 4px;color:#edf1f7}
+.md pre code{background:none;border:none;padding:0;font-size:inherit}
+.md hr{border:none;border-top:1px solid var(--bd);margin:12px 0}
+.md a{color:var(--txt);text-decoration:underline;text-decoration-color:var(--red);text-underline-offset:3px}
+.md table{border-collapse:collapse;margin:8px 0;font:13px/1.4 var(--mono);width:auto;max-width:100%;display:block;overflow-x:auto}
+.md th,.md td{border:1px solid var(--bd);padding:5px 9px;text-align:left}
+.md th{background:var(--card);color:#f3f6fa}
+.err{color:#f87171;font:13px/1.4 var(--mono);margin-top:6px}
+details{color:var(--muted);font:13px/1.5 var(--mono);border-left:1px solid var(--bd);padding-left:10px;margin-bottom:8px;white-space:pre-wrap}
 summary{cursor:pointer;color:var(--muted)}
 summary:hover{color:var(--txt)}
 .tool{font:12.5px/1.5 var(--mono);background:#090b0e;border:1px solid var(--bd);padding:8px 10px;margin-top:8px}
@@ -129,6 +144,49 @@ function statsLine(s,t0,tFirst,t1){
   return (u&&Number.isFinite(u.prompt_tokens)?u.prompt_tokens+' prompt tok ('+(cached||0)+' cached) · ':'')+
     'first token '+(((tFirst??t1)-t0)/1000).toFixed(2)+' s · '+n+' tok · '+(gen>0?(n/gen).toFixed(1):'–')+' tok/s'+
     (s.finish==='length'?' · truncated (max tokens)':'')+(s.finish==='tool_calls'?' · tool call':'')}
+function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function renderInline(s){
+  const codes=[];
+  s=escHtml(s).replace(/`([^`\n]+)`/g,(_,c)=>{codes.push(c);return '\x00C'+(codes.length-1)+'\x00'});
+  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/__([^_]+)__/g,'<strong>$1</strong>');
+  s=s.replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>');
+  return s.replace(/\x00C(\d+)\x00/g,(_,i)=>'<code>'+codes[+i]+'</code>')}
+function renderMd(src){
+  if(!src)return '';
+  const lines=String(src).replace(/\r\n?/g,'\n').split('\n');
+  let out=[],i=0;
+  while(i<lines.length){
+    const l=lines[i];
+    const fm=l.match(/^```([\w.+-]*)/);
+    if(fm){
+      const code=[];i++;
+      while(i<lines.length&&!/^```\s*$/.test(lines[i])){code.push(lines[i]);i++}
+      if(i<lines.length)i++;
+      out.push('<pre><code>'+escHtml(code.join('\n'))+'</code></pre>');continue}
+    if(/^\s*$/.test(l)){i++;continue}
+    if(/^\s*([-*_])\1\1+\s*$/.test(l)){out.push('<hr>');i++;continue}
+    const hm=l.match(/^(#{1,4})\s+(.+)$/);
+    if(hm){const n=hm[1].length;out.push('<h'+n+'>'+renderInline(hm[2])+'</h'+n+'>');i++;continue}
+    if(l.startsWith('>')){
+      const bq=[];while(i<lines.length&&lines[i].startsWith('>')){bq.push(lines[i].replace(/^>\s?/,''));i++}
+      out.push('<blockquote>'+bq.map(renderInline).join('<br>')+'</blockquote>');continue}
+    if(/^\s*[-*+]\s+/.test(l)){
+      const it=[];while(i<lines.length&&/^\s*[-*+]\s+/.test(lines[i])){it.push('<li>'+renderInline(lines[i].replace(/^\s*[-*+]\s+/,''))+'</li>');i++}
+      out.push('<ul>'+it.join('')+'</ul>');continue}
+    if(/^\s*\d+\.\s+/.test(l)){
+      const it=[];while(i<lines.length&&/^\s*\d+\.\s+/.test(lines[i])){it.push('<li>'+renderInline(lines[i].replace(/^\s*\d+\.\s+/,''))+'</li>');i++}
+      out.push('<ol>'+it.join('')+'</ol>');continue}
+    if(l.includes('|')&&i+1<lines.length&&/^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i+1])){
+      const row=r=>r.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>renderInline(c.trim()));
+      const hdr=row(l);i+=2;const body=[];
+      while(i<lines.length&&lines[i].includes('|')&&!/^\s*$/.test(lines[i])){body.push(row(lines[i]));i++}
+      out.push('<table><thead><tr>'+hdr.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+
+        body.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>');continue}
+    const p=[];
+    while(i<lines.length&&!/^\s*$/.test(lines[i])&&!/^(```|#{1,4}\s|>|\s*[-*+]\s|\s*\d+\.\s|\s*([-*_])\2\2+\s*$)/.test(lines[i])){p.push(lines[i]);i++}
+    out.push('<p>'+p.map(renderInline).join('<br>')+'</p>')}
+  return out.join('')}
 // ---- end pure stream helpers ----
 if(typeof document!=='undefined'){
 const log=document.getElementById('log'),inp=document.getElementById('in'),send=document.getElementById('send');
@@ -144,13 +202,13 @@ document.getElementById('f').onsubmit=async e=>{
   el('user').textContent=text;history.push({role:'user',content:text});
   const box=el('bot'),det=document.createElement('details'),sum=document.createElement('summary'),th=document.createElement('div'),
     out=document.createElement('div'),tools=document.createElement('div'),st=document.createElement('div');
-  sum.textContent='thinking…';det.append(sum,th);st.className='stats';box.append(det,out,tools,st);det.style.display='none';
+  sum.textContent='thinking…';det.append(sum,th);out.className='md';st.className='stats';box.append(det,out,tools,st);det.style.display='none';
   busy=true;send.textContent='Stop';ctl=new AbortController();
   const s=newState();let t0=performance.now(),tFirst=null,nTools=0;
   const render=()=>{
     if(gen!==chatGen)return;
     if(s.reasoning){det.style.display='';th.textContent=s.reasoning}
-    out.textContent=s.content+(s.error?(s.content?'\n':'')+'[error: '+s.error+']':'');
+    out.innerHTML=renderMd(s.content)+(s.error?'<div class="err">[error: '+escHtml(s.error)+']</div>':'');
     const tc=toolCalls(s);
     while(nTools<tc.length){const d=document.createElement('div');d.className='tool';tools.appendChild(d);nTools++}
     tc.forEach((t,i)=>{const d=tools.children[i];d.textContent='';const b=document.createElement('b');b.textContent='tool call ';
