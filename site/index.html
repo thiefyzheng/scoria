@@ -40,7 +40,9 @@ h1{margin:0 0 12px;font:600 24px/1.3 var(--sans);letter-spacing:-.015em;color:#f
 .intro strong{color:var(--ink);font-weight:600}
 
 .nfo-frame{border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);background:#0a0c0f;padding:14px 12px;margin:22px 0;overflow-x:auto}
-.nfo-art{margin:0;font:8.6px/1.12 var(--mono);color:#c7d0dc;white-space:pre}
+.nfo-row{display:flex;align-items:center;justify-content:space-between;gap:18px}
+.nfo-art{margin:0;font:8.2px/1.12 var(--mono);color:#c7d0dc;white-space:pre}
+.nfo-logo{margin:0;font:8.2px/1.12 var(--mono);color:#d9533f;white-space:pre;flex-shrink:0}
 .nfo-meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;padding-top:8px;border-top:1px dashed var(--rule);font:12px/1.4 var(--mono);color:var(--dim)}
 .nfo-meta .fin{color:var(--red)}
 
@@ -83,7 +85,8 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
 
 @media(max-width:720px){
   .specs{grid-template-columns:1fr}
-  .nfo-art{font-size:6.2px}
+  .nfo-art,.nfo-logo{font-size:6.0px}
+  .nfo-logo{display:none}
 }
 @media(max-width:480px){
   .nfo-art{font-size:4.8px}
@@ -112,7 +115,8 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     </p>
 
     <div class="nfo-frame">
-      <pre class="nfo-art">⠀⠀⠀⠀⡸⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⣉⠩⢉⠖⠒⠒⠒⠲⠒⠖⠲⠤⠤⠤⠤⠔⠒⠒⢊⠉⡉⠉⠉⣉⠋⠍⡩⠉⡙⠩⢉⠙⡉⠍⢋⠩⢉⠍⠉⡉⠩⠙⠒⡒⢒⠤⠤⠤⠤⠒⠒⠒⠖⠒⠒⠒⠒⡒⣉⢉⡉⢉⠉⡉⢉⠉⠉⡉⠉⠉⠉⠉⠉⠉⠉⠱⣄⠀⠀⠀⠀⠀⠀
+      <div class="nfo-row">
+        <pre class="nfo-art">⠀⠀⠀⠀⡸⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⣉⠩⢉⠖⠒⠒⠒⠲⠒⠖⠲⠤⠤⠤⠤⠔⠒⠒⢊⠉⡉⠉⠉⣉⠋⠍⡩⠉⡙⠩⢉⠙⡉⠍⢋⠩⢉⠍⠉⡉⠩⠙⠒⡒⢒⠤⠤⠤⠤⠒⠒⠒⠖⠒⠒⠒⠒⡒⣉⢉⡉⢉⠉⡉⢉⠉⠉⡉⠉⠉⠉⠉⠉⠉⠉⠱⣄⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⣇⣡⣐⣈⡰⣀⣡⢒⣈⣄⣂⡡⢂⡱⣈⠆⠢⠁⠆⠢⠄⠡⢂⠄⠢⣁⠊⢅⠒⡒⢒⠒⣂⠒⡰⠐⢢⠐⠌⡂⠅⢂⠐⠀⡁⠐⠠⠋⡝⢳⡛⠿⠻⠏⠯⡑⠊⠄⠀⠀⠀⠀⠀⠡⠈⠔⡈⢆⡘⠤⣉⠖⡱⢒⢂⠒⣂⠒⠄⢣⠐⡄⢢⠐⡁⠆⡐⠢⠌⠰⠀⢅⠊⡔⢡⠈⡄⢁⠠⠙⣦⡀⠀⠀⠀⠀
 ⠀⠀⠀⠀⡗⣢⢕⢪⡱⡱⣊⡜⡲⣌⠶⠉⢃⠤⠄⠒⠒⠒⠒⠒⠲⣤⠄⡌⣁⠐⠌⣢⠑⡌⢢⠑⢢⠑⠤⣉⠢⡘⠤⢑⠨⠀⠌⠐⡀⠁⢂⡁⠤⠔⠒⠒⠒⠒⠒⠲⡤⢀⠄⡀⠀⠀⠀⢀⠈⠄⣁⠢⠘⣄⠣⠜⡡⠎⡄⢓⠠⡘⢌⠢⠑⢈⡠⠤⠐⠒⠒⠒⠐⠒⢢⡄⠠⢈⠀⠣⢐⠂⡐⠀⠈⠽⣄⠀⠀⠀
 ⠶⢖⡒⠚⡵⣡⢎⢣⢖⡱⡱⠎⠑⠀⠐⠫⠔⣀⠂⡄⠀⠀⠀⠀⠀⠈⢆⠰⠀⠈⠐⢀⠙⢔⡣⢌⢡⣍⡴⣠⠥⠒⠌⡀⠄⠂⠈⢀⠀⠚⠡⠒⡄⢂⠀⠀⠀⠀⠀⠀⠘⢄⠂⠀⠁⠂⠄⠀⠀⠀⠀⠈⠱⠤⣥⢩⢤⡡⢌⠢⢡⠓⠈⠀⠚⠡⢄⡠⠀⠀⠀⠀⠀⠀⠀⠘⡠⠀⠈⠀⠠⠈⠠⢀⠀⠈⠒⡳⡀⠀
@@ -137,6 +141,22 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
 ⠀⠀⠀⢸⠄⢀⠀⡸⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠘⡄⡜⡇⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⡇⡇⠓⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀</pre>
+        <pre class="nfo-logo" aria-hidden="true">⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣰⣶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣰⣿⣿⣿⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣰⣿⣿⣿⣿⠋⢠⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⣠⣴⣿⣿⣿⣿⠃⣠⣿⣿⣧⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠴⢾⣿⣿⣿⡟⣩⣥⣤⣭⡍⣩⣿⣧⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⢀⣤⣾⣿⣿⣿⡟⣰⣿⡿⠿⠟⢰⣿⣿⣿⣧⡀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⢀⣼⣿⣿⠏⣴⣿⣿⡶⢠⣶⣶⣶⠆⣼⣿⣷⡀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⢀⣾⣿⣿⣏⠘⠛⠛⠛⠁⢛⣿⣿⠏⢼⣿⣿⣿⣷⡀⠀⠀⠀⠀
+⠀⠀⠀⢀⣾⣿⣿⣿⡟⠁⠀⢀⣶⣶⣿⣿⠏⠀⠈⢻⣿⣿⣿⣷⡀⠀⠀⠀
+⠀⠀⢀⣾⣿⣿⣿⣿⣷⣶⣆⣈⣉⣉⣉⣁⣶⣶⣶⣾⣿⣿⣿⣿⣷⡄⠀⠀
+⠀⢠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡄⠀
+⠀⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠛⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀</pre>
+      </div>
       <div class="nfo-meta">
         <span>AMD RADEON RX 7900 XTX &middot; NAVI 31 &middot; 96 CU &middot; 24 GiB GDDR6</span>
         <span><span class="fin">///</span> <a href="https://github.com/thiefyzheng/scoria/blob/main/scoria.nfo">scoria.nfo</a></span>
