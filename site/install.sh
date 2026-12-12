@@ -65,7 +65,7 @@ echo "==> Installing Python dependencies"
 
 echo ""
 echo "==> Running scoria hardware setup wizard"
-if [ -r /dev/tty ]; then
+if (exec </dev/tty) 2>/dev/null; then
     .venv/bin/python tools/serve.py --setup "$@" < /dev/tty
 else
     .venv/bin/python tools/serve.py --setup --dry-run
