@@ -1055,8 +1055,7 @@ void Model::enqueue(int parity) {
             if (!skip("qkvi")) gemv(w->qkvi, mixed_, q);
             mark("qsa qkvi gemv");
             if (!skip("qsaattn")) {
-            qsa::prep<<<qsa::NH + 2 * qsa::NKV, 256, 0, st_>>>(q, k, v, w->qp, w->qc, pos_d_, qf_, qgate_, 0, nullptr, rope_delta_d_);
-            qsa::prep_index<<<qsa::IH + 1, qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pos_d_, iq_, 0, nullptr, rope_delta_d_);
+            qsa::prep_all<<<qsa::NH + 2 * qsa::NKV + qsa::IH + 1, 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pos_d_, qf_, qgate_, iq_, 0, nullptr, rope_delta_d_);
             mark("qsa prep+prep_index");
             qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_);
             mark("qsa index_scores");
@@ -1385,8 +1384,7 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             float *q = TMP(0), *k = q + 8192, *v = k + 512, *ix = v + 512;
             const int* pp = B.pos;
             const int ss = opt_.max_ctx / qsa::GS + 1;
-            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, M), 256, 0, st_>>>(q, k, v, w->qp, w->qc, pp, qf_, qgate_, TS, nullptr, rope_delta_d_);
-            qsa::prep_index<<<dim3(qsa::IH + 1, M), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, pp, iq_, TS, nullptr, rope_delta_d_);
+            qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, M), 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pp, qf_, qgate_, iq_, TS, nullptr, rope_delta_d_);
             mark("qsa prep");
             if (!skip("qsascore")) qsa::index_scores<<<dim3(score_blocks, M), 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss);
             mark("qsa score");
@@ -1921,10 +1919,8 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             float* qgate = p->xn + (size_t)n * qsa::NH * qsa::HD;
             float* att = p->tmp2;
 
-            qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256, 0, st_>>>(q, k, v, w->qp, w->qc, p->pos, qf, qgate, TS,
-                                                                        use_pos3 ? p->pos3 : nullptr, rope_delta_d_);
-            qsa::prep_index<<<dim3(qsa::IH + 1, n), qsa::ID, 0, st_>>>(ix, w->qp, w->qc, p->pos, p->iq, TS,
-                                                                       use_pos3 ? p->pos3 : nullptr, rope_delta_d_);
+            qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, n), 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, p->pos, qf, qgate, p->iq, TS,
+                                                                                          use_pos3 ? p->pos3 : nullptr, rope_delta_d_);
             mark("pf qsa prep");
 
             const int max_ng = (pos0 + n) / qsa::GS;
@@ -2175,8 +2171,7 @@ void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
     float* ix = v + 512;
     float* qf = p->xn;
     float* qgate = p->xn + (size_t)n * qsa::NH * qsa::HD;
-    qsa::prep<<<dim3(qsa::NH + 2 * qsa::NKV, n), 256, 0, st_>>>(q, k, v, mtp_->qp, mtp_->qc, p->pos, qf, qgate, TS);
-    qsa::prep_index<<<dim3(qsa::IH + 1, n), qsa::ID, 0, st_>>>(ix, mtp_->qp, mtp_->qc, p->pos, p->iq, TS);
+    qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, n), 256, 0, st_>>>(q, k, v, ix, mtp_->qp, mtp_->qc, p->pos, qf, qgate, p->iq, TS);
 }
 
 }  // namespace scoria

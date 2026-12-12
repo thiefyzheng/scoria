@@ -271,7 +271,73 @@ def test_http_unload_proxies_backend_error(http):
     req = urllib.request.Request(http + "/api/unload", data=b"", method="POST")
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(req, timeout=10)
-    assert e.value.code == 502 and "error" in json.load(e.value)
+    body = json.load(e.value)
+    assert e.value.code == 502 and "error" in body
+    assert "<urlopen error" not in body["error"]
+
+
+# --------------------------------------------------------------------------- error sanitization & busy-phase cache bypass
+def test_cache_stats_sanitizes_errors_and_unloaded(monkeypatch):
+    monkeypatch.setitem(D._cache_last, "data", None)
+
+    def raise_refused(url, timeout=3):
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(D, "_get_json", raise_refused)
+    c = D.cache_stats()
+    assert c["available"] is False
+    assert "<urlopen error" not in c["error"] and "connection refused" in c["error"]
+
+    def raise_timeout(url, timeout=3):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(D, "_get_json", raise_timeout)
+    c = D.cache_stats()
+    assert c["available"] is False and "timed out" in c["error"]
+
+    monkeypatch.setattr(D, "_get_json", lambda url, timeout=3: {"loaded": False, "detail": "raw"})
+    c = D.cache_stats()
+    assert c["available"] is False and "unloaded" in c["error"] and "{'loaded'" not in c["error"]
+
+    monkeypatch.setattr(D, "_get_json", lambda url, timeout=3: {"unexpected": 42})
+    c = D.cache_stats()
+    assert c["available"] is False and "unexpected" not in c["error"]
+
+
+@pytest.mark.parametrize("phase", ["prefilling", "decoding", "vision", "loading"])
+def test_cache_stats_skips_endpoint_when_server_busy(monkeypatch, phase):
+    monkeypatch.setitem(D._cache_last, "data", None)
+    calls = []
+
+    def fake_get(url, timeout=3):
+        calls.append(url)
+        return {"entries": 3, "used_mb": 1024.0, "budget_mb": 4096.0, "hits": 5, "reused_tokens": 5000, "ttl_s": 600}
+
+    monkeypatch.setattr(D, "_get_json", fake_get)
+
+    # Without prior snapshot: returns clean busy note without hitting /cache
+    c = D.cache_stats({"online": True, "loaded": True, "phase": phase})
+    assert calls == []
+    assert c["available"] is False and c["busy"] is True and phase in c["error"]
+
+    # Populate last snapshot while idle
+    idle_c = D.cache_stats({"online": True, "loaded": True, "phase": "idle"})
+    assert len(calls) == 1 and idle_c["available"] is True and idle_c["entries"] == 3
+
+    # During busy phase: returns last snapshot marked stale, without hitting /cache again
+    busy_c = D.cache_stats({"online": True, "loaded": True, "phase": phase})
+    assert len(calls) == 1
+    assert busy_c["available"] is True and busy_c["stale"] is True
+    assert busy_c["entries"] == 3 and phase in busy_c["note"]
+
+
+def test_cache_stats_clears_snapshot_when_unloaded(monkeypatch):
+    monkeypatch.setitem(D._cache_last, "data", {"available": True, "entries": 2})
+    calls = []
+    monkeypatch.setattr(D, "_get_json", lambda url, timeout=3: calls.append(url))
+    c = D.cache_stats({"online": True, "loaded": False, "phase": "unloaded"})
+    assert calls == [] and c["available"] is False and "unloaded" in c["error"]
+    assert D._cache_last["data"] is None
 
 
 # --------------------------------------------------------------------------- regressions
@@ -309,4 +375,29 @@ def test_gpu_rocm_picks_largest_vram_and_handles_empty(monkeypatch):
 def test_page_escapes_html_and_guards_render_speed():
     assert "const esc=" in D.PAGE
     assert "Number.isFinite(p.t)" in D.PAGE
+
+
+def test_page_p0_and_p1_polish_markers():
+    p = D.PAGE
+    # 1. Donut SVG sizing & compact formatter
+    assert "svg.donut-svg{width:180px;height:180px;flex-shrink:0}" in p
+    assert 'class="donut-svg"' in p
+    assert "const fmtCompact=" in p
+    # 2. 6-card responsive KPI grid
+    assert ".kpis{grid-template-columns:repeat(6,minmax(0,1fr))" in p
+    # 4. VRAM button classes, no alert(), no hardcoded ~14s, inline error banner
+    assert "alert(" not in p
+    assert "~14s" not in p
+    assert 'id="banner"' in p and ".btn:disabled{cursor:not-allowed;opacity:.55}" in p
+    assert "vramBtnState" in p
+    # 5. 1-point timeline guard & histogram bar width cap
+    assert "if(span>0)" in p and "fmtAxisTime" in p
+    assert "Math.min(bw-4,60)" in p
+    # 6. Tooltips, idle display, LED pulse, visibility/pause toggle, table polish
+    assert "<title>" in p
+    assert "idle_unload_s" in p and "boxShadow" in p and "led.pulse" in p
+    assert "visibilitychange" in p and "document.hidden" in p and 'id="btn-pause"' in p
+    assert "tbody tr:hover" in p and ".tag.tool_calls" in p and ".tag.error" in p
+    assert "overflow-wrap:anywhere" in p
+    assert "r.prefill_ms!=null?f0(r.prefill_ms)+' ms':'—'" in p
 

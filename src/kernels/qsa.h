@@ -131,6 +131,27 @@ __device__ __forceinline__ float norm_rope(float x, const float* w, int pos, con
     return norm_rope3(x, w, pos, pos, pos, inv_freq, buf, red);
 }
 
+// rmsnorm (x * (1+w)) over ID=128 dims inside a 256-thread block, then 3D interleaved mRoPE on first 64 dims.
+// All 256 threads must participate (t >= ID contribute 0.f to block_sum and hit __syncthreads).
+__device__ __forceinline__ float norm_rope3_128(float x, const float* w, int pt, int ph, int pw, const float* inv_freq,
+                                                float* buf, float* red) {
+    const int t = threadIdx.x;
+    const float ss = block_sum(t < ID ? x * x : 0.f, red);
+    float y = (t < ID) ? (x * rsqrtf(ss / ID + 1e-6f) * (1.f + w[t])) : 0.f;
+    if (t < ID) buf[t] = y;
+    __syncthreads();
+    if (t < ROT) {
+        const int j = t & 31;
+        const int rp = (j % 3 == 1) ? ph : ((j % 3 == 2 && j < 30) ? pw : pt);
+        const float ang = (float)rp * inv_freq[j];
+        float s, c;
+        sincosf(ang, &s, &c);
+        const float other = (t < 32) ? -buf[t + 32] : buf[t - 32];
+        y = y * c + other * s;
+    }
+    return y;
+}
+
 // grid 20, block 256: blocks 0-15 q heads (norm + rope; gate copied), 16-17 k heads (-> K cache), 18-19 v heads.
 __global__ void __launch_bounds__(256) prep(const float* __restrict__ qp, const float* __restrict__ kp,
                                             const float* __restrict__ vp, Params P, Cache C, const int* __restrict__ pos_p,
@@ -214,6 +235,93 @@ __global__ void __launch_bounds__(128) prep_index(const float* __restrict__ ip, 
             const int pw = (pos3_p && j >= GS - 1) ? pos3_p[(j - (GS - 1)) * 3 + 2] : (g0 + delta);
             const float yv = norm_rope3(m, P.ik_norm, pt, ph, pw, P.inv_freq, buf, red);
             C.Ik[(size_t)(pos >> 2) * ID + t] = __float2half(yv);
+        }
+    }
+}
+
+// Fused prep + prep_index: grid (NH + 2*NKV + IH + 1, M) = (25, M), block 256.
+//   blocks 0..15:  q heads (norm + rope; gate copied)
+//   blocks 16..17: k heads (-> K cache)
+//   blocks 18..19: v heads (-> V cache)
+//   blocks 20..23: indexer q heads (dim ID=128)
+//   block  24:     indexer key (y == 0 loops over all M tokens: tail append, compress on group completion)
+__global__ void __launch_bounds__(256) prep_all(const float* __restrict__ qp, const float* __restrict__ kp,
+                                                const float* __restrict__ vp, const float* __restrict__ ip,
+                                                Params P, Cache C, const int* __restrict__ pos_p,
+                                                float* __restrict__ qf, float* __restrict__ gate,
+                                                float* __restrict__ iq, int xs = 0,
+                                                const int* __restrict__ pos3_p = nullptr,
+                                                const int* __restrict__ rope_delta_p = nullptr) {
+    __shared__ float buf[HD], red[8];
+    const int b = blockIdx.x, t = threadIdx.x, y = blockIdx.y;
+    const int delta = rope_delta_p ? *rope_delta_p : 0;
+    if (b < NH) {
+        const int pos = pos_p[y];
+        const int pt = pos3_p ? pos3_p[y * 3 + 0] : (pos + delta);
+        const int ph = pos3_p ? pos3_p[y * 3 + 1] : (pos + delta);
+        const int pw = pos3_p ? pos3_p[y * 3 + 2] : (pos + delta);
+        const float* qpy = qp + (size_t)y * xs;
+        const float yv = norm_rope3(qpy[b * 2 * HD + t], P.q_norm, pt, ph, pw, P.inv_freq, buf, red);
+        qf[(size_t)y * NH * HD + b * HD + t] = yv;
+        gate[(size_t)y * NH * HD + b * HD + t] = qpy[b * 2 * HD + HD + t];
+        return;
+    }
+    if (b < NH + 2 * NKV) {
+        const int pos_first = pos_p[0];
+        const int pos_last  = pos_p[gridDim.y - 1];
+        const int pos = pos_p[y];
+        const int g = pos >> 2;
+        const bool streaming = (C.H_K != nullptr || C.H_K8 != nullptr);
+        const bool write_alloc = streaming && ((int)gridDim.y >= GS) && (pos_last - pos_first == (int)gridDim.y - 1) &&
+                                 (g * GS >= pos_first) && (g * GS + GS - 1 <= pos_last) &&
+                                 (((pos_last >> 2) - (pos_first >> 2)) <= C.cache_mask);
+        const int slot = g & C.cache_mask;
+        if (b < NH + NKV) {
+            const int pt = pos3_p ? pos3_p[y * 3 + 0] : (pos + delta);
+            const int ph = pos3_p ? pos3_p[y * 3 + 1] : (pos + delta);
+            const int pw = pos3_p ? pos3_p[y * 3 + 2] : (pos + delta);
+            const int h = b - NH;
+            const float yv = norm_rope3(kp[(size_t)y * xs + h * HD + t], P.k_norm, pt, ph, pw, P.inv_freq, buf, red);
+            const size_t crow = (size_t)(slot * GS + (pos & (GS - 1))) * NKV + h;
+            store_kv(C, true, (size_t)pos * NKV + h, yv, red, write_alloc, crow);
+        } else {
+            const int h = b - NH - NKV;
+            const size_t crow = (size_t)(slot * GS + (pos & (GS - 1))) * NKV + h;
+            store_kv(C, false, (size_t)pos * NKV + h, vp[(size_t)y * xs + h * HD + t], red, write_alloc, crow);
+            if (write_alloc && h == NKV - 1 && (pos & (GS - 1)) == GS - 1 && t == 0) C.tag[slot] = g;
+        }
+        return;
+    }
+    const int ib = b - (NH + 2 * NKV);
+    if (ib < IH) {
+        const int pos = pos_p[y];
+        const int pt = pos3_p ? pos3_p[y * 3 + 0] : (pos + delta);
+        const int ph = pos3_p ? pos3_p[y * 3 + 1] : (pos + delta);
+        const int pw = pos3_p ? pos3_p[y * 3 + 2] : (pos + delta);
+        const float raw = (t < ID) ? ip[(size_t)y * xs + ib * ID + t] : 0.f;
+        const float yv = norm_rope3_128(raw, P.iq_norm, pt, ph, pw, P.inv_freq, buf, red);
+        if (t < ID) iq[(size_t)y * IH * ID + ib * ID + t] = yv;
+        return;
+    }
+    if (y) return;
+    for (int j = 0; j < (int)gridDim.y; ++j) {
+        const int pos = pos_p[j];
+        const float raw = (t < ID) ? ip[(size_t)j * xs + IH * ID + t] : 0.f;
+        const int slot = pos & (GS - 1);
+        if (t < ID) C.tail[slot * ID + t] = raw;
+        if (slot == GS - 1) {  // group complete: compress
+            float m = 0.f;
+            if (t < ID) {
+#pragma unroll
+                for (int i = 0; i < GS - 1; ++i) m += C.tail[i * ID + t];
+                m = (m + raw) * (1.f / GS);
+            }
+            const int g0 = pos - (GS - 1);
+            const int pt = (pos3_p && j >= GS - 1) ? pos3_p[(j - (GS - 1)) * 3 + 0] : (g0 + delta);
+            const int ph = (pos3_p && j >= GS - 1) ? pos3_p[(j - (GS - 1)) * 3 + 1] : (g0 + delta);
+            const int pw = (pos3_p && j >= GS - 1) ? pos3_p[(j - (GS - 1)) * 3 + 2] : (g0 + delta);
+            const float yv = norm_rope3_128(m, P.ik_norm, pt, ph, pw, P.inv_freq, buf, red);
+            if (t < ID) C.Ik[(size_t)(pos >> 2) * ID + t] = __float2half(yv);
         }
     }
 }
@@ -516,7 +624,9 @@ __global__ void __launch_bounds__(256) cache_fetch_pf(Cache C, const int* __rest
                 else claimed = (atomicCAS(&C.tag[slot], cur, -2) == cur) ? 1 : 0;
             }
             __syncthreads();
-            if (!claimed) continue;
+            const int c = claimed;
+            __syncthreads();
+            if (!c) continue;
             const size_t src_r0 = (size_t)g * GS * NKV;
             const size_t dst_r0 = (size_t)slot * GS * NKV;
             if (C.H_K) {

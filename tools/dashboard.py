@@ -14,7 +14,7 @@ live cards still; no rocm-smi -> sysfs fallback. Importable without side effects
 usage: dashboard.py [--port 8095] [--host 127.0.0.1] [--backend http://127.0.0.1:8090] [--log FILE]
                     [--cache-dir DIR]
 """
-import argparse, glob, json, os, re, shutil, subprocess, threading, time, urllib.request
+import argparse, errno, glob, json, os, re, shutil, socket, subprocess, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -320,19 +320,73 @@ def ssd_stats():
         return _ssd_cache["data"]
 
 
-def cache_stats():
+BUSY_PHASES = ("prefilling", "decoding", "vision", "loading")
+_cache_lock = threading.Lock()
+_cache_last = {"data": None}
+
+
+def _clean_backend_error(e):
+    """Map raw urllib/socket/HTTP errors to concise user-facing messages."""
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+            if isinstance(body, dict) and isinstance(body.get("error"), str) and body["error"].strip():
+                return body["error"].strip()
+        except Exception:
+            pass
+        return "server error (HTTP %d)" % e.code
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+        return "engine busy (request timed out)"
+    if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED or \
+            "connection refused" in str(reason).lower():
+        return "server offline (connection refused)"
+    if isinstance(reason, (ConnectionResetError, BrokenPipeError)) or \
+            "connection reset" in str(reason).lower() or "remote end closed" in str(reason).lower():
+        return "connection closed by server"
+    if isinstance(reason, socket.gaierror):
+        return "server host unreachable"
+    if isinstance(e, urllib.error.URLError):
+        return "server unreachable"
+    return "backend request failed"
+
+
+def cache_stats(srv=None):
+    if srv is not None:
+        if not srv.get("online"):
+            return {"available": False, "error": "server offline"}
+        phase = srv.get("phase")
+        if phase in BUSY_PHASES:
+            with _cache_lock:
+                prev = _cache_last["data"]
+            if prev is not None:
+                snap = dict(prev)
+                snap["stale"] = True
+                snap["note"] = "cached during %s" % phase
+                return snap
+            return {"available": False, "busy": True, "error": "engine busy (%s)" % phase}
+        if phase == "unloaded" or srv.get("loaded") is False:
+            with _cache_lock:
+                _cache_last["data"] = None
+            return {"available": False, "error": "model unloaded (VRAM free)"}
     try:
         c = _get_json(BE + "/cache", timeout=2.5)
         if isinstance(c, dict) and "entries" in c:
             c = cache_utilization(c)
             c["available"] = True
+            with _cache_lock:
+                _cache_last["data"] = dict(c)
             return c
-        return {"available": False, "error": str(c)}
+        if isinstance(c, dict):
+            if c.get("loaded") is False or c.get("phase") == "unloaded" or c.get("status") == "unloaded":
+                with _cache_lock:
+                    _cache_last["data"] = None
+                return {"available": False, "error": "model unloaded (VRAM free)"}
+            if isinstance(c.get("error"), str) and c["error"].strip():
+                return {"available": False, "error": c["error"].strip()}
+        return {"available": False, "error": "cache stats unavailable"}
     except Exception as e:
-        msg = str(e)
-        if "timed out" in msg:
-            msg = "engine busy (a generation is in progress)"
-        return {"available": False, "error": msg}
+        return {"available": False, "error": _clean_backend_error(e)}
 
 
 _srv_lock = threading.Lock()
@@ -479,11 +533,29 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16p
 h1{font-size:20px;margin:0;font-weight:650}
 h1 .dot{color:var(--acc)}
 .status{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mute)}
-.led{width:9px;height:9px;border-radius:50%;background:var(--bad)}
-.led.on{background:var(--green);box-shadow:0 0 8px var(--green)}
-#updated{color:var(--mute);font-size:12px;margin-left:auto}
+.led{width:9px;height:9px;border-radius:50%;background:var(--bad);transition:background .2s,box-shadow .2s}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.55;transform:scale(1.18)}}
+.led.pulse{animation:pulse 1.4s ease-in-out infinite}
+.hdr-right{display:flex;align-items:center;gap:10px;margin-left:auto}
+#updated{color:var(--mute);font-size:12px}
+#updated.stale{color:var(--warn);font-weight:560}
+.btn{background:#1c2536;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;transition:background .15s,border-color .15s,opacity .15s}
+.btn:hover:not(:disabled){background:#243147;border-color:var(--mute)}
+.btn:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.btn:disabled{cursor:not-allowed;opacity:.55}
+.btn.warn{border-color:var(--warn)}
+.btn.warn:hover:not(:disabled){background:#2a2318;border-color:var(--warn)}
+.btn.ok{border-color:var(--green)}
+.btn.ok:hover:not(:disabled){background:#162920;border-color:var(--green)}
+.btn.sm{padding:4px 9px;font-size:12px}
+.btn.full{width:100%;padding:7px 12px}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#2b1518;border:1px solid #6e2b30;color:#ffb4b0;border-radius:10px;padding:9px 14px;margin-bottom:14px;font-size:13px}
+.banner-x{background:none;border:none;color:inherit;font-size:18px;line-height:1;cursor:pointer;padding:0 4px;opacity:.8}
+.banner-x:hover{opacity:1}
 .grid{display:grid;gap:14px}
-.kpis{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:14px}
+.kpis{grid-template-columns:repeat(6,minmax(0,1fr));margin-bottom:14px}
+@media(max-width:960px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:560px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .cards{grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-bottom:14px}
 .charts{grid-template-columns:1fr 1fr}
 @media(max-width:840px){.charts{grid-template-columns:1fr}}
@@ -501,7 +573,9 @@ h1 .dot{color:var(--acc)}
 .bar>i{display:block;height:100%;border-radius:4px}
 .big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}
 .sub{color:var(--muted);font-size:12px}
+.path{overflow-wrap:anywhere;word-break:break-word}
 svg{display:block;width:100%;height:auto}
+svg.donut-svg{width:180px;height:180px;flex-shrink:0}
 .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--muted)}
 .legend span{display:inline-flex;align-items:center;gap:6px}
 .sw{width:11px;height:11px;border-radius:3px;display:inline-block}
@@ -509,18 +583,25 @@ table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:
 th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--mute);font-weight:600;text-transform:uppercase;font-size:10.5px;letter-spacing:.5px}
 td:first-child,th:first-child{text-align:left}
+tbody tr:hover{background:rgba(255,255,255,.03)}
 tbody tr:last-child td{border-bottom:none}
 .tag{padding:1px 8px;border-radius:20px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
 .tag.stop{color:var(--green);border-color:#1d4432}
 .tag.length{color:var(--warn);border-color:#4d3820}
+.tag.tool_calls{color:var(--blue);border-color:#1e3a5f}
+.tag.error{color:var(--bad);border-color:#5c2424}
 .foot{color:var(--muted);font-size:11.5px;margin-top:22px;text-align:center}
 </style></head><body><div class="wrap">
 <header>
   <h1>scoria <span class="dot">·</span> stats</h1>
   <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
-  <button id="btn-vram" onclick="toggleModel()" style="display:none;background:#1c2536;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer"></button>
-  <span id="updated"></span>
+  <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
+  <div class="hdr-right">
+    <span id="updated"></span>
+    <button id="btn-pause" type="button" class="btn sm" onclick="togglePause()" aria-pressed="false">Pause</button>
+  </div>
 </header>
+<div id="banner" class="banner" role="alert" style="display:none"><span id="banner-msg"></span><button type="button" class="banner-x" onclick="hideBanner()" aria-label="Dismiss">&times;</button></div>
 
 <div class="grid kpis" id="kpis"></div>
 
@@ -535,7 +616,7 @@ tbody tr:last-child td{border-bottom:none}
   <div class="card"><h2>Decode speed &amp; cache reuse — last 150 requests</h2><div id="ch-speed"></div>
     <div class="legend"><span><i class="sw" style="background:#f2a33c"></i>tok/s (left)</span>
     <span><i class="sw" style="background:var(--blue)"></i>prefix reused % (right)</span></div></div>
-  <div class="card"><h2>Decode speed distribution</h2><div id="ch-hist"></div><div class="sub" id="hist-note"></div></div>
+  <div class="card"><h2>Decode speed distribution</h2><div id="ch-hist"></div><div class="sub" id="hist-note" style="margin-top:8px"></div></div>
 </div>
 
 <div class="grid charts" style="margin-bottom:14px">
@@ -544,44 +625,91 @@ tbody tr:last-child td{border-bottom:none}
 </div>
 
 <div class="card"><h2>Recent requests</h2><div style="overflow-x:auto"><table id="tbl"></table></div></div>
-<div class="foot">auto-refresh 2 s · <span id="src"></span></div>
+<div class="foot path">auto-refresh 2 s · <span id="src"></span></div>
 </div>
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>n==null?'—':Number(n).toLocaleString('en-US',{maximumFractionDigits:0});
+const fmtCompact=n=>{if(n==null)return '—';const v=Number(n),a=Math.abs(v);
+  if(a>=1e9)return (v/1e9).toFixed(1).replace(/\.0$/,'')+'B';
+  if(a>=1e6)return (v/1e6).toFixed(1).replace(/\.0$/,'')+'M';
+  if(a>=1e3)return (v/1e3).toFixed(1).replace(/\.0$/,'')+'k';
+  return fmt(v);};
 const f1=n=>n==null?'—':Number(n).toFixed(1);
 const f0=n=>n==null?'—':Math.round(Number(n)).toString();
 const pctv=n=>n==null?'—':Math.round(n*100)+'%';
-const hhmm=t=>{const d=new Date(t*1000);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
+const fmtDur=s=>{if(s==null)return '—';const n=Math.max(0,Math.round(Number(s)));
+  if(n<60)return n+'s';if(n<3600)return Math.floor(n/60)+'m '+(n%60)+'s';
+  return Math.floor(n/3600)+'h '+Math.floor((n%3600)/60)+'m';};
+const fmtAxisTime=(t,span)=>{const d=new Date(t*1000),p=x=>String(x).padStart(2,'0');
+  if(span>86400)return (d.getMonth()+1)+'/'+d.getDate()+' '+p(d.getHours())+':'+p(d.getMinutes());
+  if(span<600)return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+  return p(d.getHours())+':'+p(d.getMinutes());};
 const clock=t=>t?new Date(t*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
 const AMBER='#f2a33c',BLUE='#4aa3ff',GREEN='#3fb950',PURPLE='#b085f5',ORANGE='#f0883e',GRID='#243044',MUTE='#8b98ab';
+const ACTIVE_PHASES=new Set(['prefilling','decoding','vision']);
 
-let _busy=false,_switching=false,_lastSrv=null;
+let _busy=false,_switching=false,_paused=false,_lastSrv=null;
+
+function showBanner(msg){$('#banner-msg').textContent=msg;$('#banner').style.display='flex';}
+function hideBanner(){$('#banner').style.display='none';$('#banner-msg').textContent='';}
+
+function togglePause(){
+  _paused=!_paused;
+  const b=$('#btn-pause');
+  b.textContent=_paused?'Resume':'Pause';
+  b.setAttribute('aria-pressed',_paused?'true':'false');
+  if(_paused){$('#updated').classList.add('stale');$('#updated').textContent='paused';}
+  else{load();}
+}
+
 async function load(){
   if(_busy)return;_busy=true;
   try{
     const r=await fetch('/api/stats',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
     render(d);
-    $('#updated').textContent='updated '+clock(d.now);
-  }catch(e){$('#updated').textContent='fetch error: '+e;}
-  finally{_busy=false;}
+    const u=$('#updated');
+    if(_paused){u.classList.add('stale');u.textContent='paused';}
+    else{u.classList.remove('stale');u.textContent='updated '+clock(d.now);u.removeAttribute('title');}
+  }catch(e){
+    const u=$('#updated');
+    u.classList.add('stale');
+    u.textContent='stale · update failed';
+    u.title=String(e);
+  }finally{_busy=false;}
+}
+
+function vramBtnState(sv,full){
+  const loadLbl=sv&&sv.last_load_s!=null?'Loading (~'+f0(sv.last_load_s)+'s)…':'Loading…';
+  const base='btn'+(full?' full':'');
+  if(_switching)return {disabled:true,cls:base,text:_switching==='unload'?'Unloading…':loadLbl,title:''};
+  if(sv.phase==='loading')return {disabled:true,cls:base,text:loadLbl,title:'Model is currently loading'};
+  if(ACTIVE_PHASES.has(sv.phase))return {disabled:true,cls:base+' warn',
+    text:full?'Busy ('+sv.phase+') — cannot unload':'Busy ('+sv.phase+')',
+    title:'Wait for active generation to finish before unloading'};
+  if(sv.loaded)return {disabled:false,cls:base+' warn',text:full?'Unload Model (Free VRAM)':'Unload VRAM',title:''};
+  return {disabled:false,cls:base+' ok',text:full?'Reload Model into VRAM':'Reload Model',title:''};
 }
 
 async function toggleModel(){
   if(_switching||!_lastSrv||!_lastSrv.online)return;
+  if(_lastSrv.phase==='loading'||ACTIVE_PHASES.has(_lastSrv.phase))return;
+  hideBanner();
   const wantUnload=!!_lastSrv.loaded;
-  _switching=true;
+  _switching=wantUnload?'unload':'load';
+  const st=vramBtnState(_lastSrv,false);
   const b=$('#btn-vram');
-  b.disabled=true;
-  b.textContent=wantUnload?'Unloading…':'Loading (~14s)…';
+  b.className=st.cls;b.disabled=true;b.textContent=st.text;
+  renderServer(_lastSrv);
   try{
     const r=await fetch(wantUnload?'/api/unload':'/api/load',{method:'POST'});
-    const j=await r.json();
-    if(!r.ok)alert('Failed: '+(j.error||r.status));
-  }catch(e){alert('Request failed: '+e);}
-  finally{_switching=false;b.disabled=false;await load();}
+    let j={};try{j=await r.json();}catch(_){}
+    if(!r.ok)showBanner((wantUnload?'Unload':'Reload')+' failed: '+(j.error||'HTTP '+r.status));
+  }catch(e){showBanner('Request failed: '+(e&&e.message?e.message:e));}
+  finally{_switching=false;await load();}
 }
 
 function phaseMeta(sv){
@@ -599,32 +727,33 @@ function render(d){
   const a=d.agg,sv=d.server;
   _lastSrv=sv;
   const pm=phaseMeta(sv);
-  $('#led').className='led'+(sv.online&&sv.loaded?' on':'');
-  $('#led').style.background=pm.color;
+  const led=$('#led');
+  const pulsing=sv.online&&(ACTIVE_PHASES.has(sv.phase)||sv.phase==='loading');
+  led.className='led'+(pulsing?' pulse':'');
+  led.style.background=pm.color;
+  led.style.boxShadow=sv.online?'0 0 8px '+pm.color:'none';
   $('#srv').textContent=sv.online?(pm.label+(pm.detail?' ('+pm.detail+')':'')+' · '+(sv.model||'')):('server offline · '+sv.backend.replace(/^https?:\/\//,''));
   const b=$('#btn-vram');
   if(sv.online){
-    b.style.display='';
-    if(!_switching){
-      b.textContent=sv.loaded?'Unload VRAM':'Reload Model';
-      b.style.borderColor=sv.loaded?'var(--warn)':'var(--green)';
-    }
+    const st=vramBtnState(sv,false);
+    b.style.display='';b.className=st.cls;b.disabled=st.disabled;b.textContent=st.text;
+    if(st.title)b.title=st.title;else b.removeAttribute('title');
   }else{b.style.display='none';}
   $('#src').textContent='log '+d.log+(d.gpu&&d.gpu.source?' · '+d.gpu.source:'');
+  const p=d.prefix||{};
   $('#kpis').innerHTML=
     kpi(fmt(a.requests),'requests','<div class="s">'+fmt(a.h24.n)+' in last 24 h</div>')+
     kpi(fmt(a.total_gen),'tokens generated','<div class="s">'+fmt(a.total_prompt)+' prompt tokens</div>')+
-    kpi(f1(a.tok_s.avg)+' <small>tok/s</small>','avg decode speed','<div class="s">best '+f1(a.tok_s.best)+' · median '+f1(a.tok_s.med)+' · p90 '+f1(a.tok_s.p90)+'</div>')+
+    kpi(f1(a.tok_s.avg)+' <small>tok/s</small>','avg decode speed','<div class="s">best '+f1(a.tok_s.best)+' · med '+f1(a.tok_s.med)+' · p90 '+f1(a.tok_s.p90)+'</div>')+
     kpi(f0(a.prefill_tps.overall)+' <small>tok/s</small>','prefill throughput','<div class="s">best request '+f0(a.prefill_tps.best)+' tok/s</div>')+
     kpi(pctv(a.accept_rate),'MTP accept rate','<div class="s">'+fmt(a.total_accepted)+' of '+fmt(a.total_drafted)+' drafted</div>')+
-    kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">'+fmt(a.total_reused)+' of '+fmt(a.total_prompt)+' prompt tok</div>')+
-    kpi(pctv(d.prefix&&d.prefix.hit_rate),'prefix hit rate','<div class="s">last '+fmt(d.prefix&&d.prefix.recent_n)+': '+pctv(d.prefix&&d.prefix.recent_hit_rate)+'</div>');
+    kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">prefix hit rate '+pctv(p.hit_rate)+' (last '+fmt(p.recent_n)+': '+pctv(p.recent_hit_rate)+')</div>');
   renderGpu(d.gpu);renderCache(d.cache,d.prefix);renderSsd(d.ssd);renderServer(sv);
   renderSpeed(d.timeline);renderHist(d.hist);renderPhase(a.phases);renderMtp(a);renderTable(d.recent);
 }
 function kpi(v,l,s){return '<div class="kpi"><div class="v">'+v+'</div><div class="l">'+l+'</div>'+(s||'')+'</div>'}
 function row(k,v){return '<div class="row"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>'}
-function empty(w,h,msg){return `<svg viewBox="0 0 ${w} ${h}"><text x="${w/2}" y="${h/2}" fill="${MUTE}" font-size="13" text-anchor="middle">${esc(msg||'no data')}</text></svg>`}
+function empty(w,h,msg){return `<svg viewBox="0 0 ${w} ${h}"><text x="${w/2}" y="${h/2}" fill="${MUTE}" font-size="13" text-anchor="middle">${esc(msg||'no data yet')}</text></svg>`}
 
 function renderGpu(g){
   const el=$('#c-gpu');
@@ -649,9 +778,10 @@ function renderCache(c,p){
   const el=$('#c-cache');
   const hr=p&&p.requests?row('Hit rate (log)',pctv(p.hit_rate)+' · '+fmt(p.hits)+' / '+fmt(p.requests)+' req')+
     (p.saved_prefill_s!=null?row('Prefill avoided','~'+f1(p.saved_prefill_s)+' s'):''):'';
-  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+esc((c&&c.error)||'server offline')+'</div>'+hr;return}
+  if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+esc((c&&c.error)||'server offline')+'</div>'+(hr?'<div style="height:6px"></div>'+hr:'');return}
   const u=c.util_pct!=null?c.util_pct:0;
   el.innerHTML='<h2>Prefix cache</h2>'+
+    (c.note?'<div class="sub" style="margin-bottom:6px">'+esc(c.note)+'</div>':'')+
     row('Entries',fmt(c.entries)+(c.avg_entry_mb!=null?' · '+f1(c.avg_entry_mb)+' MB avg':''))+
     row('Resident',f1(c.used_mb)+' / '+f0(c.budget_mb)+' MB'+(c.util_pct!=null?' ('+f1(c.util_pct)+'%)':''))+
     '<div class="bar"><i style="width:'+Math.min(100,u)+'%;background:'+(u>90?'var(--bad)':BLUE)+'"></i></div>'+
@@ -672,22 +802,30 @@ function renderSsd(s){
     row('On disk',f1(s.total_gb)+' GB')+
     (s.fs_total_gb!=null?row('Filesystem',f1(s.fs_free_gb)+' GB free / '+f0(s.fs_total_gb)+' GB')+
       '<div class="bar"><i style="width:'+Math.min(100,u)+'%;background:'+(u>90?'var(--bad)':PURPLE)+'"></i></div>':'')+
-    '<div class="sub" style="margin-top:6px">'+esc(s.dir)+(s.newest_t?' · last write '+esc(clock(s.newest_t)):'')+'</div>';
+    '<div class="sub path" style="margin-top:6px">'+esc(s.dir)+(s.newest_t?' · last write '+esc(clock(s.newest_t)):'')+'</div>';
 }
 
 function renderServer(s){
   const pm=phaseMeta(s);
   const state='<span style="color:'+pm.color+';font-weight:600">'+(s.online&&s.loaded?'● ':'○ ')+esc(pm.label)+(pm.detail?' ('+esc(pm.detail)+')':'')+'</span>';
+  let idleRow='';
+  if(s.online){
+    if(s.idle_s!=null&&s.idle_unload_s>0)idleRow=row('Idle / auto-unload',fmtDur(s.idle_s)+' / '+fmtDur(s.idle_unload_s));
+    else if(s.idle_s!=null)idleRow=row('Idle',fmtDur(s.idle_s));
+    else if(s.idle_unload_s>0)idleRow=row('Auto-unload',fmtDur(s.idle_unload_s));
+  }
+  let btnHtml='';
+  if(s.online){
+    const st=vramBtnState(s,true);
+    btnHtml='<div style="margin-top:10px"><button type="button" onclick="toggleModel()" class="'+st.cls+'"'+(st.disabled?' disabled':'')+(st.title?' title="'+esc(st.title)+'"':'')+'>'+esc(st.text)+'</button></div>';
+  }
   $('#c-server').innerHTML='<h2>Server</h2>'+
     row('Activity',state)+
     row('Backend','<span class="tag">'+esc(s.backend.replace(/^https?:\/\//,''))+'</span>')+
     row('Model','<span class="tag">'+esc(s.model||'—')+'</span>')+
     (s.ctx?row('Context',fmt(s.ctx)+' tok'):'')+
     (s.last_load_s!=null?row('Last load',f1(s.last_load_s)+' s'):'')+
-    (s.online?'<div style="margin-top:10px"><button onclick="toggleModel()" '+(_switching?'disabled ':'')+
-      'style="width:100%;background:#1c2536;color:var(--fg);border:1px solid '+(s.loaded?'var(--warn)':'var(--green)')+
-      ';border-radius:8px;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer">'+
-      (_switching?(s.loaded?'Unloading…':'Loading (~14s)…'):(s.loaded?'Unload Model (Free VRAM)':'Reload Model into VRAM'))+'</button></div>':'');
+    idleRow+btnHtml;
 }
 
 // dual-axis time chart: tok/s (left, amber area) + reuse % (right, 0-100 blue line)
@@ -696,8 +834,8 @@ function renderSpeed(tl){
   const valid=(tl||[]).filter(p=>p&&p.t!=null&&Number.isFinite(p.t));
   if(valid.length<1){el.innerHTML=empty(700,230,'no requests logged yet');return}
   const W=700,H=230,P={l:46,r:46,t:14,b:26};
-  const t0=valid[0].t,t1=valid[valid.length-1].t;
-  const X=t=>P.l+(t1>t0?(t-t0)/(t1-t0):0)*(W-P.l-P.r);
+  const t0=valid[0].t,t1=valid[valid.length-1].t,span=t1-t0;
+  const X=t=>span>0?P.l+(t-t0)/span*(W-P.l-P.r):P.l+(W-P.l-P.r)/2;
   const vs=valid.map(p=>p.tok_s).filter(v=>v!=null);
   let vMin=0,vMax=100;
   if(vs.length){vMin=Math.max(0,Math.floor((Math.min(...vs)-10)/50)*50);vMax=Math.ceil((Math.max(...vs)+10)/50)*50;if(vMax<=vMin)vMax=vMin+50;}
@@ -710,57 +848,74 @@ function renderSpeed(tl){
     g+='<text x="'+(P.l-6)+'" y="'+(yy+3).toFixed(1)+'" fill="'+AMBER+'" font-size="10" text-anchor="end">'+f0(v)+'</text>';
     g+=`<text x="${W-P.r+6}" y="${(yy+3).toFixed(1)}" fill="${BLUE}" font-size="10">${100*i/4}%</text>`;
   }
-  for(let i=0;i<=4;i++){const t=t0+(t1-t0)*i/4;g+=`<text x="${X(t).toFixed(1)}" y="${H-8}" fill="${MUTE}" font-size="10" text-anchor="middle">${hhmm(t)}</text>`;}
-  // reuse line
+  if(span>0){
+    for(let i=0;i<=4;i++){const t=t0+span*i/4;g+=`<text x="${X(t).toFixed(1)}" y="${H-8}" fill="${MUTE}" font-size="10" text-anchor="middle">${fmtAxisTime(t,span)}</text>`;}
+  }else{
+    g+=`<text x="${X(t0).toFixed(1)}" y="${H-8}" fill="${MUTE}" font-size="10" text-anchor="middle">${fmtAxisTime(t0,0)}</text>`;
+  }
+  // reuse line + points
   const rpts=valid;
-  if(rpts.length>1){
+  if(rpts.length>1&&span>0){
     g+='<path d="'+rpts.map((p,i)=>(i?'L':'M')+X(p.t).toFixed(1)+' '+YR((p.reuse||0)*100).toFixed(1)).join(' ')+'" fill="none" stroke="'+BLUE+'" stroke-width="1.6" opacity="0.9"/>';
   }
-  // tok/s area + line
+  for(const p of rpts){
+    const tip=esc(clock(p.t)+' · reuse '+pctv(p.reuse)+(p.tok_s!=null?' · '+f1(p.tok_s)+' tok/s':''));
+    const vis=rpts.length===1||span<=0;
+    g+=`<circle cx="${X(p.t).toFixed(1)}" cy="${YR((p.reuse||0)*100).toFixed(1)}" r="${vis?3.5:4}" fill="${BLUE}" fill-opacity="${vis?1:0}"><title>${tip}</title></circle>`;
+  }
+  // tok/s area + line + points
   const pts=valid.filter(p=>p.tok_s!=null);
-  if(pts.length>1){
+  if(pts.length>1&&span>0){
     const line=pts.map((p,i)=>(i?'L':'M')+X(p.t).toFixed(1)+' '+Y(p.tok_s).toFixed(1)).join(' ');
     g+='<path d="'+line+' L '+X(pts[pts.length-1].t).toFixed(1)+' '+Y(vMin).toFixed(1)+' L '+X(pts[0].t).toFixed(1)+' '+Y(vMin).toFixed(1)+' Z" fill="'+AMBER+'" opacity="0.13"/>';
     g+='<path d="'+line+'" fill="none" stroke="'+AMBER+'" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
-  }else if(pts.length===1){
-    g+='<circle cx="'+X(pts[0].t).toFixed(1)+'" cy="'+Y(pts[0].tok_s).toFixed(1)+'" r="3" fill="'+AMBER+'"/>';
+  }
+  for(const p of pts){
+    const tip=esc(clock(p.t)+' · '+f1(p.tok_s)+' tok/s · reuse '+pctv(p.reuse)+(p.gen!=null?' · '+fmt(p.gen)+' gen':''));
+    const vis=pts.length===1||span<=0;
+    g+=`<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p.tok_s).toFixed(1)}" r="${vis?4:4.5}" fill="${AMBER}" fill-opacity="${vis?1:0}"><title>${tip}</title></circle>`;
   }
   el.innerHTML='<svg viewBox="0 0 '+W+' '+H+'">'+g+'</svg>';
 }
 
 function renderHist(h){
   const el=$('#ch-hist');
-  if(!h||!h.counts||!h.counts.length){el.innerHTML=empty(700,230);$('#hist-note').textContent='';return}
+  if(!h||!h.counts||!h.counts.length){el.innerHTML=empty(700,230,'no decode speed data yet');$('#hist-note').textContent='';return}
   const W=700,H=230,P={l:40,r:14,t:18,b:28};
   const n=h.counts.length,max=Math.max(...h.counts,1),bw=(W-P.l-P.r)/n;
+  const barW=Math.max(2,Math.min(bw-4,60));
   let g='';
   for(let i=0;i<n;i++){
-    const c=h.counts[i],bh=c/max*(H-P.t-P.b),x=P.l+i*bw+2,y=H-P.b-bh;
-    g+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw-4).toFixed(1)}" height="${Math.max(0,bh).toFixed(1)}" rx="3" fill="${AMBER}" opacity="0.85"/>`;
-    if(c>0)g+=`<text x="${(x+bw/2-2).toFixed(1)}" y="${(y-4).toFixed(1)}" fill="${MUTE}" font-size="10" text-anchor="middle">${c}</text>`;
-    g+=`<text x="${(x+bw/2).toFixed(1)}" y="${H-10}" fill="${MUTE}" font-size="10" text-anchor="middle">${h.labels[i]}</text>`;
+    const c=h.counts[i],bh=c/max*(H-P.t-P.b),cx=P.l+(i+0.5)*bw,x=cx-barW/2,y=H-P.b-bh;
+    const lo=h.labels[i],hi=h.bw?Math.round(lo+h.bw):lo;
+    const tip=n>1?`${lo}–${hi} ${h.unit}: ${c} req`:`${lo} ${h.unit}: ${c} req`;
+    g+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0,bh).toFixed(1)}" rx="3" fill="${AMBER}" opacity="0.85"><title>${esc(tip)}</title></rect>`;
+    if(c>0)g+=`<text x="${cx.toFixed(1)}" y="${(y-4).toFixed(1)}" fill="${MUTE}" font-size="10" text-anchor="middle">${c}</text>`;
+    g+=`<text x="${cx.toFixed(1)}" y="${H-10}" fill="${MUTE}" font-size="10" text-anchor="middle">${h.labels[i]}</text>`;
   }
   g+=`<line x1="${P.l}" y1="${H-P.b}" x2="${W-P.r}" y2="${H-P.b}" stroke="${GRID}"/>`;
   el.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${g}</svg>`;
-  $('#hist-note').textContent=n+' bins of '+(h.bw||'?')+' '+h.unit+' (bin edges)';
+  $('#hist-note').textContent=n===1?`1 bin (${h.labels[0]} ${h.unit})`:`${n} bins of ${h.bw||'?'} ${h.unit} (left edges)`;
 }
 
 function renderPhase(ph){
   const el=$('#ch-phase');
   const segs=[['think',ph.think,PURPLE],['content',ph.content,BLUE],['tool',ph.tool,ORANGE]].filter(s=>s[1]>0);
   const total=segs.reduce((a,s)=>a+s[1],0);
-  if(!total){el.innerHTML=empty(300,180);return}
+  if(!total){el.innerHTML=empty(300,180,'no output tokens yet');return}
   const cx=90,cy=90,R=78,r=50;
   let paths='';
   if(segs.length===1){
-    paths=`<circle cx="${cx}" cy="${cy}" r="${(R+r)/2}" fill="none" stroke="${segs[0][2]}" stroke-width="${R-r}"/>`;
+    const [name,val,col]=segs[0];
+    paths=`<circle cx="${cx}" cy="${cy}" r="${(R+r)/2}" fill="none" stroke="${col}" stroke-width="${R-r}"><title>${esc(name+': '+fmt(val)+' tokens (100%)')}</title></circle>`;
   }else{
     let ang=-Math.PI/2;
     const pt=(rad,ang)=>[(cx+rad*Math.cos(ang)).toFixed(2),(cy+rad*Math.sin(ang)).toFixed(2)];
-    for(const [,val,col] of segs){
+    for(const [name,val,col] of segs){
       const a2=ang+val/total*2*Math.PI,large=(a2-ang)>Math.PI?1:0;
       const [x0,y0]=pt(R,ang),[x1,y1]=pt(R,a2),[x2,y2]=pt(r,a2),[x3,y3]=pt(r,ang);
-      paths+=`<path d="M${x0} ${y0} A${R} ${R} 0 ${large} 1 ${x1} ${y1} L${x2} ${y2} A${r} ${r} 0 ${large} 0 ${x3} ${y3} Z" fill="${col}"/>`;
+      const tip=esc(name+': '+fmt(val)+' tokens ('+Math.round(100*val/total)+'%)');
+      paths+=`<path d="M${x0} ${y0} A${R} ${R} 0 ${large} 1 ${x1} ${y1} L${x2} ${y2} A${r} ${r} 0 ${large} 0 ${x3} ${y3} Z" fill="${col}"><title>${tip}</title></path>`;
       ang=a2;
     }
   }
@@ -770,8 +925,8 @@ function renderPhase(ph){
   }
   legend+='</div>';
   el.innerHTML=`<div style="display:flex;gap:20px;align-items:center;flex-wrap:wrap">
-    <svg width="180" height="180" viewBox="0 0 180 180">${paths}
-      <text x="90" y="86" fill="#e6edf3" font-size="19" font-weight="700" text-anchor="middle">${fmt(total)}</text>
+    <svg class="donut-svg" width="180" height="180" viewBox="0 0 180 180">${paths}
+      <text x="90" y="86" fill="#e6edf3" font-size="19" font-weight="700" text-anchor="middle"><title>${esc(fmt(total)+' tokens')}</title>${fmtCompact(total)}</text>
       <text x="90" y="104" fill="${MUTE}" font-size="11" text-anchor="middle">tokens</text></svg>
     <div style="flex:1;min-width:160px">${legend}</div></div>`;
 }
@@ -791,18 +946,23 @@ function renderMtp(a){
 
 function renderTable(rows){
   const t=$('#tbl');
-  if(!rows||!rows.length){t.innerHTML='<tbody><tr><td style="color:var(--muted)">no requests logged yet</td></tr>';return}
+  if(!rows||!rows.length){t.innerHTML='<tbody><tr><td style="color:var(--muted);text-align:center;padding:18px">no requests logged yet</td></tr></tbody>';return}
   let h='<thead><tr><th>time</th><th>prompt</th><th>reused</th><th>gen</th><th>tok/s</th><th>prefill</th><th>accept</th><th>tools</th><th>effort</th><th>stop</th></tr></thead><tbody>';
   for(const r of rows){
-    h+='<tr><td>'+esc(clock(r.t))+'</td><td>'+fmt(r.prompt)+'</td><td>'+fmt(r.reused)+'</td><td>'+fmt(r.n_gen)+'</td>'+
-       `<td><b>${f1(r.tok_s)}</b></td><td>${f0(r.prefill_ms)} ms</td><td>${pctv(r.accept)}</td>`+
+    const rp=r.prompt?Math.round(100*(r.reused||0)/r.prompt):null;
+    const reusedCell=r.reused!=null?(fmt(r.reused)+(rp!=null?' <span class="sub">('+rp+'%)</span>':'')):'—';
+    const prefillCell=r.prefill_ms!=null?f0(r.prefill_ms)+' ms':'—';
+    const rCls=['stop','length','tool_calls','error'].includes(r.reason)?' '+r.reason:'';
+    h+='<tr><td>'+esc(clock(r.t))+'</td><td>'+fmt(r.prompt)+'</td><td>'+reusedCell+'</td><td>'+fmt(r.n_gen)+'</td>'+
+       `<td><b>${f1(r.tok_s)}</b></td><td>${prefillCell}</td><td>${pctv(r.accept)}</td>`+
        `<td>${fmt(r.tool_calls||0)}</td><td><span class="tag">${esc(r.effort||'—')}</span></td>`+
-       `<td><span class="tag ${esc(r.reason||'')}">${esc(r.reason||'—')}</span></td></tr>`;
+       `<td><span class="tag${rCls}">${esc(r.reason||'—')}</span></td></tr>`;
   }
   t.innerHTML=h+'</tbody>';
 }
 
-load();setInterval(load,2000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!_paused)load();});
+load();setInterval(()=>{if(!_paused&&!document.hidden)load();},2000);
 </script></body></html>"""
 
 
@@ -841,8 +1001,9 @@ class H(BaseHTTPRequestHandler):
                 LOG.refresh()
                 recs = LOG.snapshot()
                 agg, hist, timeline, recent = aggregate(recs)
+                srv = server_info()
                 self._json(200, {"now": time.time(), "log": A.log,
-                                 "server": server_info(), "cache": cache_stats(), "ssd": ssd_stats(),
+                                 "server": srv, "cache": cache_stats(srv), "ssd": ssd_stats(),
                                  "prefix": prefix_metrics(recs), "gpu": gpu_stats(),
                                  "agg": agg, "hist": hist, "timeline": timeline, "recent": recent})
             else:
@@ -858,11 +1019,14 @@ class H(BaseHTTPRequestHandler):
                 try:
                     res = _post_json(BE + ep, timeout=120)
                 except Exception as e:
-                    return self._json(502, {"error": str(e)})
+                    return self._json(502, {"error": _clean_backend_error(e)})
                 with _srv_lock:
                     _srv_cache["t"] = 0.0
                 with _gpu_lock:
                     _gpu_cache["t"] = 0.0
+                if path == "/api/unload":
+                    with _cache_lock:
+                        _cache_last["data"] = None
                 self._json(200, res)
             else:
                 self._json(404, {"error": "not found"})
