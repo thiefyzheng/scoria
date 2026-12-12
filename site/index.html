@@ -3,92 +3,115 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>scoria — Qwen4-35B-A3B C++/HIP Engine for RX 7900 XTX</title>
+<title>scoria — Qwen4-35B-A3B on a single RX 7900 XTX</title>
 <link rel="canonical" href="https://scoria.wzh.ng/">
-<meta name="description" content="From-scratch C++/HIP inference engine for Qwen4-35B-A3B on a single AMD RX 7900 XTX (24 GiB): 5.25 bpw (Q5), 262K-1M context, 174-290 tok/s decode, 5,050 tok/s prefill.">
+<meta name="description" content="Single-model C++/HIP inference engine for Qwen4-35B-A3B on AMD RX 7900 XTX (24 GiB, gfx1100). 5.25 bpw (Q5), 262K-1M context, 174-290 tok/s decode, 5,050 tok/s prefill.">
 <style>
-:root{--bg:#0b0e14;--card:#131a24;--card2:#182230;--bd:#233042;--txt:#e6edf3;--mut:#8b98ab;--ember:#ff6b35;--amber:#f59e0b;--green:#34d399;--blue:#60a5fa;--mono:'JetBrains Mono','Adwaita Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace}
+:root{
+  --bg:#0e1013;
+  --bg2:#14171c;
+  --rule:#252a33;
+  --ink:#d8dde4;
+  --dim:#858e9b;
+  --red:#e03e2d;
+  --ok:#63c78a;
+  --mono:'JetBrains Mono','Adwaita Mono','IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'IBM Plex Sans',system-ui,-apple-system,Segoe UI,sans-serif;
+}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(1000px 520px at 50% -140px,rgba(255,107,53,.14),transparent 65%),var(--bg);color:var(--txt);font:15px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
-.wrap{max-width:1080px;margin:0 auto;padding:28px 20px 64px}
-nav{display:flex;justify-content:space-between;align-items:center;gap:16px;padding-bottom:24px;border-bottom:1px solid var(--bd)}
-.brand{display:flex;align-items:center;gap:10px;font:700 18px/1 var(--mono);letter-spacing:.06em;color:var(--txt)}
-.dot{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,var(--ember),var(--amber));box-shadow:0 0 12px rgba(255,107,53,.7)}
-.navlinks{display:flex;gap:18px;flex-wrap:wrap;font-size:14px}
-.navlinks a{color:var(--mut)}.navlinks a:hover{color:var(--txt);text-decoration:none}
-.hero{padding:40px 0 24px;text-align:center}
-.pill{display:inline-block;padding:4px 12px;border-radius:999px;border:1px solid rgba(255,107,53,.4);background:rgba(255,107,53,.1);color:#ff9e78;font:600 12px/1.4 var(--mono);margin-bottom:14px}
-h1{margin:0 0 12px;font-size:clamp(28px,4.5vw,44px);line-height:1.12;letter-spacing:-.02em}
-h1 span{background:linear-gradient(90deg,var(--ember),var(--amber));-webkit-background-clip:text;background-clip:text;color:transparent}
-.sub{max-width:740px;margin:0 auto 24px;color:var(--mut);font-size:16px}
-.cta{display:flex;justify-content:center;gap:12px;flex-wrap:wrap;margin-bottom:28px}
-.btn{display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:8px;font:600 14px/1.2 system-ui,sans-serif;border:1px solid var(--bd);background:var(--card);color:var(--txt);cursor:pointer;transition:.15s}
-.btn:hover{border-color:var(--amber);text-decoration:none;transform:translateY(-1px)}
-.btn.pri{background:linear-gradient(135deg,var(--ember),#e0531f);border-color:transparent;color:#fff}
-.btn.pri:hover{filter:brightness(1.08)}
-.art-card{background:#090c11;border:1px solid var(--bd);border-radius:12px;padding:18px 14px;overflow-x:auto;margin:0 auto 28px;box-shadow:0 16px 40px rgba(0,0,0,.35)}
-.art{margin:0;font:10px/1.15 var(--mono);color:#d7e1ec;white-space:pre;display:inline-block;text-align:left}
-.art-cap{margin-top:10px;font:12px/1.4 var(--mono);color:var(--mut)}
-.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0 36px}
-.kpi{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px;text-align:left}
-.kpi .lbl{font:600 11px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}
-.kpi .val{font:700 24px/1.25 var(--mono);margin:6px 0 4px;font-variant-numeric:tabular-nums}
-.kpi .note{font-size:12px;color:var(--mut)}
-section{margin:42px 0}
-h2{font-size:22px;margin:0 0 14px;letter-spacing:-.01em}
-.lead{color:var(--mut);margin:0 0 18px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:20px}
-.table-wrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
-th,td{padding:10px 12px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
-th{font:600 12px/1.2 var(--mono);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+html{background:var(--bg);color:var(--ink)}
+body{margin:0;font:15px/1.62 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--rule);text-underline-offset:3px}
+a:hover{color:#fff;text-decoration-color:var(--red)}
+code,pre{font-family:var(--mono)}
+code{font-size:13px;color:#edf1f7;background:var(--bg2);padding:1px 5px;border:1px solid var(--rule)}
+.wrap{max-width:860px;margin:0 auto;padding:32px 20px 72px}
+
+header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--rule);margin-bottom:28px}
+.title{font:700 18px/1 var(--mono);letter-spacing:.02em}
+.title .ver{font-weight:400;font-size:13px;color:var(--dim);margin-left:8px}
+.links{display:flex;gap:16px;flex-wrap:wrap;font:13px/1 var(--mono)}
+.links a{color:var(--dim);text-decoration:none}
+.links a:hover{color:var(--ink);text-decoration:underline;text-decoration-color:var(--red)}
+
+h1{margin:0 0 12px;font:600 24px/1.3 var(--sans);letter-spacing:-.015em;color:#f3f6fa}
+.intro{margin:0 0 22px;color:var(--dim);max-width:74ch}
+.intro strong{color:var(--ink);font-weight:600}
+
+.nfo-frame{border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);background:#0a0c0f;padding:14px 12px;margin:22px 0;overflow-x:auto}
+.nfo-art{margin:0;font:8.6px/1.12 var(--mono);color:#c7d0dc;white-space:pre}
+.nfo-meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;padding-top:8px;border-top:1px dashed var(--rule);font:12px/1.4 var(--mono);color:var(--dim)}
+.nfo-meta .fin{color:var(--red)}
+
+.specs{display:grid;grid-template-columns:repeat(2,1fr);gap:6px 24px;margin:22px 0 34px;padding:14px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);font:13px/1.6 var(--mono)}
+.specs div{display:flex;justify-content:space-between;gap:12px}
+.specs span:first-child{color:var(--dim)}
+.specs span:last-child{color:#eef2f7;text-align:right}
+
+h2{margin:36px 0 10px;font:600 14px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--dim);border-bottom:1px solid var(--rule);padding-bottom:6px}
+h2::before{content:"// ";color:var(--red)}
+p{margin:0 0 14px}
+.note{font-size:13px;color:var(--dim)}
+
+.tbl{overflow-x:auto;margin:12px 0 18px}
+table{width:100%;border-collapse:collapse;font:13.5px/1.45 var(--mono);font-variant-numeric:tabular-nums}
+th,td{padding:7px 10px;border-bottom:1px solid var(--rule);text-align:left;white-space:nowrap}
+th{color:var(--dim);font-weight:600;font-size:12px}
 td.num,th.num{text-align:right}
-tr.hi td{background:rgba(255,107,53,.07)}
-.good{color:var(--green);font-weight:600}
-.picker{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:16px}
-.opt-group label{display:block;font:600 12px/1.3 var(--mono);color:var(--mut);text-transform:uppercase;margin-bottom:8px}
-.seg{display:flex;gap:8px;flex-wrap:wrap}
-.seg button{flex:1;min-width:140px;padding:9px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--card2);color:var(--txt);font:600 13px/1.2 system-ui,sans-serif;cursor:pointer}
-.seg button.active{border-color:var(--ember);background:rgba(255,107,53,.16);color:#fff}
-.rec-why{font-size:13px;color:var(--mut);margin:0 0 14px}
-.codebox{position:relative;background:#090c11;border:1px solid var(--bd);border-radius:10px;padding:14px 16px;margin:10px 0;overflow-x:auto}
-.codebox pre{margin:0;font:13px/1.5 var(--mono);color:#d7e1ec;padding-right:70px}
-.copy{position:absolute;top:10px;right:10px;padding:5px 10px;border-radius:6px;border:1px solid var(--bd);background:var(--card2);color:var(--txt);font:600 11px/1.2 var(--mono);cursor:pointer}
-.copy:hover{border-color:var(--amber)}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.feat h3{margin:0 0 6px;font-size:15px}
-.feat p{margin:0;font-size:13.5px;color:var(--mut)}
-footer{margin-top:52px;padding-top:20px;border-top:1px solid var(--bd);display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;color:var(--mut);font-size:13px}
-@media(max-width:860px){.kpis{grid-template-columns:repeat(2,1fr)}.picker,.grid2{grid-template-columns:1fr}.art{font-size:7px}}
-@media(max-width:520px){.kpis{grid-template-columns:1fr}.art{font-size:5.4px}}
+tr.me td:first-child{border-left:2px solid var(--red)}
+.ok{color:var(--ok)}
+
+.tui{border:1px solid var(--rule);background:var(--bg2);padding:16px}
+.tui-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin-bottom:10px;font:13px/1.4 var(--mono)}
+.tui-lbl{color:var(--dim);min-width:110px}
+.tui-btn{font:12.5px/1.2 var(--mono);background:var(--bg);color:var(--dim);border:1px solid var(--rule);padding:5px 10px;cursor:pointer}
+.tui-btn:hover{color:var(--ink);border-color:#485161}
+.tui-btn.on{color:#fff;border-color:var(--red);background:#1b1314}
+.tui-why{margin:10px 0 12px;font-size:13px;color:var(--dim)}
+
+.code{position:relative;background:#090b0e;border:1px solid var(--rule);padding:12px 14px;margin:10px 0;overflow-x:auto}
+.code pre{margin:0;font:12.5px/1.55 var(--mono);color:#d7dfe9;padding-right:58px}
+.cp{position:absolute;top:8px;right:8px;font:11.5px/1 var(--mono);background:var(--bg2);color:var(--dim);border:1px solid var(--rule);padding:4px 8px;cursor:pointer}
+.cp:hover{color:var(--ink);border-color:var(--red)}
+
+ul.plain{margin:10px 0 0;padding-left:18px}
+ul.plain li{margin:0 0 9px;color:var(--dim)}
+ul.plain li strong{color:var(--ink);font-weight:600}
+
+footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font:12.5px/1.5 var(--mono);color:var(--dim)}
+
+@media(max-width:720px){
+  .specs{grid-template-columns:1fr}
+  .nfo-art{font-size:6.2px}
+}
+@media(max-width:480px){
+  .nfo-art{font-size:4.8px}
+}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <nav>
-    <div class="brand"><span class="dot"></span>SCORIA</div>
-    <div class="navlinks">
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#setup">Setup Picker</a>
-      <a href="#features">Architecture</a>
-      <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">HF Weights</a>
-      <a href="https://github.com/thiefyzheng/scoria">GitHub</a>
-    </div>
-  </nav>
+  <header>
+    <div class="title">scoria<span class="ver">v0.1.0 &middot; gfx1100</span></div>
+    <nav class="links">
+      <a href="#bench">benchmarks</a>
+      <a href="#setup">setup</a>
+      <a href="#notes">notes</a>
+      <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">weights (hf)</a>
+      <a href="https://github.com/thiefyzheng/scoria">github</a>
+    </nav>
+  </header>
 
-  <header class="hero">
-    <div class="pill">v0.1.0 &middot; Single AMD RX 7900 XTX (24 GiB, gfx1100) &middot; Pure ROCm/HIP</div>
-    <h1>Qwen4-35B-A3B at <span>5.25 bpw (Q5)</span> &amp; <span>262K&ndash;1M Context</span></h1>
-    <p class="sub">A from-scratch C++/HIP inference engine hand-tuned for RDNA 3 &mdash; built around <code>v_wmma_f32_16x16x16_f16</code>, Infinity Cache residency, MTP speculative decode, and bit-exact Host-RAM QSA KV streaming.</p>
-    <div class="cta">
-      <a class="btn pri" href="#setup">Interactive Setup</a>
-      <a class="btn" href="https://github.com/thiefyzheng/scoria">GitHub Repo</a>
-      <a class="btn" href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">Hugging Face Packs</a>
-      <a class="btn" href="https://github.com/thiefyzheng/scoria/blob/main/docs/AGENT-SETUP.md">AI Agent Setup Guide</a>
-    </div>
-    <div class="art-card">
-      <pre class="art">⠀⠀⠀⠀⡸⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⣉⠩⢉⠖⠒⠒⠒⠲⠒⠖⠲⠤⠤⠤⠤⠔⠒⠒⢊⠉⡉⠉⠉⣉⠋⠍⡩⠉⡙⠩⢉⠙⡉⠍⢋⠩⢉⠍⠉⡉⠩⠙⠒⡒⢒⠤⠤⠤⠤⠒⠒⠒⠖⠒⠒⠒⠒⡒⣉⢉⡉⢉⠉⡉⢉⠉⠉⡉⠉⠉⠉⠉⠉⠉⠉⠱⣄⠀⠀⠀⠀⠀⠀
+  <main>
+    <h1>From-scratch C++/HIP inference engine for Qwen4-35B-A3B on a single RX 7900 XTX.</h1>
+    <p class="intro">
+      Runs <strong>5.25 bpw (all-q5g64)</strong> weights with <strong>262K&ndash;1M context</strong> in 24 GiB VRAM on Linux + ROCm.
+      No CUDA required. Inspired by <a href="https://github.com/jesdga95/basalt">Basalt</a>, built specifically for RDNA 3's
+      <code>v_wmma_f32_16x16x16_f16</code> and 96 MiB Infinity Cache.
+    </p>
+
+    <div class="nfo-frame">
+      <pre class="nfo-art">⠀⠀⠀⠀⡸⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⡉⢉⠉⣉⠩⢉⠖⠒⠒⠒⠲⠒⠖⠲⠤⠤⠤⠤⠔⠒⠒⢊⠉⡉⠉⠉⣉⠋⠍⡩⠉⡙⠩⢉⠙⡉⠍⢋⠩⢉⠍⠉⡉⠩⠙⠒⡒⢒⠤⠤⠤⠤⠒⠒⠒⠖⠒⠒⠒⠒⡒⣉⢉⡉⢉⠉⡉⢉⠉⠉⡉⠉⠉⠉⠉⠉⠉⠉⠱⣄⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⣇⣡⣐⣈⡰⣀⣡⢒⣈⣄⣂⡡⢂⡱⣈⠆⠢⠁⠆⠢⠄⠡⢂⠄⠢⣁⠊⢅⠒⡒⢒⠒⣂⠒⡰⠐⢢⠐⠌⡂⠅⢂⠐⠀⡁⠐⠠⠋⡝⢳⡛⠿⠻⠏⠯⡑⠊⠄⠀⠀⠀⠀⠀⠡⠈⠔⡈⢆⡘⠤⣉⠖⡱⢒⢂⠒⣂⠒⠄⢣⠐⡄⢢⠐⡁⠆⡐⠢⠌⠰⠀⢅⠊⡔⢡⠈⡄⢁⠠⠙⣦⡀⠀⠀⠀⠀
 ⠀⠀⠀⠀⡗⣢⢕⢪⡱⡱⣊⡜⡲⣌⠶⠉⢃⠤⠄⠒⠒⠒⠒⠒⠲⣤⠄⡌⣁⠐⠌⣢⠑⡌⢢⠑⢢⠑⠤⣉⠢⡘⠤⢑⠨⠀⠌⠐⡀⠁⢂⡁⠤⠔⠒⠒⠒⠒⠒⠲⡤⢀⠄⡀⠀⠀⠀⢀⠈⠄⣁⠢⠘⣄⠣⠜⡡⠎⡄⢓⠠⡘⢌⠢⠑⢈⡠⠤⠐⠒⠒⠒⠐⠒⢢⡄⠠⢈⠀⠣⢐⠂⡐⠀⠈⠽⣄⠀⠀⠀
 ⠶⢖⡒⠚⡵⣡⢎⢣⢖⡱⡱⠎⠑⠀⠐⠫⠔⣀⠂⡄⠀⠀⠀⠀⠀⠈⢆⠰⠀⠈⠐⢀⠙⢔⡣⢌⢡⣍⡴⣠⠥⠒⠌⡀⠄⠂⠈⢀⠀⠚⠡⠒⡄⢂⠀⠀⠀⠀⠀⠀⠘⢄⠂⠀⠁⠂⠄⠀⠀⠀⠀⠈⠱⠤⣥⢩⢤⡡⢌⠢⢡⠓⠈⠀⠚⠡⢄⡠⠀⠀⠀⠀⠀⠀⠀⠘⡠⠀⠈⠀⠠⠈⠠⢀⠀⠈⠒⡳⡀⠀
@@ -113,140 +136,122 @@ footer{margin-top:52px;padding-top:20px;border-top:1px solid var(--bd);display:f
 ⠀⠀⠀⢸⠄⢀⠀⡸⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠘⡄⡜⡇⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⡇⡇⠓⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀</pre>
-      <div class="art-cap">AMD Radeon RX 7900 XTX (Navi 31 &middot; 96 CUs &middot; 24 GiB GDDR6 @ 960 GB/s &middot; 96 MiB MALL) &mdash; see <code>scoria.nfo</code></div>
-    </div>
-  </header>
-
-  <div class="kpis">
-    <div class="kpi"><div class="lbl">MTP Decode</div><div class="val">190&ndash;290 <small>tok/s</small></div><div class="note">~174 tok/s plain &middot; 224.6 avg in Pi SWE</div></div>
-    <div class="kpi"><div class="lbl">32K Prefill</div><div class="val">5,050 <small>tok/s</small></div><div class="note">6.49 s total (4,817 tok/s @ 8K FP16 KV)</div></div>
-    <div class="kpi"><div class="lbl">Context in 24 GiB</div><div class="val">262K&ndash;1M</div><div class="note">74.8 tok/s @ 1M (bit-exact Host-RAM KV)</div></div>
-    <div class="kpi"><div class="lbl">lm_head GEMV</div><div class="val">967 <small>GB/s</small></div><div class="note">q6g32: 427 &mu;s (-106 MiB, +0.00095 KLD)</div></div>
-  </div>
-
-  <section id="benchmarks">
-    <h2>Real Measured Benchmarks (Single RX 7900 XTX, 24 GiB)</h2>
-    <p class="lead">Every number below was measured on the same RX 7900 XTX against <code>llama.cpp</code> Vulkan.</p>
-
-    <div class="card" style="margin-bottom:16px">
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Workload</th><th class="num">scoria</th><th class="num">llama.cpp Vulkan (UD-Q4_K_XL)</th><th class="num">Delta</th></tr></thead>
-          <tbody>
-            <tr class="hi"><td>Plain decode</td><td class="num good">~174 tok/s</td><td class="num">~94 tok/s</td><td class="num good">1.85&times;</td></tr>
-            <tr class="hi"><td>Speculative decode (MTP)</td><td class="num good">190&ndash;290 tok/s</td><td class="num">&mdash;</td><td class="num good">2.0&ndash;3.1&times;</td></tr>
-            <tr><td>Prefill &mdash; 512 / 2K / 8K</td><td class="num good">3,079 / 4,492 / 4,817 tok/s</td><td class="num">2,791 / 3,514 / 3,455 tok/s</td><td class="num good">+10% to +39%</td></tr>
-            <tr><td>Prefill &mdash; 32K (INT8 KV)</td><td class="num good">5,050 tok/s (6.49 s)</td><td class="num">&mdash;</td><td class="num">flat to 32K</td></tr>
-            <tr><td>1M context decode (Host-RAM KV stream)</td><td class="num good">74.8 tok/s (22.3 GiB VRAM)</td><td class="num">&mdash;</td><td class="num">bit-exact</td></tr>
-          </tbody>
-        </table>
+      <div class="nfo-meta">
+        <span>AMD RADEON RX 7900 XTX &middot; NAVI 31 &middot; 96 CU &middot; 24 GiB GDDR6</span>
+        <span><span class="fin">///</span> <a href="https://github.com/thiefyzheng/scoria/blob/main/scoria.nfo">scoria.nfo</a></span>
       </div>
     </div>
 
-    <div class="card">
-      <h3 style="margin:0 0 8px;font-size:16px">Real Agentic Coding Benchmark (<code>pi</code> Harness, 5-Task Multi-File Python SWE Suite)</h3>
-      <p class="lead" style="font-size:13.5px;margin-bottom:12px">Headless <code>pi</code> coding agent solving 5 multi-file SWE tasks (LRU+TTL cache, streaming stop-sequence holdback, parallel DAG scheduler, recursive-descent expression parser, thread-safe rate limiter), graded against hidden edge-case <code>pytest</code> suites.</p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Engine &amp; Quant (24 GiB XTX)</th><th class="num">Context</th><th class="num">Hidden SWE Pass</th><th class="num">Wall-Clock</th><th class="num">Avg Decode</th><th class="num">Prefix Reuse</th></tr></thead>
-          <tbody>
-            <tr class="hi"><td><strong>scoria <code>q5-stream</code></strong> (5.25 bpw, <code>--kv 8 --mtp 3</code>)</td><td class="num good">262K</td><td class="num good">5 / 5 (100%)</td><td class="num good">171.6 s</td><td class="num good">224.6 tok/s</td><td class="num good">95.9%</td></tr>
-            <tr><td><code>llama.cpp</code> Vulkan <code>UD-Q4_K_XL</code> (<code>q8_0</code> KV, 100% GPU)</td><td class="num">32K</td><td class="num">5 / 5 (100%)</td><td class="num">210.3 s</td><td class="num">87.2 tok/s</td><td class="num">92.0%</td></tr>
-            <tr><td><code>llama.cpp</code> Vulkan <code>UD-Q5_K_XL</code> (<code>--n-cpu-moe 10</code>)</td><td class="num">32K</td><td class="num">4 / 5 (80%)</td><td class="num">380.2 s</td><td class="num">34.3 tok/s</td><td class="num">92.0%</td></tr>
-          </tbody>
-        </table>
-      </div>
+    <div class="specs">
+      <div><span>plain decode</span><span>~174 tok/s</span></div>
+      <div><span>mtp speculative decode</span><span>190&ndash;290 tok/s</span></div>
+      <div><span>prefill (8K fp16 / 32K int8)</span><span>4,817 / 5,050 tok/s</span></div>
+      <div><span>1M context decode</span><span>74.8 tok/s (22.3 GiB VRAM)</span></div>
+      <div><span>lm_head gemv (q6g32)</span><span>967 GB/s (427 &mu;s, -106 MiB)</span></div>
+      <div><span>prebuilt weights</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">44 GB / 43 GB on HF</a></span></div>
     </div>
-  </section>
 
-  <section id="setup">
-    <h2>Interactive Setup Picker (Linux + ROCm)</h2>
-    <p class="lead">Select your host RAM and display setup to generate the exact build, Hugging Face download, and server command &mdash; or run <code>python3 tools/serve.py --setup</code> to auto-detect.</p>
-    <div class="card">
-      <div class="picker">
-        <div class="opt-group">
-          <label>Host System RAM</label>
-          <div class="seg" id="ram-seg">
-            <button data-ram="64" class="active">48&ndash;64+ GiB RAM</button>
-            <button data-ram="32">32 GiB RAM</button>
-          </div>
-        </div>
-        <div class="opt-group">
-          <label>RX 7900 XTX Display Setup</label>
-          <div class="seg" id="disp-seg">
-            <button data-disp="igpu" class="active">iGPU / Headless (Dedicated XTX)</button>
-            <button data-disp="desktop">Single XTX Driving Desktop (No iGPU)</button>
-          </div>
-        </div>
+    <h2 id="bench">Benchmarks (single RX 7900 XTX, 24 GiB)</h2>
+    <p class="note">Measured on the same RX 7900 XTX against <code>llama.cpp</code> Vulkan (<code>-dev Vulkan2 -fa on -ot ple_embedding=CPU</code>).</p>
+
+    <div class="tbl">
+      <table>
+        <thead><tr><th>workload</th><th class="num">scoria</th><th class="num">llama.cpp vk (UD-Q4_K_XL)</th><th class="num">ratio</th></tr></thead>
+        <tbody>
+          <tr class="me"><td>plain decode</td><td class="num ok">~174 tok/s</td><td class="num">~94 tok/s</td><td class="num ok">1.85&times;</td></tr>
+          <tr class="me"><td>mtp decode (<code>--mtp 3..6</code>)</td><td class="num ok">190&ndash;290 tok/s</td><td class="num">&mdash;</td><td class="num ok">2.0&ndash;3.1&times;</td></tr>
+          <tr class="me"><td>prefill 512 / 2K / 8K</td><td class="num ok">3,079 / 4,492 / 4,817 tok/s</td><td class="num">2,791 / 3,514 / 3,455 tok/s</td><td class="num ok">+10%..+39%</td></tr>
+          <tr class="me"><td>prefill 32K (int8 kv)</td><td class="num ok">5,050 tok/s (6.49 s)</td><td class="num">&mdash;</td><td class="num">flat to 32K</td></tr>
+          <tr class="me"><td>1M ctx decode (kv stream)</td><td class="num ok">74.8 tok/s (22.3 GiB)</td><td class="num">&mdash;</td><td class="num">bit-exact</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p><strong>Agentic coding benchmark (<code>pi</code> harness, 5-task SWE suite):</strong> headless <code>pi</code> solving 5 multi-file Python tasks (LRU+TTL+pinned cache, streaming stop-sequence filter, parallel DAG scheduler, recursive-descent expression parser, thread-safe rate limiter), graded against hidden edge-case <code>pytest</code> suites.</p>
+
+    <div class="tbl">
+      <table>
+        <thead><tr><th>engine &amp; quant</th><th class="num">ctx</th><th class="num">pass</th><th class="num">wall</th><th class="num">avg decode</th><th class="num">prefix reuse</th><th class="num">gen tok</th></tr></thead>
+        <tbody>
+          <tr class="me"><td>scoria <code>q5-stream</code> (5.25 bpw, mtp 3)</td><td class="num ok">262K</td><td class="num ok">5/5</td><td class="num ok">171.6 s</td><td class="num ok">224.6 tok/s</td><td class="num ok">95.9%</td><td class="num">32,929</td></tr>
+          <tr><td>llama.cpp vk <code>UD-Q4_K_XL</code> (q8_0 kv)</td><td class="num">32K</td><td class="num">5/5</td><td class="num">210.3 s</td><td class="num">87.2 tok/s</td><td class="num">92.0%</td><td class="num">16,864</td></tr>
+          <tr><td>llama.cpp vk <code>UD-Q5_K_XL</code> (<code>--n-cpu-moe 10</code>)</td><td class="num">32K</td><td class="num">4/5</td><td class="num">380.2 s</td><td class="num">34.3 tok/s</td><td class="num">92.0%</td><td class="num">11,779</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p class="note"><strong>Quantization KLD (1,536-token wiki eval):</strong> <code>g4u5d5</code> (5.00 bpw) = 0.0577 vs BF16; <code>q5-stream</code> (5.25 bpw) = 0.0440 vs BF16; <code>q5k-max</code> (5.50 bpw) = 0.0327 vs Q8_0 (0.0123 on code).</p>
+
+    <h2 id="setup">Setup (Linux + ROCm)</h2>
+    <p class="note">Or run <code>python3 tools/serve.py --setup</code> to auto-scan RAM/VRAM and download the matching pack. Using Claude Code / Pi / Codex / Cursor? Point it at <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/AGENT-SETUP.md">docs/AGENT-SETUP.md</a>.</p>
+
+    <div class="tui">
+      <div class="tui-row">
+        <span class="tui-lbl">host ram:</span>
+        <button class="tui-btn on" data-ram="64">48-64+ GiB</button>
+        <button class="tui-btn" data-ram="32">32 GiB</button>
       </div>
-      <p class="rec-why" id="rec-why"></p>
-      <div class="codebox"><button class="copy" data-target="cmd-build">Copy</button><pre id="cmd-build">git clone https://github.com/thiefyzheng/scoria.git && cd scoria
+      <div class="tui-row">
+        <span class="tui-lbl">xtx display:</span>
+        <button class="tui-btn on" data-disp="igpu">igpu / headless</button>
+        <button class="tui-btn" data-disp="desktop">single xtx desktop (no igpu)</button>
+      </div>
+      <p class="tui-why" id="why"></p>
+      <div class="code"><button class="cp" data-t="c1">copy</button><pre id="c1">git clone https://github.com/thiefyzheng/scoria.git && cd scoria
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
 pip install -r requirements.txt huggingface_hub</pre></div>
-      <div class="codebox"><button class="copy" data-target="cmd-run">Copy</button><pre id="cmd-run"></pre></div>
-      <p class="rec-why" style="margin:12px 0 0">Using Claude Code, Pi, Codex, or Cursor? Paste this prompt in the repo: <code>Read docs/AGENT-SETUP.md and follow every step to set up scoria on this machine.</code></p>
+      <div class="code"><button class="cp" data-t="c2">copy</button><pre id="c2"></pre></div>
     </div>
-  </section>
 
-  <section id="features">
-    <h2>Architecture &amp; Key Features</h2>
-    <div class="grid2">
-      <div class="card feat"><h3>Bit-Exact Host-RAM QSA KV Streaming</h3><p>Exploits Qwen4's sparse attention (top-2048 tokens across 10 QSA layers). Full FP16/INT8 KV lives in mapped pinned host RAM while indexer keys stay in VRAM, fronted by a direct-mapped GPU hot-group cache &mdash; zero accuracy loss up to 1M context.</p></div>
-      <div class="card feat"><h3>OpenAI Server + SSD Prefix Cache</h3><p><code>tools/serve.py</code> + <code>scoria-serve</code> support streaming completions, thinking tags, <code>stop</code> sequences, JSON/XML <code>tool_calls</code>, instant cancel on disconnect, on-demand <code>/unload</code> &amp; <code>/load</code>, and a 512-token content-addressed SSD prefix cache.</p></div>
-      <div class="card feat"><h3>CPU Vision Default &amp; Opt-In 2nd GPU</h3><p>3D mRoPE + <code>image_url</code> run lazily on CPU by default (zero XTX VRAM, zero CUDA dependency). Optional <code>-DSCORIA_CUDA=ON</code> adds secondary NVIDIA GPU ViT &amp; prefill offload (tested on RTX 5060M).</p></div>
-      <div class="card feat"><h3>Live Dashboard &amp; Chat UI</h3><p>Zero-dependency browser dashboard (<code>tools/dashboard.py</code> on <code>:8095</code>) with live prefill/decode telemetry, VRAM controls, prefix-cache stats, and a lightweight browser chat UI (<code>tools/chat_ui.py</code> on <code>:8096</code>).</p></div>
-    </div>
-  </section>
+    <h2 id="notes">Implementation Notes</h2>
+    <ul class="plain">
+      <li><strong>Host-RAM QSA KV streaming:</strong> Qwen4's 10 QSA layers attend to top-2048 tokens per step. Full FP16/INT8 KV sits in mapped pinned host RAM while indexer keys stay in VRAM, fronted by a direct-mapped GPU hot-group cache. Bit-for-bit identical (<code>0.000e+00</code> max diff) to VRAM-only KV up to 1M context.</li>
+      <li><strong>Serving &amp; prefix cache:</strong> <code>tools/serve.py</code> + <code>scoria-serve</code> implement OpenAI streaming chat completions, thinking tags, <code>stop</code> sequences, JSON/XML <code>tool_calls</code>, instant cancel on disconnect, <code>/unload</code> &amp; <code>/load</code>, and a 512-token content-addressed SSD prefix cache.</li>
+      <li><strong>Vision &amp; optional 2nd GPU:</strong> 3D mRoPE + <code>image_url</code> run lazily on CPU by default (zero XTX VRAM, zero CUDA). Opt-in <code>-DSCORIA_CUDA=ON</code> supports secondary NVIDIA GPU ViT and prefill offload (tested on RTX 5060M only).</li>
+      <li><strong>Companion tools:</strong> zero-dependency live telemetry dashboard (<code>tools/dashboard.py</code> on <code>:8095</code>) and browser chat UI (<code>tools/chat_ui.py</code> on <code>:8096</code>).</li>
+    </ul>
+  </main>
 
   <footer>
-    <div>MIT License (engine) &middot; Apache-2.0 (Qwen4-35B-A3B weights) &middot; Inspired by <a href="https://github.com/jesdga95/basalt">Basalt</a></div>
-    <div><a href="https://github.com/thiefyzheng/scoria">GitHub</a> &middot; <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">Hugging Face</a> &middot; <a href="https://github.com/thiefyzheng/scoria/blob/main/scoria.nfo">scoria.nfo</a></div>
+    <span>MIT (engine) &middot; Apache-2.0 (Qwen4-35B-A3B weights)</span>
+    <span><a href="https://github.com/thiefyzheng/scoria">github</a> &middot; <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">huggingface</a> &middot; <a href="https://github.com/thiefyzheng/scoria/tree/main/docs">docs</a></span>
   </footer>
 </div>
 <script>
-const SUPPORT = "LICENSE config.json generation_config.json tokenizer_config.json tiktoken.model tokenization_qwen4.py encoding_qwen4.py processing_qwen4.py preprocessor_config.json processor_config.json qwen4_detector.py video_preprocessor_config.json";
-let state = { ram: "64", disp: "igpu" };
-function renderCmd() {
-  let pack, profile, why;
-  if (state.ram === "32") {
-    pack = "qwen4-35b-a3b-g4u5d5-i8g64.scoria";
-    profile = "ram32";
-    why = "Recommended for 32 GiB RAM: disables 20.3 GiB PLE mlock and keeps 65K INT8 KV in VRAM (zero pinned host KV).";
-  } else if (state.disp === "desktop") {
-    pack = "qwen4-35b-a3b-g4u5d5-i8g64.scoria";
-    profile = "desktop";
-    why = "Recommended for single-XTX desktop (no iGPU): keeps full FP16 KV in host RAM with a 2048-group GPU cache (~21.5 GiB total VRAM, zero KV-quant loss).";
+const SUP = "LICENSE config.json generation_config.json tokenizer_config.json tiktoken.model tokenization_qwen4.py encoding_qwen4.py processing_qwen4.py preprocessor_config.json processor_config.json qwen4_detector.py video_preprocessor_config.json";
+const st = { ram: "64", disp: "igpu" };
+function update() {
+  let pack, prof, why;
+  if (st.ram === "32") {
+    pack = "qwen4-35b-a3b-g4u5d5-i8g64.scoria"; prof = "ram32";
+    why = "32 GiB RAM: disables 20.3 GiB PLE mlock and keeps 65K INT8 KV in VRAM (zero pinned host KV).";
+  } else if (st.disp === "desktop") {
+    pack = "qwen4-35b-a3b-g4u5d5-i8g64.scoria"; prof = "desktop";
+    why = "no-iGPU desktop: keeps full FP16 KV in host RAM with 2048-group GPU cache (~21.5 GiB total VRAM, zero KV-quant loss).";
   } else {
-    pack = "qwen4-35b-a3b-g5u5d5-i8g64.scoria";
-    profile = "q5-stream";
-    why = "Flagship preset: 5.25 bpw all-q5g64 experts + 262K FP16 Host-RAM KV streaming (8192-group GPU cache).";
+    pack = "qwen4-35b-a3b-g5u5d5-i8g64.scoria"; prof = "q5-stream";
+    why = "flagship preset: 5.25 bpw all-q5g64 experts + 262K FP16 Host-RAM KV streaming (8192-group GPU cache).";
   }
-  document.getElementById("rec-why").textContent = why;
-  document.getElementById("cmd-run").textContent =
-    `# Download ${pack} + tokenizer (~5 MB) from Hugging Face
+  document.getElementById("why").textContent = "-> " + prof + " (" + pack + "): " + why;
+  document.getElementById("c2").textContent =
+    `hf download thiefyzheng/Qwen4-35B-A3B-scoria ${pack} ${SUP} --local-dir ./Qwen4-35B-A3B-scoria
 ` +
-    `hf download thiefyzheng/Qwen4-35B-A3B-scoria ${pack} ${SUPPORT} --local-dir ./Qwen4-35B-A3B-scoria
-
-` +
-    `# Launch OpenAI-compatible server on :8090 (CPU vision by default)
-` +
-    `python3 tools/serve.py ./Qwen4-35B-A3B-scoria/${pack} --model-dir ./Qwen4-35B-A3B-scoria --profile ${profile} --port 8090`;
+    `python3 tools/serve.py ./Qwen4-35B-A3B-scoria/${pack} --model-dir ./Qwen4-35B-A3B-scoria --profile ${prof} --port 8090`;
 }
-document.querySelectorAll("#ram-seg button").forEach(b => b.onclick = () => {
-  state.ram = b.dataset.ram;
-  document.querySelectorAll("#ram-seg button").forEach(x => x.classList.toggle("active", x === b));
-  renderCmd();
+document.querySelectorAll("[data-ram]").forEach(b => b.onclick = () => {
+  st.ram = b.dataset.ram;
+  document.querySelectorAll("[data-ram]").forEach(x => x.classList.toggle("on", x === b));
+  update();
 });
-document.querySelectorAll("#disp-seg button").forEach(b => b.onclick = () => {
-  state.disp = b.dataset.disp;
-  document.querySelectorAll("#disp-seg button").forEach(x => x.classList.toggle("active", x === b));
-  renderCmd();
+document.querySelectorAll("[data-disp]").forEach(b => b.onclick = () => {
+  st.disp = b.dataset.disp;
+  document.querySelectorAll("[data-disp]").forEach(x => x.classList.toggle("on", x === b));
+  update();
 });
-document.querySelectorAll(".copy").forEach(b => b.onclick = async () => {
-  const txt = document.getElementById(b.dataset.target).textContent;
-  try { await navigator.clipboard.writeText(txt); b.textContent = "Copied!"; setTimeout(() => b.textContent = "Copy", 1200); } catch {}
+document.querySelectorAll(".cp").forEach(b => b.onclick = async () => {
+  try { await navigator.clipboard.writeText(document.getElementById(b.dataset.t).textContent); b.textContent = "copied"; setTimeout(() => b.textContent = "copy", 1100); } catch {}
 });
-renderCmd();
+update();
 </script>
 </body>
 </html>
