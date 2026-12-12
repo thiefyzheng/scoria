@@ -276,6 +276,40 @@ def test_http_unload_proxies_backend_error(http):
     assert "<urlopen error" not in body["error"]
 
 
+def test_http_chat_and_favicon(http):
+    with urllib.request.urlopen(http + "/chat", timeout=10) as r:
+        assert r.headers["Content-Type"].startswith("text/html")
+        chat = r.read().decode()
+    assert 'href="/"' in chat and 'href="/chat"' in chat and "/v1/chat/completions" in chat
+    assert 'href="/favicon.svg"' in chat
+    with urllib.request.urlopen(http + "/favicon.svg", timeout=10) as r:
+        assert r.headers["Content-Type"] == "image/svg+xml"
+        svg = r.read().decode()
+    assert "<svg" in svg and "Scoria Logo" in svg
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/v1/../unload"),
+    ("POST", "/v1/%2e%2e/unload"),
+    ("GET", "/v1/../health"),
+    ("GET", "/v1/../api/stats"),
+    ("POST", "/v1/../api/unload"),
+])
+def test_http_v1_path_traversal_rejected(http, method, path):
+    req = urllib.request.Request(http + path, data=(b"{}" if method == "POST" else None), method=method)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=10)
+    assert e.value.code == 404
+
+
+def test_http_v1_proxy_offline_gives_502(http):
+    req = urllib.request.Request(http + "/v1/models", method="GET")
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=10)
+    body = json.load(e.value)
+    assert e.value.code == 502 and body["error"]["type"] == "proxy_error"
+
+
 # --------------------------------------------------------------------------- error sanitization & busy-phase cache bypass
 def test_cache_stats_sanitizes_errors_and_unloaded(monkeypatch):
     monkeypatch.setitem(D._cache_last, "data", None)

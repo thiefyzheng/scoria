@@ -14,8 +14,13 @@ live cards still; no rocm-smi -> sysfs fallback. Importable without side effects
 usage: dashboard.py [--port 8095] [--host 127.0.0.1] [--backend http://127.0.0.1:8090] [--log FILE]
                     [--cache-dir DIR]
 """
-import argparse, errno, glob, json, os, re, shutil, socket, subprocess, threading, time, urllib.error, urllib.request
+import argparse, errno, glob, json, os, re, shutil, socket, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import chat_ui
+except ImportError:
+    from tools import chat_ui
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                                    # .../scoria
@@ -523,33 +528,44 @@ def aggregate(recs):
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>scoria · stats</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
-:root{--bg:#0b0e14;--panel:#131a24;--panel2:#1c2534;--line:#243044;--fg:#e6edf3;--mute:#8b98ab;
---muted:#8b98ab;--acc:#f2a33c;--blue:#4aa3ff;--green:#3fb950;--purple:#b085f5;--orange:#f0883e;--warn:#d29922;--bad:#f85149}
+:root{color-scheme:dark;--bg:#0e1013;--card:#14171c;--panel:#14171c;--panel2:#0a0c0f;--rule:#252a33;--bd:#252a33;--line:#252a33;
+--txt:#d8dde4;--fg:#d8dde4;--mute:#858e9b;--muted:#858e9b;--red:#e03e2d;--acc:#e03e2d;--amber:#f59e0b;--blue:#58a6ff;
+--green:#63c78a;--purple:#b085f5;--orange:#f97316;--warn:#f59e0b;--bad:#e03e2d;
+--mono:'JetBrains Mono','Adwaita Mono','IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+--sans:'IBM Plex Sans',system-ui,-apple-system,Segoe UI,sans-serif}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.wrap{max-width:1180px;margin:0 auto;padding:18px 18px 50px}
-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
-h1{font-size:20px;margin:0;font-weight:650}
-h1 .dot{color:var(--acc)}
-.status{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mute)}
+html{background:var(--bg);color:var(--txt)}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
+.wrap{max-width:1180px;margin:0 auto;padding:20px 20px 56px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--bd);margin-bottom:18px}
+h1{font:700 18px/1 var(--mono);letter-spacing:.02em;margin:0;color:#f3f6fa;display:inline-flex;align-items:center;gap:8px}
+h1 img{display:block}
+h1 .dot{color:var(--red)}
+.nav{display:inline-flex;gap:0;font:12.5px/1 var(--mono)}
+.nav a{color:var(--muted);text-decoration:none;padding:5px 10px;border:1px solid var(--bd);background:var(--bg)}
+.nav a+a{border-left:none}
+.nav a:hover{color:var(--txt);border-color:#485161}
+.nav a.on{color:#fff;border-color:var(--red);background:#1b1314}
+.status{display:flex;align-items:center;gap:7px;font:12.5px/1.2 var(--mono);color:var(--mute)}
 .led{width:9px;height:9px;border-radius:50%;background:var(--bad);transition:background .2s,box-shadow .2s}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.55;transform:scale(1.18)}}
 .led.pulse{animation:pulse 1.4s ease-in-out infinite}
 .hdr-right{display:flex;align-items:center;gap:10px;margin-left:auto}
-#updated{color:var(--mute);font-size:12px}
-#updated.stale{color:var(--warn);font-weight:560}
-.btn{background:#1c2536;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;transition:background .15s,border-color .15s,opacity .15s}
-.btn:hover:not(:disabled){background:#243147;border-color:var(--mute)}
-.btn:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#updated{color:var(--mute);font:12px/1 var(--mono)}
+#updated.stale{color:var(--warn);font-weight:600}
+.btn{background:var(--card);color:var(--fg);border:1px solid var(--bd);padding:6px 12px;font:12.5px/1.2 var(--mono);cursor:pointer;transition:background .15s,border-color .15s,opacity .15s}
+.btn:hover:not(:disabled){background:#1b2028;border-color:#485161;color:#fff}
+.btn:focus-visible{outline:2px solid var(--red);outline-offset:2px}
 .btn:disabled{cursor:not-allowed;opacity:.55}
 .btn.warn{border-color:var(--warn)}
-.btn.warn:hover:not(:disabled){background:#2a2318;border-color:var(--warn)}
+.btn.warn:hover:not(:disabled){background:#241c0d;border-color:var(--warn)}
 .btn.ok{border-color:var(--green)}
-.btn.ok:hover:not(:disabled){background:#162920;border-color:var(--green)}
+.btn.ok:hover:not(:disabled){background:#12241b;border-color:var(--green)}
 .btn.sm{padding:4px 9px;font-size:12px}
 .btn.full{width:100%;padding:7px 12px}
-.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#2b1518;border:1px solid #6e2b30;color:#ffb4b0;border-radius:10px;padding:9px 14px;margin-bottom:14px;font-size:13px}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#241214;border:1px solid var(--red);color:#ffb4ae;padding:9px 14px;margin-bottom:14px;font:13px/1.4 var(--mono)}
 .banner-x{background:none;border:none;color:inherit;font-size:18px;line-height:1;cursor:pointer;padding:0 4px;opacity:.8}
 .banner-x:hover{opacity:1}
 .grid{display:grid;gap:14px}
@@ -559,41 +575,43 @@ h1 .dot{color:var(--acc)}
 .cards{grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-bottom:14px}
 .charts{grid-template-columns:1fr 1fr}
 @media(max-width:840px){.charts{grid-template-columns:1fr}}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.card h2{margin:0 0 10px;font-size:11.5px;text-transform:uppercase;letter-spacing:.9px;color:var(--mute);font-weight:600}
-.kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
-.kpi .v{font-size:23px;font-weight:680;font-variant-numeric:tabular-nums;line-height:1.15}
-.kpi .v small{font-size:13px;color:var(--mute);font-weight:500}
-.kpi .l{color:var(--mute);font-size:12px;margin-top:3px}
-.kpi .s{color:var(--mute);font-size:11px;margin-top:2px}
-.row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-variant-numeric:tabular-nums}
+.card{background:var(--card);border:1px solid var(--bd);padding:14px 16px}
+.card h2{margin:0 0 10px;font:600 12px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--mute);padding-bottom:6px;border-bottom:1px solid var(--bd)}
+.card h2::before{content:"// ";color:var(--red)}
+.kpi{background:var(--card);border:1px solid var(--bd);padding:12px 14px}
+.kpi .v{font:700 22px/1.15 var(--mono);font-variant-numeric:tabular-nums;color:#f3f6fa}
+.kpi .v small{font-size:12px;color:var(--mute);font-weight:500}
+.kpi .l{color:var(--mute);font:12px/1.3 var(--mono);margin-top:4px}
+.kpi .s{color:var(--mute);font:11px/1.35 var(--mono);margin-top:3px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;font:13px/1.45 var(--mono);font-variant-numeric:tabular-nums}
 .row .k{color:var(--muted)}
-.row .v{font-weight:560}
-.bar{height:7px;border-radius:4px;background:var(--panel2);overflow:hidden;margin-top:6px}
-.bar>i{display:block;height:100%;border-radius:4px}
-.big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}
-.sub{color:var(--muted);font-size:12px}
+.row .v{font-weight:560;color:#edf1f7}
+.bar{height:6px;background:var(--panel2);border:1px solid var(--bd);overflow:hidden;margin-top:6px}
+.bar>i{display:block;height:100%}
+.big{font:700 26px/1.15 var(--mono);font-variant-numeric:tabular-nums;color:#f3f6fa}
+.sub{color:var(--muted);font:12px/1.4 var(--mono)}
 .path{overflow-wrap:anywhere;word-break:break-word}
 svg{display:block;width:100%;height:auto}
 svg.donut-svg{width:180px;height:180px;flex-shrink:0}
-.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--muted)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font:12px/1.3 var(--mono);color:var(--muted)}
 .legend span{display:inline-flex;align-items:center;gap:6px}
-.sw{width:11px;height:11px;border-radius:3px;display:inline-block}
-table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
-th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
-th{color:var(--mute);font-weight:600;text-transform:uppercase;font-size:10.5px;letter-spacing:.5px}
+.sw{width:10px;height:10px;display:inline-block}
+table{width:100%;border-collapse:collapse;font:12.5px/1.45 var(--mono);font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--bd);white-space:nowrap}
+th{color:var(--mute);font-weight:600;text-transform:uppercase;font-size:11px;letter-spacing:.05em}
 td:first-child,th:first-child{text-align:left}
 tbody tr:hover{background:rgba(255,255,255,.03)}
 tbody tr:last-child td{border-bottom:none}
-.tag{padding:1px 8px;border-radius:20px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
-.tag.stop{color:var(--green);border-color:#1d4432}
-.tag.length{color:var(--warn);border-color:#4d3820}
-.tag.tool_calls{color:var(--blue);border-color:#1e3a5f}
-.tag.error{color:var(--bad);border-color:#5c2424}
-.foot{color:var(--muted);font-size:11.5px;margin-top:22px;text-align:center}
+.tag{padding:1px 6px;font:11px/1.3 var(--mono);border:1px solid var(--bd);background:var(--bg);color:var(--muted)}
+.tag.stop{color:var(--green);border-color:#234a35}
+.tag.length{color:var(--warn);border-color:#573c12}
+.tag.tool_calls{color:var(--blue);border-color:#234063}
+.tag.error{color:var(--bad);border-color:#632420}
+.foot{color:var(--muted);font:11.5px/1.4 var(--mono);margin-top:22px;padding-top:12px;border-top:1px solid var(--bd);text-align:center}
 </style></head><body><div class="wrap">
 <header>
-  <h1>scoria <span class="dot">·</span> stats</h1>
+  <h1><img src="/favicon.svg" alt="" width="20" height="20">scoria <span class="dot">·</span> stats</h1>
+  <nav class="nav" aria-label="Views"><a href="/" class="on">Dashboard</a><a href="/chat">Chat</a></nav>
   <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
   <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
   <div class="hdr-right">
@@ -614,7 +632,7 @@ tbody tr:last-child td{border-bottom:none}
 
 <div class="grid charts" style="margin-bottom:14px">
   <div class="card"><h2>Decode speed &amp; cache reuse — last 150 requests</h2><div id="ch-speed"></div>
-    <div class="legend"><span><i class="sw" style="background:#f2a33c"></i>tok/s (left)</span>
+    <div class="legend"><span><i class="sw" style="background:var(--amber)"></i>tok/s (left)</span>
     <span><i class="sw" style="background:var(--blue)"></i>prefix reused % (right)</span></div></div>
   <div class="card"><h2>Decode speed distribution</h2><div id="ch-hist"></div><div class="sub" id="hist-note" style="margin-top:8px"></div></div>
 </div>
@@ -647,7 +665,7 @@ const fmtAxisTime=(t,span)=>{const d=new Date(t*1000),p=x=>String(x).padStart(2,
   if(span<600)return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
   return p(d.getHours())+':'+p(d.getMinutes());};
 const clock=t=>t?new Date(t*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
-const AMBER='#f2a33c',BLUE='#4aa3ff',GREEN='#3fb950',PURPLE='#b085f5',ORANGE='#f0883e',GRID='#243044',MUTE='#8b98ab';
+const AMBER='#f59e0b',BLUE='#58a6ff',GREEN='#63c78a',PURPLE='#b085f5',ORANGE='#f97316',GRID='#252a33',MUTE='#858e9b';
 const ACTIVE_PHASES=new Set(['prefilling','decoding','vision']);
 
 let _busy=false,_switching=false,_paused=false,_lastSrv=null;
@@ -889,7 +907,7 @@ function renderHist(h){
     const c=h.counts[i],bh=c/max*(H-P.t-P.b),cx=P.l+(i+0.5)*bw,x=cx-barW/2,y=H-P.b-bh;
     const lo=h.labels[i],hi=h.bw?Math.round(lo+h.bw):lo;
     const tip=n>1?`${lo}–${hi} ${h.unit}: ${c} req`:`${lo} ${h.unit}: ${c} req`;
-    g+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0,bh).toFixed(1)}" rx="3" fill="${AMBER}" opacity="0.85"><title>${esc(tip)}</title></rect>`;
+    g+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0,bh).toFixed(1)}" rx="1" fill="${AMBER}" opacity="0.85"><title>${esc(tip)}</title></rect>`;
     if(c>0)g+=`<text x="${cx.toFixed(1)}" y="${(y-4).toFixed(1)}" fill="${MUTE}" font-size="10" text-anchor="middle">${c}</text>`;
     g+=`<text x="${cx.toFixed(1)}" y="${H-10}" fill="${MUTE}" font-size="10" text-anchor="middle">${h.labels[i]}</text>`;
   }
@@ -926,7 +944,7 @@ function renderPhase(ph){
   legend+='</div>';
   el.innerHTML=`<div style="display:flex;gap:20px;align-items:center;flex-wrap:wrap">
     <svg class="donut-svg" width="180" height="180" viewBox="0 0 180 180">${paths}
-      <text x="90" y="86" fill="#e6edf3" font-size="19" font-weight="700" text-anchor="middle"><title>${esc(fmt(total)+' tokens')}</title>${fmtCompact(total)}</text>
+      <text x="90" y="86" fill="#d8dde4" font-size="19" font-weight="700" text-anchor="middle"><title>${esc(fmt(total)+' tokens')}</title>${fmtCompact(total)}</text>
       <text x="90" y="104" fill="${MUTE}" font-size="11" text-anchor="middle">tokens</text></svg>
     <div style="flex:1;min-width:160px">${legend}</div></div>`;
 }
@@ -987,13 +1005,36 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0].rstrip("/")
+        sp = urllib.parse.urlsplit(self.path)
+        raw_path = urllib.parse.unquote(sp.path)
         try:
+            if raw_path.startswith("/v1/"):
+                v1_path, query = chat_ui.normalize_v1_path(self.path)
+                if v1_path is None:
+                    return self._json(404, {"error": "not found"})
+                return chat_ui.proxy_v1(self, BE, "GET", v1_path, query)
+            path = raw_path.rstrip("/")
             if path in ("", "/index.html"):
                 b = PAGE.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            elif path == "/chat":
+                b = chat_ui.HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            elif path == "/favicon.svg":
+                b = chat_ui.logo_svg()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Cache-Control", "public, max-age=3600")
                 self.send_header("Content-Length", str(len(b)))
                 self.end_headers()
                 self.wfile.write(b)
@@ -1012,8 +1053,15 @@ class H(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        path = self.path.split("?", 1)[0].rstrip("/")
+        sp = urllib.parse.urlsplit(self.path)
+        raw_path = urllib.parse.unquote(sp.path)
         try:
+            if raw_path.startswith("/v1/"):
+                v1_path, query = chat_ui.normalize_v1_path(self.path)
+                if v1_path is None:
+                    return self._json(404, {"error": "not found"})
+                return chat_ui.proxy_v1(self, BE, "POST", v1_path, query)
+            path = raw_path.rstrip("/")
             if path in ("/api/unload", "/api/load"):
                 ep = "/unload" if path == "/api/unload" else "/load"
                 try:

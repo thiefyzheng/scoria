@@ -318,11 +318,18 @@ def req(port, method, path, body=None, headers=None):
 
 
 def test_serves_page(ui):
-    for path in ("/", "/index.html", "/?x=1"):
+    for path in ("/", "/index.html", "/chat", "/?x=1"):
         r, data = req(ui, "GET", path)
         assert r.status == 200
         assert r.getheader("Content-Type").startswith("text/html")
         assert data.decode() == chat_ui.PAGE
+
+
+def test_serves_favicon_svg(ui):
+    r, data = req(ui, "GET", "/favicon.svg")
+    assert r.status == 200
+    assert r.getheader("Content-Type") == "image/svg+xml"
+    assert b"<svg" in data and b"Scoria Logo" in data
 
 
 def test_unknown_paths_404(ui, backend):
