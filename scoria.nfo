@@ -1,0 +1,55 @@
+                                                                                
+  ███████╗ ██████╗ ██████╗ ██████╗ ██╗ █████╗                                   
+  ██╔════╝██╔════╝██╔═══██╗██╔══██╗██║██╔══██╗                                  
+  ███████╗██║     ██║   ██║██████╔╝██║███████║   Qwen4-35B-A3B // gfx1100       
+  ╚════██║██║     ██║   ██║██╔══██╗██║██╔══██║   C++/HIP Inference Engine       
+  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.1 :: Single RX 7900 XTX     
+  ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝                                  
+                                                                                
+  ============================================================================  
+               AMD RADEON RX 7900 XTX  (REFERENCE MBA EDITION)                  
+  ============================================================================  
+                                                                                
+        +------------------------------------------------------------+          
+        |  [==]  [==]           R A D E O N           ///            |          
+        |  8pin  8pin         RX  7900  XTX           ///  <-- red   |          
+      +-+------------------------------------------------------------+-+        
+      |#|  .--------.      .--------.      .--------.   |||||||||||| |#|        
+      |#| /  \\  //  \    /  \\  //  \    /  \\  //  \  |||||||||||| |#|        
+      |#| |  -(())-  |    |  -(())-  |    |  -(())-  |  |  NAVI31  | |#|        
+      |#| \  //  \\  /    \  //  \\  /    \  //  \\  /  |||||||||||| |#|        
+      |#|  '--------'      '--------'      '--------'   |||||||||||| |#|        
+      +-+-------+--------------------------------------------+-------+-+        
+                |  ||||||||||||||||||||||||||||||  |||||||   |                  
+                +--+------------------------------+-------+--+                  
+                        PCIe 4.0 x16  //  24 GiB GDDR6                          
+                                                                                
+  ============================================================================  
+  [ HARDWARE TARGET ]                                                           
+    GPU          : AMD Radeon RX 7900 XTX (Navi 31 / gfx1100 / RDNA 3)          
+    Compute      : 96 CUs (6144 SPs) // wave32 // v_wmma_f32_16x16x16_f16       
+    Memory       : 24 GiB GDDR6 @ 960 GB/s // 96 MiB Infinity Cache (MALL)      
+    Host RAM     : 48-64 GiB recommended (32 GiB supported via --profile ram32) 
+    CUDA Needed  : NONE (pure ROCm/HIP; optional 2nd NVIDIA GPU offload opt-in) 
+                                                                                
+  [ MEASURED NUMBERS (SINGLE RX 7900 XTX) ]                                     
+    Plain Decode : ~174 tok/s  (lm_head q6g32: 967 GB/s, 427 us)                
+    MTP Decode   : 190 - 290 tok/s  (224.6 tok/s avg in multi-turn Pi SWE)      
+    Prefill      : 4,817 tok/s @ 8K (FP16 KV) // 5,050 tok/s @ 32K (INT8 KV)    
+    1M Context   : 74.8 tok/s in 22.3 GiB VRAM (Host-RAM QSA KV, bit-exact)     
+                                                                                
+  [ QUICK START ]                                                               
+    $ git clone https://github.com/thiefyzheng/scoria.git && cd scoria          
+    $ cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100                     
+    $ cmake --build build -j                                                    
+    $ python3 tools/serve.py --setup                                            
+                                                                                
+  [ WEIGHTS & LINKS ]                                                           
+    Code         : https://github.com/thiefyzheng/scoria                        
+    Packs (HF)   : https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria      
+    License      : MIT (engine) // Apache-2.0 (Qwen4-35B-A3B weights)           
+                                                                                
+  [ GREETZ ]                                                                    
+    Inspired by Basalt. Hand-tuned for RDNA 3 with zero FP8 hardware and        
+    pure stubbornness.                                                          
+  ============================================================================  

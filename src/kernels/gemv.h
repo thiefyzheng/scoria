@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(32 * WPB) q6k(const uint8_t* __restrict__ W, c
 }
 
 // Small bf16 GEMV: y[n] = W[n] . x, wave per row, K % 256 == 0. grid ceil(N/8), block 256.
-__global__ void __launch_bounds__(256) bf16(const uint16_t* __restrict__ W, const float* __restrict__ x,
+static __global__ void __launch_bounds__(256) bf16(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                             float* __restrict__ y, int N, int K) {
     const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= N) return;
@@ -279,7 +279,7 @@ __global__ void __launch_bounds__(256) bf16(const uint16_t* __restrict__ W, cons
 }
 
 // argmax over n floats, one block of 1024 (two-pass not needed for 248k: strided scan)
-__global__ void __launch_bounds__(1024) argmax(const float* __restrict__ x, int n, int* __restrict__ out,
+static __global__ void __launch_bounds__(1024) argmax(const float* __restrict__ x, int n, int* __restrict__ out,
                                                float* __restrict__ outv) {
     __shared__ float bv[32];
     __shared__ int bi[32];

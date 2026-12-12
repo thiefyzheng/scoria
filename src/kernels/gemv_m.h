@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(32 * WPB) q6k_m(const uint8_t* __restrict__ W,
 }
 
 // argmax over M rows of n floats (row m at x + m * xs): grid M, block 1024. Same tie rule as argmax.
-__global__ void __launch_bounds__(1024) argmax_m(const float* __restrict__ x, size_t xs, int n, int* __restrict__ out) {
+static __global__ void __launch_bounds__(1024) argmax_m(const float* __restrict__ x, size_t xs, int n, int* __restrict__ out) {
     const float* xr = x + blockIdx.x * xs;
     __shared__ float bv[32];
     __shared__ int bi[32];
