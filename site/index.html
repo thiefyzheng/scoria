@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>scoria — Qwen4-35B-A3B on a single RX 7900 XTX</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="canonical" href="https://scoria.wzh.ng/">
 <meta name="description" content="Single-model C++/HIP inference engine for Qwen4-35B-A3B on AMD RX 7900 XTX (24 GiB, gfx1100). 5.25 bpw (Q5), 262K-1M context, 174-290 tok/s decode, 5,050 tok/s prefill.">
 <style>
@@ -28,7 +29,7 @@ code{font-size:13px;color:#edf1f7;background:var(--bg2);padding:1px 5px;border:1
 .wrap{max-width:860px;margin:0 auto;padding:32px 20px 72px}
 
 header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--rule);margin-bottom:28px}
-.title{font:700 18px/1 var(--mono);letter-spacing:.02em}
+.title{font:700 18px/1 var(--mono);letter-spacing:.02em;display:flex;align-items:center;gap:9px}
 .title .ver{font-weight:400;font-size:13px;color:var(--dim);margin-left:8px}
 .links{display:flex;gap:16px;flex-wrap:wrap;font:13px/1 var(--mono)}
 .links a{color:var(--dim);text-decoration:none}
@@ -92,7 +93,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
 <body>
 <div class="wrap">
   <header>
-    <div class="title">scoria<span class="ver">v0.1.0 &middot; gfx1100</span></div>
+    <div class="title"><img src="/favicon.svg" alt="" width="22" height="22">scoria<span class="ver">v0.1.0 &middot; gfx1100</span></div>
     <nav class="links">
       <a href="#bench">benchmarks</a>
       <a href="#setup">setup</a>
