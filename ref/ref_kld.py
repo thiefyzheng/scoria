@@ -150,8 +150,24 @@ def by_layer(enc, layer_idx):
     raise ValueError(f"recipe {enc} does not cover layer {layer_idx}")
 
 
+def hadamard(K, seed):
+    """orthonormal random-sign Hadamard R = H_K diag(s) / sqrt(K) (Sylvester; K a power of 2), float32"""
+    H = torch.ones(1, 1, dtype=torch.float64)
+    while H.shape[0] < K:
+        H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)], 0)
+    g = torch.Generator().manual_seed(seed)
+    s = (torch.randint(0, 2, (K,), generator=g) * 2 - 1).double()
+    return (H * s[None, :] / K ** 0.5).float()
+
+
 def fq_expert(w, enc, layer_idx, which):
     enc = by_layer(enc, layer_idx)
+    if enc.startswith("R"):   # R<enc>: quantize W R^T (R a random-sign Hadamard on the input dim), rotate back.
+        # Same as the engine rotating each expert's input x -> R x at runtime and storing Q(W R^T).
+        K = w.shape[-1]
+        R = hadamard(K, 1000 + layer_idx)
+        wr = (w.float().reshape(-1, K) @ R.T).reshape(w.shape)
+        return (fq_expert(wr, enc[1:], layer_idx, which).float().reshape(-1, K) @ R).reshape(w.shape)
     m = re.fullmatch(r"(Q[3-6]_K|IQ4_XS|Q8_0)(w?)", enc)   # llama.cpp's quantizer; ...w: with our imatrix
     if m:
         import ggml_q, hashlib
