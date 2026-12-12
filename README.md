@@ -75,6 +75,19 @@ python convert/convert.py --model Qwen4-35B-A3B --out model-q5k.scoria \
 python tools/serve.py model-q5k.scoria --profile q5k-max --port 8090
 ```
 
+### Converting finetuned / uncensored / custom Qwen4-35B-A3B checkpoints
+
+Any Hugging Face BF16 `Qwen4-35B-A3B` derivative works with `convert/convert.py`:
+
+```bash
+# 5.25 bpw flagship (q5-stream)
+python convert/convert.py --model /path/to/custom-Qwen4-35B-A3B --out custom-q5.scoria --profile q5-stream
+
+# 5.00 bpw (g4u5d5, -1 GiB VRAM for desktop/ram32; add --head-enc q6g32 to save another 106 MiB at +0.00095 KLD)
+python convert/convert.py --model /path/to/custom-Qwen4-35B-A3B --out custom-g4u5d5.scoria \
+    --expert-gate q4g32 --expert-up q5g64 --expert-down q5g64
+```
+
 ### No-iGPU / Desktop VRAM & 32 GiB RAM presets
 
 - **No-iGPU desktop (`--profile desktop`):** When your single RX 7900 XTX also drives your display compositor, `--profile desktop` keeps full FP16 KV streaming in host RAM while shrinking the GPU hot-group cache to 2048 groups (**-510 MiB VRAM**, 256K default context). Pair it with a `g4u5d5` pack for **~21.5 GiB** total VRAM:

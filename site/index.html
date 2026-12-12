@@ -226,6 +226,17 @@ pip install -r requirements.txt huggingface_hub</pre></div>
       <div class="code"><button class="cp" data-t="c2">copy</button><pre id="c2"></pre></div>
     </div>
 
+    <h2 id="quant">Build Your Own .scoria Quant (Finetunes / Custom Models)</h2>
+    <p class="note">Any Qwen4-35B-A3B HF BF16 checkpoint (finetuned, abliterated/uncensored, or custom) can be packed directly with <code>convert/convert.py</code>:</p>
+    <div class="code"><button class="cp" data-t="c3">copy</button><pre id="c3"># Flagship 5.25 bpw (all-q5g64 experts + i8g64 dense)
+python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-q5.scoria --profile q5-stream
+
+# Smaller 5.00 bpw (g4u5d5, ~1 GiB less VRAM for desktop / 32 GiB RAM; add --head-enc q6g32 for -106 MiB more)
+python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-g4u5d5.scoria --expert-gate q4g32 --expert-up q5g64 --expert-down q5g64
+
+# Maximum quality 5.50 bpw (repack Q5_K experts from any Qwen4-35B-A3B GGUF)
+python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-q5k.scoria --profile q5k-max --experts-gguf /path/to/model-Q5_K-00001.gguf</pre></div>
+
     <h2 id="notes">Implementation Notes</h2>
     <ul class="plain">
       <li><strong>Host-RAM QSA KV streaming:</strong> Qwen4's 10 QSA layers attend to top-2048 tokens per step. Full FP16/INT8 KV sits in mapped pinned host RAM while indexer keys stay in VRAM, fronted by a direct-mapped GPU hot-group cache. Bit-for-bit identical (<code>0.000e+00</code> max diff) to VRAM-only KV up to 1M context.</li>

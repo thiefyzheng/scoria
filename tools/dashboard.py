@@ -448,6 +448,21 @@ def _pct(vals, p):
     return v[max(0, min(len(v) - 1, i))]
 
 
+def filter_records(recs, window="all", now=None):
+    """Filter request records by stats window: '50', '200', '24h', or 'all'."""
+    if not recs or window in (None, "", "all"):
+        return recs
+    ordered = sorted(recs, key=lambda r: r.get("t") or 0)
+    if window == "50":
+        return ordered[-50:]
+    if window == "200":
+        return ordered[-200:]
+    if window == "24h":
+        cutoff = (time.time() if now is None else now) - 86400
+        return [r for r in ordered if (r.get("t") or 0) >= cutoff]
+    return recs
+
+
 def aggregate(recs):
     now = time.time()
 
@@ -476,7 +491,12 @@ def aggregate(recs):
     pf = [r["prefilled"] / (r["prefill_ms"] / 1000) for r in recs
           if r.get("prefill_ms") and r.get("prefilled")]
     tot_ms = sum(r.get("prefill_ms") or 0 for r in recs)
+    big_recs = [r for r in recs if (r.get("prefilled") or 0) >= 256 and (r.get("prefill_ms") or 0) > 0]
+    big_tok = sum(r.get("prefilled") or 0 for r in big_recs)
+    big_ms = sum(r.get("prefill_ms") or 0 for r in big_recs)
     agg["prefill_tps"] = {"overall": round(agg["total_prefilled"] / (tot_ms / 1000), 1) if tot_ms else None,
+                          "large": round(big_tok / (big_ms / 1000), 1) if big_ms else None,
+                          "large_n": len(big_recs),
                           "avg": round(sum(pf) / len(pf), 1) if pf else None,
                           "best": round(max(pf), 1) if pf else None}
 
@@ -565,6 +585,8 @@ h1 .dot{color:var(--red)}
 .btn.ok:hover:not(:disabled){background:#12241b;border-color:var(--green)}
 .btn.sm{padding:4px 9px;font-size:12px}
 .btn.full{width:100%;padding:7px 12px}
+.sel{background:var(--card);border:1px solid var(--bd);color:var(--txt);padding:4px 7px;font:12px/1.2 var(--mono);cursor:pointer}
+.sel:hover{border-color:#485161}
 .banner{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#241214;border:1px solid var(--red);color:#ffb4ae;padding:9px 14px;margin-bottom:14px;font:13px/1.4 var(--mono)}
 .banner-x{background:none;border:none;color:inherit;font-size:18px;line-height:1;cursor:pointer;padding:0 4px;opacity:.8}
 .banner-x:hover{opacity:1}
@@ -615,6 +637,16 @@ tbody tr:last-child td{border-bottom:none}
   <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
   <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
   <div class="hdr-right">
+    <select id="sel-win" class="sel" aria-label="Stats window" onchange="changePrefs()">
+      <option value="50">Last 50</option>
+      <option value="200">Last 200</option>
+      <option value="24h">Last 24h</option>
+      <option value="all">All time</option>
+    </select>
+    <select id="sel-pf" class="sel" aria-label="Prefill metric" onchange="changePrefs()">
+      <option value="large">Prefill: &ge;256 tok</option>
+      <option value="overall">Prefill: all deltas</option>
+    </select>
     <span id="updated"></span>
     <button id="btn-pause" type="button" class="btn sm" onclick="togglePause()" aria-pressed="false">Pause</button>
   </div>
@@ -668,7 +700,16 @@ const clock=t=>t?new Date(t*1000).toLocaleTimeString([],{hour:'2-digit',minute:'
 const AMBER='#f59e0b',BLUE='#58a6ff',GREEN='#63c78a',PURPLE='#b085f5',ORANGE='#f97316',GRID='#252a33',MUTE='#858e9b';
 const ACTIVE_PHASES=new Set(['prefilling','decoding','vision']);
 
-let _busy=false,_switching=false,_paused=false,_lastSrv=null;
+let _busy=false,_switching=false,_paused=false,_lastSrv=null,_lastData=null;
+let _win=(()=>{try{return localStorage.getItem('scoria_dash_win')||'50';}catch{return '50';}})();
+let _pfMode=(()=>{try{return localStorage.getItem('scoria_dash_pf')||'large';}catch{return 'large';}})();
+
+function changePrefs(){
+  _win=$('#sel-win').value;
+  _pfMode=$('#sel-pf').value;
+  try{localStorage.setItem('scoria_dash_win',_win);localStorage.setItem('scoria_dash_pf',_pfMode);}catch{}
+  load();
+}
 
 function showBanner(msg){$('#banner-msg').textContent=msg;$('#banner').style.display='flex';}
 function hideBanner(){$('#banner').style.display='none';$('#banner-msg').textContent='';}
@@ -685,9 +726,10 @@ function togglePause(){
 async function load(){
   if(_busy)return;_busy=true;
   try{
-    const r=await fetch('/api/stats',{cache:'no-store'});
+    const r=await fetch('/api/stats?window='+encodeURIComponent(_win),{cache:'no-store'});
     if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
+    _lastData=d;
     render(d);
     const u=$('#updated');
     if(_paused){u.classList.add('stale');u.textContent='paused';}
@@ -759,11 +801,17 @@ function render(d){
   }else{b.style.display='none';}
   $('#src').textContent='log '+d.log+(d.gpu&&d.gpu.source?' · '+d.gpu.source:'');
   const p=d.prefix||{};
+  const pfVal=_pfMode==='large'?(a.prefill_tps.large!=null?a.prefill_tps.large:a.prefill_tps.overall):a.prefill_tps.overall;
+  const pfLbl=_pfMode==='large'?'prefill (&ge;256 tok)':'prefill (all deltas)';
+  const pfSub=_pfMode==='large'
+    ?('best '+f0(a.prefill_tps.best)+' · all deltas '+f0(a.prefill_tps.overall)+' ('+fmt(a.prefill_tps.large_n)+' large)')
+    :('best '+f0(a.prefill_tps.best)+' · &ge;256 tok '+f0(a.prefill_tps.large)+' tok/s');
+  const winTag=d.window&&d.window!=='all'?('window '+d.window+' of '+fmt(d.total_logged)):(fmt(a.h24.n)+' in last 24 h');
   $('#kpis').innerHTML=
-    kpi(fmt(a.requests),'requests','<div class="s">'+fmt(a.h24.n)+' in last 24 h</div>')+
+    kpi(fmt(a.requests),'requests','<div class="s">'+winTag+'</div>')+
     kpi(fmt(a.total_gen),'tokens generated','<div class="s">'+fmt(a.total_prompt)+' prompt tokens</div>')+
     kpi(f1(a.tok_s.avg)+' <small>tok/s</small>','avg decode speed','<div class="s">best '+f1(a.tok_s.best)+' · med '+f1(a.tok_s.med)+' · p90 '+f1(a.tok_s.p90)+'</div>')+
-    kpi(f0(a.prefill_tps.overall)+' <small>tok/s</small>','prefill throughput','<div class="s">best request '+f0(a.prefill_tps.best)+' tok/s</div>')+
+    kpi(f0(pfVal)+' <small>tok/s</small>',pfLbl,'<div class="s">'+pfSub+'</div>')+
     kpi(pctv(a.accept_rate),'MTP accept rate','<div class="s">'+fmt(a.total_accepted)+' of '+fmt(a.total_drafted)+' drafted</div>')+
     kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">prefix hit rate '+pctv(p.hit_rate)+' (last '+fmt(p.recent_n)+': '+pctv(p.recent_hit_rate)+')</div>');
   renderGpu(d.gpu);renderCache(d.cache,d.prefix);renderSsd(d.ssd);renderServer(sv);
@@ -979,6 +1027,7 @@ function renderTable(rows){
   t.innerHTML=h+'</tbody>';
 }
 
+$('#sel-win').value=_win;$('#sel-pf').value=_pfMode;
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!_paused)load();});
 load();setInterval(()=>{if(!_paused&&!document.hidden)load();},2000);
 </script></body></html>"""
@@ -1039,11 +1088,16 @@ class H(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b)
             elif path == "/api/stats":
+                qs = urllib.parse.parse_qs(sp.query)
+                win = (qs.get("window") or ["all"])[0]
+                if win not in ("all", "50", "200", "24h"):
+                    win = "all"
                 LOG.refresh()
-                recs = LOG.snapshot()
+                all_recs = LOG.snapshot()
+                recs = filter_records(all_recs, win)
                 agg, hist, timeline, recent = aggregate(recs)
                 srv = server_info()
-                self._json(200, {"now": time.time(), "log": A.log,
+                self._json(200, {"now": time.time(), "log": A.log, "window": win, "total_logged": len(all_recs),
                                  "server": srv, "cache": cache_stats(srv), "ssd": ssd_stats(),
                                  "prefix": prefix_metrics(recs), "gpu": gpu_stats(),
                                  "agg": agg, "hist": hist, "timeline": timeline, "recent": recent})
