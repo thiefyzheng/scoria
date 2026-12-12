@@ -62,6 +62,32 @@ expert selection": keeps the router at 8 bits and aligns router logits (MSE + KL
 7. **Calibration sensitivity.** GPTQ fits its calibration text more than AWQ does. Keep scoring on held-out wikitext
    and code; widen the calibration mix if wikitext regresses.
 
+## Other quant families and published numbers on this model (2026-12-13)
+
+Published numbers use other rulers (dataset, ctx, reference) and are not comparable to ours in absolute terms: Unsloth
+lists UD-Q4_K_XL at KLD 0.0375 where our 24x512 code ruler gives 0.0162. Use them for orderings only.
+
+- **EXL3 vs GGUF (dense, Atomic Chat blog):** EXL3 4.00 bpw KLD 0.0248 at 5.79 GiB vs Q4_K_M 0.0398 at 6.62 GiB;
+  EXL3 5.00 bpw 0.00946 vs Q6_K 0.00918. Rotation + trellis + LDLQ at 5 bpw matches Q6_K (6.56 bpw): about a bit
+  saved. No MoE table found; one project (lumen LTQ) reports trailing EXL3 on MoE.
+- **Newer codebook papers (2026 preprints):** QAM-W (2D codebook + Hadamard + AWQ scaling) trails QTIP at 4 bits;
+  BCJR-QAT and Leech-lattice work (LLVQ, Tetra) target 2-2.7 bits. Nothing found that beats QTIP/EXL3 at 4-5 bits.
+- **ik_llama.cpp IQK types:** IQ4_KS 4.25 bpw, IQ5_K 5.5 bpw, trellis IQ4_KT 4.0 bpw; the author reports IQ5_K's
+  rounding error 40% below Q5_K_S (his own metric, not KLD). Candidate to measure: IQ5_KS/IQ4_KS on our ruler.
+- **Unsloth's Qwen4-35B-A3B table (their ruler):** UD-IQ4_XS 0.0532, UD-IQ4_NL 0.0474, UD-Q4_K_M 0.0387, UD-Q4_K_XL
+  0.0375, UD-Q5_K_S 0.0319, UD-Q5_K_XL 0.0278, UD-Q6_K 0.0259, UD-Q8_K_XL 0.0171. The flat tail (Q5 -> Q8 only
+  0.028 -> 0.017) is the routing-flip floor.
+- **dymoo/Qwen4-35B-A3B-Sensitivity (llama.cpp, e2e band swaps Q4_K -> IQ3_S):** middle layers 20-29 are the most
+  sensitive band (2.5x layers 0-9); down >> gate > up: all 40 ffn_up_exps Q4_K -> IQ4_XS saved 335 MB for -0.00009
+  dKLD (noise), the same cut on gate cost +0.004. hc_* tensors are the most sensitive per byte (keep Q8). Single-layer
+  probes mislead (routing flips: perturbing L0 alone gives KL 0.05, L39 0.0008).
+  Lead for the allocator: up_proj can drop to ~4.25 bpw nearly free; spend the bits on down and layers 10-29.
+- A community GPTQ-based GGUF claims lower KLD than UD-Q4_K_XL at the same size (0.0647 vs 0.0812, self-reported).
+
+Sources: https://atomic.chat/blog/guides/exl3-vs-gguf , https://arxiv.org/abs/2605.26339 ,
+https://github.com/ikawrakow/ik_llama.cpp/discussions/8 , https://github.com/lifeidle/Qwen4-35B-A3B-Benchmarks ,
+https://huggingface.co/dymoo/Qwen4-35B-A3B-Sensitivity , https://huggingface.co/ngquocvinh/Qwen4-35B-A3B-GGUF
+
 ## Sources
 
 - exllamav3 README and docs: https://github.com/turboderp-org/exllamav3 (doc/convert.md, doc/optimize.md)
