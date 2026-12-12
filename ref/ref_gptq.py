@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""GPTQ rounding for the routed experts, in the q5g64 format (scoria_pack.enc_q5g64 layout, kernels unchanged).
+
+Runs the BF16 model layer by layer over a calibration text (as ref_imatrix.py) and, for every routed expert, accumulates
+the Hessian of its output error: H = sum over routed tokens of (r x)(r x)^T, with r the token's routing weight (the
+expert's output is scaled by r, so that is the error that reaches the residual stream). Gate|up uses the expert input
+[2048 x 2048], down uses the activated intermediate [512 x 512]. Rare experts see few tokens, so each expert's Hessian is
+shrunk toward the layer's pooled per-token Hessian (--prior pseudo-tokens). Then GPTQ, batched over experts on the
+device, with q5g64's own scale rule (signed absmax / -16 per group of 64, f16) taken from the error-updated weights at
+the start of each group.
+
+Writes OUT/L{layer}.pt = {"gate_up": {"u": uint8 [E, 1024, 2048], "s": f16 [E, 1024, 32]},
+                           "down": {"u": uint8 [E, 2048, 512], "s": f16 [E, 2048, 8]}, "n": [E], "obj": {...}}
+with u = q + 16 (q in [-16, 15]); w = q * s. ref_kld.py reads them as experts=q5g64g (SCORIA_GPTQ=OUT).
+
+usage: ref_gptq.py --text data/calibration_codechat_v1.txt --chunks 400 --ctx 512 --device cuda --batch 24 \
+                   --layers 0-7 --out refout/gptq-q5g64-cc1
+"""
+import argparse, json, os, sys, time
+
+import torch
+from torch import nn
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ref_forward import Ckpt, LazyNgram, load_module, LM
+from transformers.models.qwen4_moe import modeling_qwen4_moe as M
+from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
+
+WS = os.environ.get("SCORIA_WORKSPACE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+STATS = {}
+
+
+def experts_forward_with_hessian(self, hidden_states, top_k_index, top_k_weights):
+    st = STATS
+    E = self.num_experts
+    if "Hg" not in st:
+        dv = hidden_states.device
+        st["Hg"] = torch.zeros(E, self.hidden_dim, self.hidden_dim, dtype=torch.float32, device=dv)
+        st["Hd"] = torch.zeros(E, self.intermediate_dim, self.intermediate_dim, dtype=torch.float32, device=dv)
+        st["n"] = torch.zeros(E, dtype=torch.int64, device=dv)
+    final = torch.zeros_like(hidden_states)
+    mask = torch.nn.functional.one_hot(top_k_index, num_classes=E + 1).permute(2, 1, 0)
+    hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
+    for e in hit:
+        e = e[0]
+        if e == E:
+            continue
+        pos, tok = torch.where(mask[e])
+        x = hidden_states[tok]
+        r = top_k_weights[tok, pos, None].float()
+        gate, up = nn.functional.linear(x, self.gate_up_proj[e]).chunk(2, dim=-1)
+        h = self.act_fn(gate) * up
+        xr, hr = x.float() * r, h.float() * r
+        st["Hg"][e].addmm_(xr.T, xr)
+        st["Hd"][e].addmm_(hr.T, hr)
+        st["n"][e] += x.shape[0]
+        y = nn.functional.linear(h, self.down_proj[e]) * top_k_weights[tok, pos, None]
+        final.index_add_(0, tok, y.to(final.dtype))
+    return final
+
+
+def shrink(H, n, prior):
+    """H [E, K, K] sums over each expert's tokens -> H_e + prior * (pooled per-token H); returns per-token scale"""
+    tot = n.sum().clamp_min(1).double()
+    pooled = (H.double().sum(0) / tot).float()
+    return H + prior * pooled
+
+
+def q5g64_scale(gw):
+    """q5g64's scale rule on a group [..., 64]: signed absmax / -16, rounded to f16"""
+    idx = gw.abs().argmax(dim=-1, keepdim=True)
+    m = torch.gather(gw, -1, idx)
+    d16 = (m / -16.0).to(torch.float16)
+    df = d16.float()
+    return d16, df, torch.where(df != 0, 1.0 / df, torch.zeros_like(df))
+
+
+def hinv_upper(H, damp):
+    """upper Cholesky factor of H^-1 (GPTQ), batched; per-expert damping raised where Cholesky fails"""
+    E, K, _ = H.shape
+    dev = H.device
+    H = H.double().cpu()   # ROCm's float64 TRSM/cholesky_inverse stalls for minutes; CPU LAPACK takes seconds
+    H = 0.5 * (H + H.transpose(1, 2))
+    d = torch.diagonal(H, dim1=1, dim2=2)
+    dead = d <= 0
+    if dead.any():
+        H = H.clone()
+        torch.diagonal(H, dim1=1, dim2=2)[dead] = 1.0
+        d = torch.diagonal(H, dim1=1, dim2=2)
+    mean_d = d.mean(-1)
+    out = torch.empty(E, K, K, dtype=torch.float32)
+    todo = torch.arange(E)
+    mult = 1.0
+    eye = torch.eye(K, dtype=torch.float64)
+    while len(todo):
+        Hd = H[todo] + (damp * mult * mean_d[todo])[:, None, None] * eye
+        L, info = torch.linalg.cholesky_ex(Hd)
+        ok = info == 0
+        if ok.any():
+            Hi = torch.cholesky_inverse(L[ok])
+            U, info2 = torch.linalg.cholesky_ex(Hi, upper=True)
+            ok2 = info2 == 0
+            idx = todo[ok][ok2]
+            out[idx] = U[ok2].float()
+            bad = torch.cat([todo[~ok], todo[ok][~ok2]])
+        else:
+            bad = todo
+        todo = bad
+        mult *= 10.0
+        if mult > 1e4 and len(todo):
+            raise RuntimeError(f"Cholesky failed for experts {todo.tolist()}")
+    return out.to(dev)
+
+
+def gptq_q5g64(W, Hinv, bs=128):
+    """W [E, R, K] fp32 (modified in place), Hinv [E, K, K] upper -> u uint8 [E, R, K], s f16 [E, R, K/64]"""
+    E, R, K = W.shape
+    G = 64
+    u = torch.empty(E, R, K, dtype=torch.uint8, device=W.device)
+    s = torch.empty(E, R, K // G, dtype=torch.float16, device=W.device)
+    for i1 in range(0, K, bs):
+        i2 = min(i1 + bs, K)
+        W1 = W[:, :, i1:i2].clone()
+        Err1 = torch.zeros_like(W1)
+        Hi1 = Hinv[:, i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            col = i1 + i
+            if col % G == 0:
+                d16, df, inv = q5g64_scale(W1[:, :, i:i + G])
+                s[:, :, col // G] = d16[..., 0]
+                df, inv = df[..., 0], inv[..., 0]
+            w = W1[:, :, i]
+            q = torch.round(w * inv).clamp(-16, 15)
+            u[:, :, col] = (q + 16).to(torch.uint8)
+            err = (w - q * df) / Hi1[:, i, i][:, None]
+            Err1[:, :, i] = err
+            if i + 1 < i2 - i1:
+                W1[:, :, i + 1:] -= err[:, :, None] * Hi1[:, i, i + 1:][:, None, :]
+        if i2 < K:
+            W[:, :, i2:] -= torch.bmm(Err1, Hinv[:, i1:i2, i2:])
+    return u, s
+
+
+def deq(u, s):
+    E, R, K = u.shape
+    return ((u.float() - 16.0).reshape(E, R, K // 64, 64) * s.float()[..., None]).reshape(E, R, K)
+
+
+def rtn(W):
+    E, R, K = W.shape
+    g = W.reshape(E, R, K // 64, 64)
+    _, df, inv = q5g64_scale(g)
+    return (torch.round(g * inv).clamp(-16, 15) * df).reshape(E, R, K)
+
+
+def objective(W, Q, H):
+    """sum_e tr((W - Q) H (W - Q)^T): the calibration-weighted output error"""
+    D = (W - Q)
+    return torch.einsum("erk,ekl,erl->e", D, H, D)
+
+
+def quantize(W0, H, n, prior, damp, eb, dev):
+    """W0 [E, R, K] (CPU, any dtype) -> u, s on the CPU; also the objective for GPTQ vs plain rounding"""
+    E = W0.shape[0]
+    Hs = shrink(H, n.to(H.device), prior)
+    us, ss, og, orr = [], [], [], []
+    for e0 in range(0, E, eb):
+        W = W0[e0:e0 + eb].to(dev).float()
+        Hb = Hs[e0:e0 + eb]
+        Hi = hinv_upper(Hb, damp)
+        u, s = gptq_q5g64(W.clone(), Hi)
+        Hraw = H[e0:e0 + eb]
+        og.append(objective(W, deq(u, s), Hraw).cpu())
+        orr.append(objective(W, rtn(W), Hraw).cpu())
+        us.append(u.cpu()); ss.append(s.cpu())
+        del W, Hi
+    return torch.cat(us), torch.cat(ss), torch.cat(og), torch.cat(orr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
+    ap.add_argument("--text", required=True)
+    ap.add_argument("--chunks", type=int, default=400)
+    ap.add_argument("--ctx", type=int, default=512)
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--batch", type=int, default=24, help="chunks per forward batch")
+    ap.add_argument("--layers", default="0-39", help="quantize layers lo-hi (the forward runs 0..hi)")
+    ap.add_argument("--prior", type=float, default=256.0, help="pseudo-tokens of the pooled Hessian per expert")
+    ap.add_argument("--damp", type=float, default=0.01)
+    ap.add_argument("--eb", type=int, default=32, help="experts per GPTQ batch")
+    a = ap.parse_args()
+    torch.set_num_threads(a.threads)
+    M.Qwen4MoeTextExperts.forward = experts_forward_with_hessian
+    lo, hi = (int(v) for v in a.layers.split("-"))
+    os.makedirs(a.out, exist_ok=True)
+
+    cfg = Qwen4MoeTextConfig(**json.load(open(f"{a.model}/config.json"))["text_config"])
+    cfg._attn_implementation = "eager"
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(f"{a.model}/tokenizer-compat")
+    ids_all = tok(open(a.text).read(), add_special_tokens=False)["input_ids"]
+    T = a.ctx
+    nck = min(a.chunks, len(ids_all) // T)
+    chunks = [ids_all[i * T:(i + 1) * T] for i in range(nck)]
+    print(f"{len(ids_all)} calibration tokens; using {nck} x {T}", flush=True)
+    ck = Ckpt(a.model)
+    t0 = time.time()
+    dev = torch.device(a.device)
+    with torch.device("meta"):
+        model = M.Qwen4MoeTextModel(cfg)
+    rotary = M.Qwen4MoeTextRotaryEmbedding(config=cfg)
+    eos = cfg.eos_token_id[0] if isinstance(cfg.eos_token_id, list) else cfg.eos_token_id
+    batches = []
+    for b0 in range(0, len(chunks), a.batch):
+        cb = chunks[b0:b0 + a.batch]
+        ids = torch.tensor(cb)
+        B = ids.shape[0]
+        emb = torch.stack([ck.rows(f"{LM}embed_tokens.weight", c).float() for c in cb])
+        position_ids = torch.arange(T).view(1, 1, -1).expand(4, B, -1)[1:]
+        mk = {"config": cfg, "inputs_embeds": emb, "attention_mask": None, "cache": None}
+        am = create_compression_mask(**mk)
+        cm = create_recurrent_attention_mask(**mk)
+        ple_ids = ids if cm is None else torch.where(cm.bool(), ids, eos)
+        mv = lambda t: t.to(dev) if torch.is_tensor(t) else (tuple(mv(x) for x in t) if isinstance(t, tuple) else t)
+        batches.append({"h": emb.repeat(1, 1, cfg.hc_count),
+                        "kw": dict(position_embeddings=mv(rotary(emb, position_ids)), attention_mask=mv(am),
+                                   conv_mask=mv(cm), cache=None, ple_input_ids=mv(ple_ids))})
+    with torch.no_grad():
+        for i in range(hi + 1):
+            layer = model.layers[i]
+            prefix = f"{LM}layers.{i}."
+            if layer.ple is not None:
+                layer.ple.ple_embedding.ngram_embedding = LazyNgram(ck, f"{prefix}ple.ple_embedding.ngram_embedding.")
+            load_module(layer, ck, prefix, skip=("ngram_embedding.shard_",))
+            layer.to(dev)
+            STATS.clear()
+            for bt in batches:
+                bt["h"] = layer(bt["h"].to(dev), **bt["kw"]).cpu()
+            path = os.path.join(a.out, f"L{i}.pt")
+            if i >= lo and not os.path.exists(path):
+                ex = next(m for m in layer.modules() if isinstance(m, M.Qwen4MoeTextExperts))
+                n = STATS["n"]
+                layer.to("cpu")   # room for the GPTQ batches
+                t1 = time.time()
+                rec = {"n": n.cpu().clone(), "obj": {}}
+                for name, W0, H, prior in (("gate_up", ex.gate_up_proj.data, STATS["Hg"], a.prior),
+                                           ("down", ex.down_proj.data, STATS["Hd"], a.prior)):
+                    u, s, og, orr = quantize(W0, H, n, prior, a.damp, a.eb, dev)
+                    rec[name] = {"u": u, "s": s}
+                    rec["obj"][name] = {"gptq": og, "rtn": orr}
+                    print(f"layer {i:2d} {name:7s} calib error GPTQ/RTN {og.sum() / orr.sum():.3f} "
+                          f"(median expert {(og / orr.clamp_min(1e-30)).median():.3f})", flush=True)
+                torch.save(rec, path + ".tmp")
+                os.replace(path + ".tmp", path)
+                print(f"layer {i:2d} done: GPTQ {time.time() - t1:.0f}s  t={time.time() - t0:.0f}s", flush=True)
+            else:
+                print(f"layer {i:2d} forward only  t={time.time() - t0:.0f}s", flush=True)
+            STATS.clear()
+            layer.to("cpu")
+            model.layers[i] = nn.Identity()
+            torch.cuda.empty_cache() if dev.type == "cuda" else None
+
+
+if __name__ == "__main__":
+    main()

@@ -46,7 +46,7 @@ def dense_class(n):
 def parse_spec(s):
     d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None,
          "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None, "eg": None, "eu": None,
-         "gguf": None, "gguf_experts": None}
+         "gguf": None, "gguf_experts": None, "act": None}
     for kv in s.split(","):
         k, v = kv.split("=")
         d[k] = v
@@ -102,13 +102,22 @@ def fq_nvfp4(w):
     return (torch.sign(q) * mag * bs).reshape(shp)
 
 
-IMATRIX = os.path.join(WS, "gguf/imatrix-calv3.gguf")
+QCACHE = os.environ.get("SCORIA_QCACHE", os.path.join(WS, "refout", "qcache"))   # "" disables
+IMATRIX = os.environ.get("SCORIA_IMATRIX", os.path.join(WS, "gguf/imatrix-calv3.gguf"))
 _imat = None
 
 
 def imat(layer_idx, which):
-    """mean squared expert input [256, K] from llama.cpp's imatrix (which: gate|down)"""
+    """mean squared expert input [256, K] (which: gate|down): scoria's own .pt imatrix (ref_imatrix.py) or llama.cpp's"""
     global _imat
+    if IMATRIX.endswith(".pt"):
+        if _imat is None:
+            _imat = torch.load(IMATRIX)
+        v = _imat[layer_idx][which].clone()
+        seen = _imat[layer_idx]["n"] > 0
+        if (~seen).any():   # experts the calibration never routed to: the layer's mean
+            v[~seen] = v[seen].mean(0)
+        return v
     if _imat is None:
         sys.path.insert(0, os.path.join(WS, "llama.cpp/gguf-py"))
         from gguf import GGUFReader
@@ -119,9 +128,54 @@ def imat(layer_idx, which):
     return torch.from_numpy(s2 / np.maximum(c, 1)).float()
 
 
+_gptq = {}
+
+
+def _gptq_layer(layer_idx):
+    if layer_idx not in _gptq:
+        _gptq.clear()   # one layer at a time (~0.8 GB each)
+        _gptq[layer_idx] = torch.load(os.path.join(os.environ["SCORIA_GPTQ"], f"L{layer_idx}.pt"))
+    return _gptq[layer_idx]
+
+
+def by_layer(enc, layer_idx):
+    """per-layer recipe: "A@0-15+B@16-39" -> A for layers 0..15, B for 16..39 (no @: every layer)"""
+    if "@" not in enc:
+        return enc
+    for part in enc.split("+"):
+        e, rng = part.split("@")
+        lo, hi = (int(v) for v in rng.split("-"))
+        if lo <= layer_idx <= hi:
+            return e
+    raise ValueError(f"recipe {enc} does not cover layer {layer_idx}")
+
+
 def fq_expert(w, enc, layer_idx, which):
+    enc = by_layer(enc, layer_idx)
+    m = re.fullmatch(r"(Q[3-6]_K|IQ4_XS|Q8_0)(w?)", enc)   # llama.cpp's quantizer; ...w: with our imatrix
+    if m:
+        import ggml_q, hashlib
+        cache = None
+        if QCACHE:   # quantized bytes cached per (tensor contents, type, imatrix)
+            tag = hashlib.sha1(f"{w.shape}{w.reshape(-1)[::7919].double().sum().item():.12e}"
+                               f"{w.reshape(-1)[1::104729].double().sum().item():.12e}".encode()).hexdigest()[:12]
+            im = os.path.basename(IMATRIX) if m.group(2) else "noimat"
+            cache = os.path.join(QCACHE, im, f"L{layer_idx}-{which}-{m.group(1)}-{tag}.npy")
+        return ggml_q.fq_ggml(w, m.group(1), imat(layer_idx, which) if m.group(2) else None, cache=cache)
+    if enc == "q5g64g":   # GPTQ-rounded q5g64 from ref_gptq.py (directory SCORIA_GPTQ)
+        rec = _gptq_layer(layer_idx)
+        part = rec["gate_up" if which == "gate" else "down"]
+        u, s = part["u"], part["s"]
+        if tuple(u.shape) != tuple(w.shape):
+            raise ValueError(f"q5g64g: {which} is {tuple(w.shape)}, GPTQ file has {tuple(u.shape)} (split gate/up?)")
+        E, R, K = u.shape
+        return ((u.float() - 16.0).reshape(E, R, K // 64, 64) * s.float()[..., None]).reshape(E, R, K)
     if enc == "q4g32w":
         return SP.dec_q4g32(SP.enc_q4g32w(w, imat(layer_idx, which)), list(w.shape))
+    m = re.fullmatch(r"q(\d)g(\d+)(a?)(w|s)", enc)   # ...w: imatrix-weighted search; ...s: unweighted search
+    if m:
+        imp = imat(layer_idx, which) if m.group(4) == "w" else None
+        return SP.fq_qbits_w(w, int(m.group(1)), int(m.group(2)), imp, asym=bool(m.group(3)))
     return fq(w, enc)
 
 
@@ -175,7 +229,7 @@ class GGUFNgram(nn.Module):
 
     def forward(self, ids):
         flat = ids.reshape(-1).tolist()
-        return self.src.rows("per_layer_token_embd.weight", flat).reshape(*ids.shape, -1)
+        return self.src.rows("per_layer_token_embd.weight", flat).reshape(*ids.shape, -1).to(self.weight.device)
 
 
 class FQNgram(nn.Module):
@@ -185,11 +239,11 @@ class FQNgram(nn.Module):
         self.register_buffer("weight", torch.zeros(1), persistent=False)
 
     def forward(self, ids):
-        rows = self.inner(ids)
+        rows = self.inner(ids).cpu()
         if self.enc == "bf16":
-            return rows
+            return rows.to(self.weight.device)
         sh = rows.shape
-        return fq(rows.reshape(-1, sh[-1]), self.enc).reshape(sh)
+        return fq(rows.reshape(-1, sh[-1]), self.enc).reshape(sh).to(self.weight.device)
 
 
 def main():
@@ -201,6 +255,10 @@ def main():
     ap.add_argument("--spec", action="append", required=True)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--out", default=None, help="json results")
+    ap.add_argument("--layers", type=int, default=None, help="stop after N layers (timing/debug; KLD meaningless)")
+    ap.add_argument("--device", default="cpu", help="run the layer forwards on this torch device (e.g. cuda); "
+                    "fake quantization stays on the CPU")
+    ap.add_argument("--ckpt", default=None, help="per-layer checkpoint file (default: <out>.ckpt); resumes from it")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     specs = [parse_spec(s) for s in a.spec]
@@ -241,8 +299,31 @@ def main():
                   f"rel diff {((e - emb).norm() / emb.norm()).item():.4f}", flush=True)
             hs[j + 1] = e.repeat(1, 1, cfg.hc_count)
 
+    ckpt = a.ckpt or (a.out + ".ckpt" if a.out else None)
+    key = dict(spec=a.spec, chunks=a.chunks, ctx=a.ctx, text=os.path.abspath(a.text), imatrix=IMATRIX,
+               gptq=os.environ.get("SCORIA_GPTQ"))
+    start = 0
+    if ckpt and os.path.exists(ckpt):
+        c = torch.load(ckpt)
+        if c["key"] == key:
+            hs, start = [h.to(a.device) for h in c["hs"]], c["layer"] + 1
+            print(f"resuming from checkpoint {ckpt}: layers 0-{c['layer']} done", flush=True)
+        else:
+            print(f"checkpoint {ckpt} is for a different run; ignoring it", flush=True)
+
+    dev = torch.device(a.device)
+    mv = lambda t: t.to(dev) if torch.is_tensor(t) else (tuple(mv(x) for x in t) if isinstance(t, tuple) else t)
+    hs = [h.to(dev) for h in hs]
+    pos_emb, conv_mask, ple_ids = mv(pos_emb), mv(conv_mask), mv(ple_ids)
+    masks = {k: mv(v) for k, v in masks.items()}
+
     with torch.no_grad():
         for i in range(cfg.num_hidden_layers):
+            if a.layers is not None and i >= a.layers:
+                break
+            if i < start:
+                model.layers[i] = nn.Identity()
+                continue
             layer = model.layers[i]
             prefix = f"{LM}layers.{i}."
             lazy = None
@@ -252,7 +333,9 @@ def main():
             load_module(layer, ck, prefix, skip=("ngram_embedding.shard_",))
             kw = dict(position_embeddings=pos_emb, attention_mask=masks["indexed_attention"], conv_mask=conv_mask,
                       cache=None, ple_input_ids=ple_ids)
+            layer.to(dev)
             hs[0] = layer(hs[0], **kw)
+            layer.to("cpu")
             orig = {n: p.data.clone() for n, p in layer.named_parameters()} if len(specs) > 1 else None
             for j, sp in enumerate(specs):
                 if j > 0:
@@ -262,27 +345,39 @@ def main():
                 if lazy is not None:
                     layer.ple.ple_embedding.ngram_embedding = (GGUFNgram(gguf_src(sp["gguf"])) if sp["gguf"]
                                                                else FQNgram(lazy, sp["ple"]))
-                hs[j + 1] = layer(hs[j + 1], **kw)
+                layer.to(dev)
+                if sp["act"] == "bf16":   # control: bf16 matmuls (what a bf16 GPU engine computes), weights untouched
+                    with torch.autocast(dev.type, dtype=torch.bfloat16):
+                        hs[j + 1] = layer(hs[j + 1], **kw).float()
+                else:
+                    hs[j + 1] = layer(hs[j + 1], **kw)
+                layer.to("cpu")
                 if lazy is not None:
                     layer.ple.ple_embedding.ngram_embedding = lazy
             model.layers[i] = nn.Identity()
             d = [((h - hs[0]).norm() / hs[0].norm()).item() for h in hs[1:]]
             print(f"layer {i:2d} rel-diff {' '.join(f'{x:.4f}' for x in d)}  t={time.time() - t0:.0f}s", flush=True)
+            if ckpt:
+                torch.save({"key": key, "layer": i, "hs": [h.cpu() for h in hs]}, ckpt + ".tmp")
+                os.replace(ckpt + ".tmp", ckpt)
 
+        hs = [h.cpu() for h in hs]   # mixer + head on the CPU
         mixer = load_module(model.hyper_connection_mixer, ck, f"{LM}hyper_connection_mixer.")
         W = ck.get("lm_head.weight").float()
         half = slice(T // 2, T - 1)  # predict tokens in the second half
-        ref_lp = torch.log_softmax(mixer(hs[0])[:, half] @ W.T, dim=-1)
-        ref_top = ref_lp.argmax(-1)
         tgt = input_ids[:, T // 2 + 1:]
-        ppl_ref = torch.exp(-ref_lp.gather(-1, tgt[..., None]).mean()).item()
-        results = []
+        # log-softmax over the full vocab is ~250 MB per chunk: score one chunk at a time
+        # (all chunks at once took >30 GB of RAM at 24 chunks and pushed the desktop into swap)
+        mixed0 = mixer(hs[0])[:, half]               # [B, n, hidden]; small
+        mx = model.hyper_connection_mixer
+        heads = []
         Wcache = {}
         for j, sp in enumerate(specs):
-            # mixer's down/up matrices are dense too
-            mx = model.hyper_connection_mixer
             saved = {n: p.data.clone() for n, p in mx.named_parameters()}
-            fake_quant_layer(mx, sp)
+            fake_quant_layer(mx, sp)               # mixer's down/up matrices are dense too
+            mixed_j = mx(hs[j + 1])[:, half]
+            for n, p in mx.named_parameters():
+                p.data.copy_(saved[n])
             hk = "gguf:" + sp["gguf"] if sp["gguf"] else sp["head"]
             if hk not in Wcache:
                 if sp["gguf"]:
@@ -290,15 +385,37 @@ def main():
                     Wcache[hk] = W if hw is None else hw
                 else:
                     Wcache[hk] = fq(W, sp["head"])
-            lp = torch.log_softmax(mx(hs[j + 1])[:, half] @ Wcache[hk].T, dim=-1)
-            for n, p in mx.named_parameters():
-                p.data.copy_(saved[n])
-            kl = (ref_lp.exp() * (ref_lp - lp)).sum(-1).flatten()
+            heads.append((mixed_j, hk))
+        del hs
+        nS = len(specs)
+        kl2 = torch.zeros(nS, B, tgt.shape[1])
+        top = torch.zeros(nS, B, tgt.shape[1], dtype=torch.bool)
+        nll = torch.zeros(nS, B, tgt.shape[1])
+        ref_nll = torch.zeros(B, tgt.shape[1])
+        for c in range(B):
+            ref_lp = torch.log_softmax(mixed0[c] @ W.T, dim=-1)
+            ref_p, ref_top = ref_lp.exp(), ref_lp.argmax(-1)
+            ref_nll[c] = -ref_lp.gather(-1, tgt[c][:, None])[:, 0]
+            for j, (mj, hk) in enumerate(heads):
+                lp = torch.log_softmax(mj[c] @ Wcache[hk].T, dim=-1)
+                kl2[j, c] = (ref_p * (ref_lp - lp)).sum(-1)
+                top[j, c] = lp.argmax(-1) == ref_top
+                nll[j, c] = -lp.gather(-1, tgt[c][:, None])[:, 0]
+                del lp
+            del ref_lp, ref_p
+        ppl_ref = torch.exp(ref_nll.mean()).item()
+        results = []
+        kls = {}
+        for j, sp in enumerate(specs):
+            kl = kl2[j].flatten()
+            kls[f"s{j}"] = kl2[j].numpy()
+            cm = kl2[j].mean(-1)   # chunks are independent; tokens within a chunk are not
             r = dict(spec=a.spec[j], kld_mean=kl.mean().item(), kld_p99=kl.quantile(0.99).item(),
-                     top1=(lp.argmax(-1) == ref_top).float().mean().item() * 100,
-                     ppl_ratio=torch.exp(-lp.gather(-1, tgt[..., None]).mean()).item() / ppl_ref)
+                     kld_se=(cm.std() / B ** 0.5).item() if B > 1 else float("nan"),
+                     top1=top[j].float().mean().item() * 100,
+                     ppl_ratio=torch.exp(nll[j].mean()).item() / ppl_ref)
             results.append(r)
-            print(f"{r['spec']:50s} KLD {r['kld_mean']:.5f}  p99 {r['kld_p99']:.4f}  top1 {r['top1']:.2f}%  "
+            print(f"{r['spec']:50s} KLD {r['kld_mean']:.5f} ±{r['kld_se']:.5f}  p99 {r['kld_p99']:.4f}  top1 {r['top1']:.2f}%  "
                   f"PPL ratio {r['ppl_ratio']:.4f}", flush=True)
         for path, src in _gguf.items():
             worst = sorted(src.log, key=lambda x: -x[2])[:3]
@@ -309,6 +426,10 @@ def main():
         if a.out:
             json.dump({"text": a.text, "chunks": B, "ctx": T, "ppl_bf16": ppl_ref, "results": results},
                       open(a.out, "w"), indent=1)
+            import numpy as np   # per-token KLD for paired comparisons (ref/kld_compare.py)
+            np.savez_compressed(a.out.rsplit(".json", 1)[0] + ".kl.npz", specs=np.array(a.spec), **kls)
+    if ckpt and os.path.exists(ckpt):
+        os.remove(ckpt)   # finished: results are in --out
 
 
 if __name__ == "__main__":

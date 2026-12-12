@@ -1,3 +1,4 @@
+import os
 """Reader/writer helpers and encodings for the .scoria pack (see FORMAT.md)."""
 import json, mmap, re, struct
 import numpy as np
@@ -432,6 +433,86 @@ def fq_qbits(w, bits, g, asym=False):
     inv = torch.where(d != 0, 1.0 / d, torch.zeros_like(d))
     q = torch.round(x * inv).clamp(-half, half - 1)
     return (q * d).reshape(w.shape)
+
+
+def _wls(x, wt, L):
+    """weighted least squares for x ~ d * L + m per group: returns (d, m)"""
+    sw, sl, sl2 = wt.sum(-1, keepdim=True), (wt * L).sum(-1, keepdim=True), (wt * L * L).sum(-1, keepdim=True)
+    sx, slx = (wt * x).sum(-1, keepdim=True), (wt * L * x).sum(-1, keepdim=True)
+    D = sw * sl2 - sl * sl
+    ok = D > 1e-30
+    Ds = torch.where(ok, D, torch.ones_like(D))
+    d = torch.where(ok, (sw * slx - sl * sx) / Ds, torch.zeros_like(D))
+    m = torch.where(ok, (sl2 * sx - sl * slx) / Ds, sx / sw.clamp_min(1e-30))
+    return d, m
+
+
+def fq_qbits_w(w, bits, g, imp=None, asym=False, nstep=20, rmin=-1.0, rdelta=0.1, rows=0):
+    """Fake-quant with an importance-weighted scale (and min) search per group (llama.cpp make_qkx2-style search,
+    our layouts). Storage: b-bit codes, f16 scale (+ f16 min if asym) per group of g along K.
+    w [..., N, K]; imp broadcastable to [..., K] (e.g. [E, K] per expert input mean square) or None (uniform).
+    Dequant: asym  w = d * L + m, L in [0, 2^b - 1];  sym  w = d * q, q in [-2^(b-1), 2^(b-1) - 1]."""
+    shp = w.shape
+    k = shp[-1]
+    if w.dim() == 3:   # experts: blocks of 16 experts at once (bounded memory, few big ops)
+        out = torch.empty(shp, dtype=torch.float32)
+        dev = os.environ.get("SCORIA_FQ_DEVICE", "cpu")   # e.g. cuda: run the search on a GPU, 8 experts at a time
+        eb = 16 if dev == "cpu" else int(os.environ.get("SCORIA_FQ_BLOCK", "8"))
+        for e0 in range(0, shp[0], eb):
+            wb = w[e0:e0 + eb].reshape(-1, k).to(dev)
+            ib = None if imp is None else imp[e0:e0 + eb].to(dev)
+            out[e0:e0 + eb] = fq_qbits_w(wb, bits, g, ib, asym, nstep, rmin, rdelta, rows=shp[1]).reshape(-1, shp[1], k).cpu()
+        return out
+    x = w.float().reshape(shp[0], k // g, g)
+    if imp is None:
+        wt = torch.ones_like(x)
+    elif rows:   # imp [Eb, K] for x = Eb experts x rows rows
+        wt = imp.float().clamp_min(1e-12).reshape(-1, 1, k // g, g).expand(-1, rows, -1, -1).reshape(x.shape)
+    else:
+        wt = imp.float().clamp_min(1e-12).reshape(1, k // g, g).expand_as(x)
+    wt = wt + 1e-8 * wt.mean()
+    nmax = 2 ** bits - 1 if asym else 2 ** (bits - 1)
+    best_err = best_q = None
+    if asym:
+        mn, mx = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
+        rng = (mx - mn).clamp_min(1e-30)
+        for i in range(-1, nstep + 1):
+            isc = nmax / rng if i < 0 else (rmin + rdelta * i + nmax) / rng
+            L = torch.round((x - mn) * isc).clamp(0, nmax)
+            d, m = _wls(x, wt, L)
+            if i < 0:
+                d, m = rng / nmax, mn
+            d16, m16 = d.half().float(), m.half().float()
+            q = d16 * L + m16
+            err = (wt * (q - x).pow(2)).sum(-1, keepdim=True)
+            if best_err is None:
+                best_err, best_q = err, q
+            else:
+                b = err < best_err
+                best_err = torch.where(b, err, best_err)
+                best_q = torch.where(b, q, best_q)
+    else:
+        idx = x.abs().argmax(dim=-1, keepdim=True)
+        mm = torch.gather(x, -1, idx)
+        for i in range(-1, nstep + 1):
+            f = 1.0 if i < 0 else 0.7 + 0.025 * i
+            d0 = (mm / -nmax * f)
+            inv = torch.where(d0 != 0, 1.0 / d0, torch.zeros_like(d0))
+            qi = torch.round(x * inv).clamp(-nmax, nmax - 1)
+            # refit d for these codes (weighted LS through the origin), keep the better of the two
+            num, den = (wt * qi * x).sum(-1, keepdim=True), (wt * qi * qi).sum(-1, keepdim=True)
+            d1 = torch.where(den > 0, num / den.clamp_min(1e-30), d0)
+            for d in (d0, d1):
+                d16 = d.half().float()
+                q = d16 * qi
+                err = (wt * (q - x).pow(2)).sum(-1, keepdim=True)
+                if best_err is None:
+                    best_err, best_q = err, q
+                else:
+                    b = err < best_err
+                    best_err = torch.where(b, err, best_err)
+                    best_q = torch.where(b, q, best_q)
+    return best_q.reshape(shp)
 
 
 def enc_q8_0(w):
