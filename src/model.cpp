@@ -1839,6 +1839,11 @@ int Model::prefill_max() {
 
 void Model::alloc_prefill() {
     if (pf_) return;
+    if (const char* b = getenv("SCORIA_VRAM_BALLAST_MB")) {   // experiment: hold N MiB to mimic a bigger pack
+        void* p = nullptr;
+        HIPCHECK(hipMalloc(&p, (size_t)atoi(b) << 20));
+        HIPCHECK(hipMemset(p, 0, (size_t)atoi(b) << 20));
+    }
     size_t vfree = 0, vtot = 0;
     HIPCHECK(hipMemGetInfo(&vfree, &vtot));
     // per-token bytes of the buffers below (floats unless noted) + fixed scratch; pick the largest cap that leaves 64 MiB

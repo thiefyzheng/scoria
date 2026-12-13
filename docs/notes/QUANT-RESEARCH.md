@@ -281,3 +281,28 @@ picks the table per kernel (gate/up: 64-entry, down: pairs) -> 18.2 / 17.3, +2.5
   at the first request. A shipping recipe has to give the VRAM back (e.g. stream more experts or a smaller GPU KV
   cache) or keep hc int8 with a finer group.
 - moe2_cold: down<2,8> is no faster for IQ5_K down (17.5 vs 17.4 us/layer). It stays on down<1,..>.
+
+### Recipes that fit 24 GiB with MTP (2026-12-13)
+
+Production (q5g64 experts) leaves 214 MiB of VRAM at 262K / int8 KV / 4096-group cache. IQ5_K down (+246 MiB) and 16-bit hc
+down (+163 MiB) don't fit next to it. The fitting recipe is all IQ5_KS (+123 MiB) + hc up f16 (+163) + lm_head q6g32 (-111):
+22.68 GiB GPU, +184 MiB.
+
+24x512 KLD (w = mix-v2 shrunk toward the layer mean with k = 1024 tokens; w2 = mix-v2):
+
+| experts / extras | code | vs UD | vs q5g64 | wiki | vs UD | vs q5g64 |
+|---|---|---|---|---|---|---|
+| UD-Q4_K_XL | 0.01619 | | | 0.03575 | | |
+| q5g64 (production) | 0.01689 | +4.4% | | 0.04173 | +16.7% (z +4.2) | |
+| IQ5_KSw2 + hcu f16 + head q6g32 | 0.01463 | -9.6% (z -2.6) | -13.4% (z -4.3) | 0.03345 | -6.4% (z -1.5) | -19.8% (z -5.9) |
+| IQ5_KSw2 + head q6g32 | 0.01552 | -4.1% | -8.2% | 0.03473 | -2.9% | -16.8% |
+| gate/up IQ5_KSw2, down IQ5_Kw2 + hcu f16 + head q6 | 0.01385 | -14.4% (z -2.9) | -18.0% | 0.03145 | -12.1% (z -2.9) | -24.6% |
+| gate IQ5_K, up IQ5_KS, down IQ5_K + hcu f16 + head q6 | 0.01411 | -12.8% | -16.5% | 0.03066 | -14.2% (z -4.7) | -26.5% |
+| IQ5_KSw (shrunk imatrix) + hcu f16 + head q6 | 0.01412 | -12.7% (z -3.0) | -16.4% | 0.03423 | -4.3% (z -1.4) | -18.0% |
+
+- The fitting recipe beats UD-Q4_K_XL on both texts at 5.28 vs 5.32 bpw experts, and production by 13-20%.
+- Imatrix shrinkage: code -3.5% (z -1.0), wiki +2.3% (z +1.1) vs w2. A wash; not adopted.
+- Speed (scoria-run decode): 148.5 vs 153.8 tok/s (-3.5%). Under MTP it only loads with the 2048-group cache (112 MiB
+  free) and reaches 129-183 tok/s vs ~207: its adaptive draft depth sticks at 1 (drafted == steps in serve-log) and
+  some runs stall. VRAM pressure is not the cause: production with a 196 MiB ballast (SCORIA_VRAM_BALLAST_MB) to the same
+  112 MiB free still does 205-208.
