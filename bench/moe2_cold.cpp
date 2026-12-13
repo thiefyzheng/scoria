@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <random>
 #include <set>
+#include <type_traits>
 #include <string>
 #include <vector>
 #include "kernels/moe2.h"
@@ -100,6 +101,55 @@ int main(int argc, char** argv) {
                 });
             }
     };
+    // M-token verify kernels (as Model's SC_MOE): gateup_m<M, U, GUR, no split, 4 waves, G> and down_m<M, D>
+    const int TS = 12288;
+    float *xm, *tmpm, *wm, *sgm, *outm; __half* ehm; int* idm;
+    CK(hipMalloc(&xm, 8 * 2048 * 4)); CK(hipMemset(xm, 0, 8 * 2048 * 4));
+    CK(hipMemcpy(xm, xh.data(), 2048 * 4, hipMemcpyHostToDevice));
+    CK(hipMalloc(&tmpm, (size_t)8 * TS * 4)); CK(hipMemset(tmpm, 0, (size_t)8 * TS * 4));
+    CK(hipMalloc(&wm, 64 * 4)); CK(hipMalloc(&sgm, 32)); CK(hipMemset(sgm, 0, 32)); CK(hipMalloc(&outm, 8 * 2048 * 4));
+    { std::vector<float> w64(64, 0.125f); CK(hipMemcpy(wm, w64.data(), 256, hipMemcpyHostToDevice)); }
+    CK(hipMalloc(&ehm, 8 * 8 * 512 * 2)); CK(hipMemset(ehm, 0, 8 * 8 * 512 * 2));
+    CK(hipMalloc(&idm, IT * L * 8 * 8 * 4));
+    {   // M tokens: each token its own random top-8
+        std::vector<int> v(IT * L * 8 * 8);
+        for (int i = 0; i < IT * L * 8; ++i) { std::set<int> s; while (s.size() < 8) s.insert(rng() % 256);
+            int j = 0; for (int e : s) v[i * 8 + j++] = e; }
+        CK(hipMemcpy(idm, v.data(), v.size() * 4, hipMemcpyHostToDevice));
+    }
+    auto run_m = [&](auto MC, auto RC, bool gu) {
+        constexpr int M = decltype(MC)::value, R = decltype(RC)::value;
+        for (int it = 0; it < IT; ++it)
+            for (int l = 0; l < L; ++l) {
+                const auto& w = lw[l];
+                const int* id = idm + (it * L + l) * 64;
+                if (gu) moe2::gu_fmt(w.gf, w.uf, [&](auto G, auto U) {
+                    moe2::gateup_m<M, decltype(U)::value, R, false, 4, decltype(G)::value>
+                        <<<8 * M * (moe::F / (4 * R)), 32 * 4>>>(w.g, w.u, id, xm, 2048, ehm, shc, shs, tmpm, TS);
+                });
+                else moe2::dn_fmt(w.df, [&](auto D) {
+                    moe2::down_m<M, decltype(D)::value><<<moe::H / 8, 256>>>(w.d, id, wm, ehm, shc, shs, tmpm, TS, sgm, outm, 2048);
+                });
+            }
+    };
+    auto time_m = [&](const char* name, auto MC, auto RC, bool gu) {
+        run_m(MC, RC, gu); CK(hipDeviceSynchronize());
+        CK(hipEventRecord(a)); run_m(MC, RC, gu); CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
+        float ms; CK(hipEventElapsedTime(&ms, a, b));
+        printf("%-12s %6.2f us/layer\n", name, ms * 1000 / (IT * L));
+    };
+    using I1 = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>;
+    using I3 = std::integral_constant<int, 3>; using I4 = std::integral_constant<int, 4>;
+    for (int r = 0; r < reps; ++r) {
+        time_m("gu_m2 r1", I2{}, I1{}, true);
+        time_m("gu_m3 r2", I3{}, I2{}, true);
+        time_m("gu_m3 r1", I3{}, I1{}, true);
+        time_m("gu_m4 r2", I4{}, I2{}, true);
+        time_m("gu_m4 r1", I4{}, I1{}, true);
+        time_m("dn_m2", I2{}, I1{}, false);
+        time_m("dn_m3", I3{}, I1{}, false);
+        time_m("dn_m4", I4{}, I1{}, false);
+    }
     for (int r = 0; r < reps; ++r)
         for (int mode : {1, 2, 4, 3}) {
             run(mode); CK(hipDeviceSynchronize());

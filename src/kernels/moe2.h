@@ -174,12 +174,13 @@ enum : int { FQ4 = 0, FQ5 = 1, FK4 = 2, FK5 = 3, FK6 = 4, FI5K = 5, FI5S = 6 };
 // grid's values for every pair of indices (entry e * 1024 + a + 32 b = {grid[a] + 2e, grid[b] + 2e}), so a pair of
 // weights costs one LDS read; then __syncthreads.
 template <int... Fs> constexpr bool uses_iq5 = ((Fs == FI5K || Fs == FI5S) || ...);
-// Decode kernels with K = 2048 (gate / up) read single values from iq5_t16 (64 f16: entry 32e + u; one entry per LDS
-// bank, so no bank conflicts, at two reads per pair); down (K = 512, whose activations are in LDS too) reads the pair
-// table. Measured (moe2_cold, IQ5_KS gate/up + IQ5_K down): gate/up 18.2 vs 20.5 us/layer, down 17.3 vs 18.1.
-// SCORIA_IQ5_T16=0 / 2: pairs / single values everywhere.
+// Decode kernels read single values from iq5_t16 (64 f16: entry 32e + u; one entry per LDS bank, so no bank conflicts,
+// at two reads per pair) rather than the 2048-entry pair table. Measured (moe2_cold, all IQ5_KS), single vs pairs:
+// gate/up 18.6 vs 20.5 us/layer; 1-token down 17.9 vs 17.5; MTP-verify down_m 24.4 / 33.1 / 41.0 vs 31.0 / 42.0 / 52.4 at
+// M = 2 / 3 / 4. Verify dominates when serving with MTP, so single values everywhere.
+// SCORIA_IQ5_T16=0 / 1: pairs everywhere / single values for K = 2048 only (pairs for down).
 #ifndef SCORIA_IQ5_T16
-#define SCORIA_IQ5_T16 1
+#define SCORIA_IQ5_T16 2
 #endif
 template <int K> constexpr bool IQ5_T16 = SCORIA_IQ5_T16 == 2 || (SCORIA_IQ5_T16 == 1 && K == 2048);
 __shared__ _Float16 __attribute__((ext_vector_type(2))) iq5_tab[2048];

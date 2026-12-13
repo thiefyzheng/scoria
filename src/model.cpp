@@ -1559,6 +1559,8 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
     } else {
 
 #define GUR(MM) ((MM) >= 3 ? 2 : 1)
+// IQ5 gate/up: 2 rows per wave is 3.5x slower (moe2_cold: 213 vs 62 us/layer at M=3), so they keep 1
+#define GURF(MM, G, U) (moe2::uses_iq5<G, U> ? 1 : GUR(MM))
 #ifndef GUW_SEL
 #define GUW_SEL 4
 #endif
@@ -1571,7 +1573,8 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             if (SPLIT(MM)) moe2::shared_gateup_m<MM><<<moe2::SH_BLOCKS, 128, 0, st_>>>(MX(0), hc::NE, w->sh_gu.codes, \
                 w->sh_gu.scales, TMP(0), TS); \
             if (!skip("moegu")) moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) { \
-                moe2::gateup_m<MM, decltype(U)::value, GUR(MM), SPLIT(MM), GUW(MM), decltype(G)::value><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
+                constexpr int R_ = GURF(MM, decltype(G)::value, decltype(U)::value); \
+                moe2::gateup_m<MM, decltype(U)::value, R_, SPLIT(MM), GUW(MM), decltype(G)::value><<<8 * MM * (moe::F / (GUW(MM) * R_)) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
                     w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }); \
             mark("moe gateup"); \
             if (!skip("moedn")) moe2::dn_fmt(w->df, [&](auto D) { \
