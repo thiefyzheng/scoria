@@ -75,28 +75,42 @@ def deq(name, q, k):
     return y
 
 
+def qraw(w, name, imp=None, threads=8):
+    """quantize w [E, N, K] (torch or numpy) with imp [E, K] -> ik's raw rows, uint8 [E, N, row_size]"""
+    return _run(w, name, imp, threads, "raw")
+
+
 def fq(w, name, imp=None, threads=8):
     """fake-quant w [E, N, K] (torch) with imp [E, K] (or None). ik's libggml segfaults when loaded next to torch, so
     the work runs in a torch-free subprocess (this file as a script) that reads and writes .npy files."""
-    import subprocess, sys, tempfile, torch
+    import torch
+    return torch.from_numpy(_run(w, name, imp, threads, "fq")).reshape(w.shape)
+
+
+def _np(t):
+    return t if isinstance(t, np.ndarray) else t.float().numpy()
+
+
+def _run(w, name, imp, threads, mode):
+    import subprocess, sys, tempfile
     shp = w.shape
     with tempfile.TemporaryDirectory(dir=os.environ.get("SCORIA_TMP")) as d:
-        np.save(os.path.join(d, "w.npy"), w.float().reshape(-1, *shp[-2:]).numpy())
+        np.save(os.path.join(d, "w.npy"), np.ascontiguousarray(_np(w), dtype=np.float32).reshape(-1, *shp[-2:]))
         if imp is not None:
-            np.save(os.path.join(d, "imp.npy"), imp.float().reshape(-1, shp[-1]).numpy())
-        subprocess.run([sys.executable, "-I", os.path.abspath(__file__), name, d, str(threads)], check=True)
-        y = np.load(os.path.join(d, "y.npy"))
-    return torch.from_numpy(y).reshape(shp)
+            np.save(os.path.join(d, "imp.npy"), np.ascontiguousarray(_np(imp), dtype=np.float32).reshape(-1, shp[-1]))
+        subprocess.run([sys.executable, "-I", os.path.abspath(__file__), name, d, str(threads), mode], check=True)
+        return np.load(os.path.join(d, "y.npy"))
 
 
-def _worker(name, d, threads):
+def _worker(name, d, threads, mode="fq"):
     x = np.load(os.path.join(d, "w.npy"))
     imp = np.load(os.path.join(d, "imp.npy")) if os.path.exists(os.path.join(d, "imp.npy")) else None
     lib()
     def one(e):
         xe = np.ascontiguousarray(x[e])
         im = None if imp is None else np.ascontiguousarray(imp[e])
-        return deq(name, quant(name, xe, im), xe.shape[1])
+        q = quant(name, xe, im)
+        return q if mode == "raw" else deq(name, q, xe.shape[1])
     if threads > 1:
         with ThreadPoolExecutor(threads) as ex:
             ys = list(ex.map(one, range(x.shape[0])))
@@ -107,4 +121,4 @@ def _worker(name, d, threads):
 
 if __name__ == "__main__":
     import sys
-    _worker(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+    _worker(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else "fq")

@@ -164,10 +164,26 @@ __device__ __forceinline__ float dot32f5(const v4i_t c, uint32_t hb, const float
 // K-quants (llama.cpp Q4_K / Q5_K / Q6_K, repacked; see scoria_pack.py): codes as q4g32, hd = 16-byte superblock
 // headers, hb = high bit plane(s), d = q6k's f16 superblock scale.
 struct EW { const uint8_t* c; const uint8_t* hb; const __half* s; int stride; const uint8_t* hd = nullptr;
-            const __half* d = nullptr; };
+            const __half* d = nullptr; const float* rd = nullptr; };
 
 // Expert weight formats. The kernels below are templated on one per tensor; a chunk is 32 consecutive weights of a row.
-enum : int { FQ4 = 0, FQ5 = 1, FK4 = 2, FK5 = 3, FK6 = 4 };
+enum : int { FQ4 = 0, FQ5 = 1, FK4 = 2, FK5 = 3, FK6 = 4, FI5K = 5, FI5S = 6 };
+
+// ik_llama.cpp IQ5_K / IQ5_KS (scoria_pack.py iq_repack): a 5-bit index u per weight into the non-linear int8 grid
+// IQ5NL (+2 when the sub-block's extra bit is set). Kernels that use them first fill the LDS table iq5_tab with the
+// grid's values for every pair of indices (entry e * 1024 + a + 32 b = {grid[a] + 2e, grid[b] + 2e}), so a pair of
+// weights costs one LDS read; then __syncthreads.
+template <int... Fs> constexpr bool uses_iq5 = ((Fs == FI5K || Fs == FI5S) || ...);
+__shared__ _Float16 __attribute__((ext_vector_type(2))) iq5_tab[2048];
+__device__ __forceinline__ void iq5_fill() {
+    constexpr int8_t g[32] = {-126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36, -30, -24, -18, -12, -6,
+                              -1, 5, 11, 17, 23, 29, 36, 43, 51, 59, 68, 77, 87, 97, 109, 121};
+    const int n = blockDim.x * blockDim.y;
+    for (int i = threadIdx.x + blockDim.x * threadIdx.y; i < 2048; i += n) {
+        const int e2 = 2 * (i >> 10);
+        iq5_tab[i] = {(_Float16)(float)(g[i & 31] + e2), (_Float16)(float)(g[(i >> 5) & 31] + e2)};
+    }
+}
 
 // K-quant dot helpers: word w of codes (8 low nibbles) with up to two high-bit planes (8 bits each, already shifted to
 // the word) against 4 activation pairs; u = 1024 + code via the exponent trick, minus OFF.
@@ -272,6 +288,67 @@ template <int K> struct Ck<FK6, K> {
     __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
 };
 
+// iq5 dot of word w's 8 weights (indices: nibbles + bit planes h8) against 4 activation pairs, table t (iq5_tab + e)
+__device__ __forceinline__ float dot_iq5w(uint32_t u, uint32_t h8, const h2_t* x4, const h2_t* t, float acc) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t i0 = ((u >> (4 * k)) & 15u) | ((h8 >> k) & 1u) << 4;
+        const uint32_t i1 = ((u >> (4 * k + 16)) & 15u) | ((h8 >> (k + 4)) & 1u) << 4;
+        acc = __builtin_amdgcn_fdot2(t[i0 | i1 << 5], x4[k], acc, false);
+    }
+    return acc;
+}
+// iq5ks: w = rd * ((b & 254) - 127) * grid[u + 32 (b & 1)], one scale byte b per chunk
+template <int K> struct Ck<FI5S, K> {
+    static constexpr bool XS = false;
+    v4i_t c; uint32_t h; float a; int e;
+    __device__ __forceinline__ void load(const EW& w, size_t row, int g) {
+        c = ld_nt(w.c + row * (K / 2) + g * 16);
+        h = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        const uint32_t b = w.hd[row * (K / 32) + g];
+        a = w.rd[row] * (float)((int)(b & 254u) - 127);
+        e = (int)(b & 1u) << 10;
+    }
+    __device__ __forceinline__ float dot(const h2_t* x, float) const {
+        const h2_t* t = iq5_tab + e;
+        float acc = 0.f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) acc = dot_iq5w((uint32_t)c[w], h >> (8 * w), x + 4 * w, t, acc);
+        return a * acc;
+    }
+    __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
+};
+// iq5k: chunk j = g % 8 of a superblock = sub-blocks 2j, 2j+1 (16 weights each), w = d * (sc6 - 32) * grid[u + 32 e];
+// header = f16 d, u16 extra (e bit s), scales_h[4] (2 bits each), scales_l[8] (nibbles)
+template <int K> struct Ck<FI5K, K> {
+    static constexpr bool XS = false;
+    v4i_t c; uint32_t h; float a0, a1; int e0, e1;
+    __device__ __forceinline__ void load(const EW& w, size_t row, int g) {
+        c = ld_nt(w.c + row * (K / 2) + g * 16);
+        h = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        const uint4 hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+        const int j = g & 7;
+        const uint32_t sl = ((j < 4 ? hd.z : hd.w) >> (8 * (j & 3))) & 255u;
+        const uint32_t sh = (hd.y >> (8 * (j >> 1) + 4 * (j & 1))) & 15u;
+        const int sc0 = (int)((sl & 15u) | (sh & 3u) << 4) - 32, sc1 = (int)((sl >> 4) | (sh >> 2) << 4) - 32;
+        const uint32_t ex = hd.x >> (16 + 2 * j);
+        __half dh;
+        const uint16_t xd = hd.x & 0xffffu;
+        __builtin_memcpy(&dh, &xd, 2);
+        const float d = __half2float(dh);
+        a0 = d * (float)sc0; a1 = d * (float)sc1;
+        e0 = (int)(ex & 1u) << 10; e1 = (int)((ex >> 1) & 1u) << 10;
+    }
+    __device__ __forceinline__ float dot(const h2_t* x, float) const {
+        float lo = dot_iq5w((uint32_t)c[0], h, x, iq5_tab + e0, 0.f);
+        lo = dot_iq5w((uint32_t)c[1], h >> 8, x + 4, iq5_tab + e0, lo);
+        float hi = dot_iq5w((uint32_t)c[2], h >> 16, x + 8, iq5_tab + e1, 0.f);
+        hi = dot_iq5w((uint32_t)c[3], h >> 24, x + 12, iq5_tab + e1, hi);
+        return a0 * lo + a1 * hi;
+    }
+    __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
+};
+
 // grid GU_BLOCKS + SH_BLOCKS, block 128 (4 waves).
 //   blocks [0, 256): routed, (F / 16) x 8 slots, RPW 4 rows of gate and up per wave (as moe::gateup)
 //   blocks [256, 256 + 128): shared gate|up (1024 rows of i8g64, K = 2048), 2 rows per wave
@@ -281,6 +358,7 @@ __global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restric
                                               __half* __restrict__ h, const int8_t* __restrict__ shc,
                                               const __half* __restrict__ shs, float* __restrict__ sgu) {
     constexpr int GB = (F / (4 * RPW)) * 8;
+    if constexpr (uses_iq5<GF, UF>) { iq5_fill(); __syncthreads(); }
     if (blockIdx.x >= GB) {
         const int b = blockIdx.x - GB;
         gemv::i8k_rows<H, SH_RPW>(shc, shs, x, sgu, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
@@ -345,6 +423,7 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
     constexpr int RP = 17, SP = 17;
     __shared__ h2_t hr[8 * 16 * RP];
     __shared__ float hs[32 * SP];
+    if constexpr (uses_iq5<DF>) iq5_fill();   // visible after the prologue's __syncthreads
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW;
     // weight loads first (they only need ids), so DRAM latency overlaps the activation prologue below
@@ -452,6 +531,7 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
         return;
     }
     __shared__ int uq[8 * M], flag[8 * M], sid[8 * M], nu;
+    if constexpr (uses_iq5<GF, UF>) iq5_fill();   // visible after expert_union's __syncthreads
     expert_union<M>(ids, uq, &nu, flag, sid);
     const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
     if (u >= nu) return;
@@ -519,6 +599,7 @@ __global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids
     constexpr int RP = 17, SP = 17, WPB = 8;
     __shared__ h2_t hr[8 * 16 * RP];
     __shared__ float hs[32 * SP];
+    if constexpr (uses_iq5<DF>) iq5_fill();   // visible after the token loop's __syncthreads
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * WPB + (threadIdx.x >> 5);
     const v4i_t cs = ld_nt(shc + (size_t)n * F + lane * 16);
@@ -579,6 +660,9 @@ template <class Fn> inline void gu_fmt(int gf, int uf, Fn&& fn) {
     else if (gf == FK6 && uf == FK6) fn(IC<FK6>{}, IC<FK6>{});
     else if (gf == FK5 && uf == FK4) fn(IC<FK5>{}, IC<FK4>{});   // K-quant mixes: up is the cheapest to cut
     else if (gf == FK4 && uf == FK5) fn(IC<FK4>{}, IC<FK5>{});
+    else if (gf == FI5S && uf == FI5S) fn(IC<FI5S>{}, IC<FI5S>{});   // ik_llama.cpp IQ5_KS / IQ5_K
+    else if (gf == FI5K && uf == FI5K) fn(IC<FI5K>{}, IC<FI5K>{});
+    else if (gf == FI5K && uf == FI5S) fn(IC<FI5K>{}, IC<FI5S>{});
     else throw std::runtime_error("unsupported expert gate/up format pair " + std::to_string(gf) + "/" + std::to_string(uf));
 }
 template <class Fn> inline void dn_fmt(int df, Fn&& fn) {
@@ -588,6 +672,8 @@ template <class Fn> inline void dn_fmt(int df, Fn&& fn) {
         case FK4: fn(IC<FK4>{}); break;
         case FK5: fn(IC<FK5>{}); break;
         case FK6: fn(IC<FK6>{}); break;
+        case FI5K: fn(IC<FI5K>{}); break;
+        case FI5S: fn(IC<FI5S>{}); break;
         default: throw std::runtime_error("unsupported expert down format " + std::to_string(df));
     }
 }

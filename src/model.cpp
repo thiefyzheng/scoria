@@ -295,6 +295,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             if (t.enc == "q4k") return (int)moe2::FK4;
             if (t.enc == "q5k") return (int)moe2::FK5;
             if (t.enc == "q6k") return (int)moe2::FK6;
+            if (t.enc == "iq5k") return (int)moe2::FI5K;
+            if (t.enc == "iq5ks") return (int)moe2::FI5S;
             throw std::runtime_error(t.name + ": unsupported expert encoding " + t.enc);
         };
         auto ew = [&](const Tensor& t, int stride, size_t row_off) {
@@ -304,8 +306,12 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             if (f == moe2::FQ5) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
             if (f == moe2::FK5) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
             if (f == moe2::FK6) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 4);
+            if (f == moe2::FI5K || f == moe2::FI5S) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
             if (f == moe2::FQ4 || f == moe2::FQ5) v.s = (const __half*)t.part("scales").dev + row_off * (K / (f == moe2::FQ5 ? 64 : 32));
-            else v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 256) * 16;
+            else if (f == moe2::FI5S) {
+                v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 32);
+                v.rd = (const float*)t.part("rd").dev + row_off;
+            } else v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 256) * 16;
             if (f == moe2::FK6) v.d = (const __half*)t.part("d").dev + row_off * (K / 256);
             return v;
         };

@@ -68,6 +68,17 @@ def part_sizes(enc, shape):
             out["hbits"] = rows * k // 4
             out["d"] = rows * (k // 256) * 2
         return out
+    if enc in ("iq5k", "iq5ks"):   # ik_llama.cpp IQ5_K / IQ5_KS, repacked (iq_repack)
+        *lead, n, k = shape
+        rows = int(np.prod(lead)) * n if lead else n
+        assert k % 256 == 0
+        out = {"codes": rows * k // 2, "hbits": rows * k // 8}
+        if enc == "iq5k":
+            out["hdr"] = rows * (k // 256) * 16
+        else:
+            out["hdr"] = rows * k // 32
+            out["rd"] = rows * 4
+        return out
     if enc == "q8_0":
         r, k = shape
         assert k % 32 == 0
@@ -650,6 +661,75 @@ def dec_kq(p, enc, k):
     return w.reshape(rows, k).astype(np.float32)
 
 
+# ---------------------------------------------------------------- ik_llama.cpp IQ5_K / IQ5_KS, repacked for the GPU
+#
+# Both map a 5-bit index u to a non-linear int8 grid IQ5NL[u + 32 e] (the e = 1 half is the e = 0 half + 2):
+#   iq5k:  per 16-weight sub-block s of a superblock, w = d * (sc6[s] - 32) * IQ5NL[u + 32 e[s]]
+#          (header = the block's first 16 bytes: f16 d, u16 extra (e bit s), scales_h[4], scales_l[8])
+#   iq5ks: per 32-weight chunk c, w = rd * ((b[c] & 254) - 127) * IQ5NL[u + 32 (b[c] & 1)]
+#          ("hdr" = the scale byte b per chunk, "rd" = the row's f32 scale)
+# "codes" and "hbits" as the K-quants (low 4 bits of u in q4g32 nibble order; bit 4 as a q5g64 bit plane).
+# Bytes per weight are ik's: 5.5 / 5.25 + 32 / K bits.
+
+IQ5NL = np.array([-126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36, -30, -24, -18, -12, -6,
+                  -1, 5, 11, 17, 23, 29, 36, 43, 51, 59, 68, 77, 87, 97, 109, 121], dtype=np.int32)
+IQ5NL = np.concatenate([IQ5NL, IQ5NL + 2])
+
+
+def _iq5_idx(qs, qh):
+    """qs [rows, nb, 128], qh [rows, nb, 32] -> u [rows, nb, 256]; element 64i + m (m < 32): qs[32i + m] & 15,
+    bit 2i of qh[m]; 64i + 32 + m: qs[32i + m] >> 4, bit 2i + 1"""
+    rows, nb = qs.shape[:2]
+    q = qs.reshape(rows, nb, 4, 1, 32)
+    lo = np.concatenate([q & 15, q >> 4], axis=3)                      # [rows, nb, 4 i, 2 half, 32 m]
+    sh = (2 * np.arange(4).reshape(4, 1) + np.arange(2).reshape(1, 2)).astype(np.uint8)
+    hb = (qh.reshape(rows, nb, 1, 1, 32) >> sh.reshape(4, 2, 1)) & 1
+    return (lo | (hb << 4)).reshape(rows, nb, 256)
+
+
+def iq_unpack(raw, enc, k):
+    """ik rows [rows, row_size] -> u [rows, k], header parts"""
+    rows, nb = raw.shape[0], k // 256
+    if enc == "iq5k":
+        bl = raw.reshape(rows, nb, 176)
+        return _iq5_idx(bl[..., 16:144], bl[..., 144:176]).reshape(rows, k), {"hdr": bl[..., :16].reshape(rows, -1)}
+    rd = np.ascontiguousarray(raw[:, :4]).view(np.float32)
+    bl = raw[:, 4:].reshape(rows, nb, 168)
+    return (_iq5_idx(bl[..., 8:136], bl[..., 136:168]).reshape(rows, k),
+            {"hdr": np.ascontiguousarray(bl[..., :8]).reshape(rows, -1), "rd": np.ascontiguousarray(rd)})
+
+
+def iq_repack(raw, enc, k):
+    u, p = iq_unpack(raw, enc, k)
+    lo = u & 15
+    p["codes"] = np.ascontiguousarray(lo[:, 0::2] | (lo[:, 1::2] << 4))
+    p["hbits"] = _bitplane((u >> 4) & 1)
+    return p
+
+
+def dec_iq(p, enc, k):
+    """repacked parts -> float32 [rows, k] (inverse of iq_repack, for verification)"""
+    c = p["codes"]
+    rows = c.shape[0]
+    u = np.stack([c & 15, c >> 4], axis=-1).reshape(rows, k).astype(np.int32)
+    u |= ((p["hbits"].reshape(rows, -1, 1) >> np.arange(8, dtype=np.uint8)) & 1).reshape(rows, k).astype(np.int32) << 4
+    if enc == "iq5ks":
+        b = p["hdr"].reshape(rows, k // 32).astype(np.int32)
+        dl = p["rd"].reshape(rows, 1).astype(np.float32) * ((b & 254) - 127).astype(np.float32)
+        v = IQ5NL[u.reshape(rows, k // 32, 32) + 32 * (b & 1)[..., None]]
+        return (v * dl[..., None]).reshape(rows, k).astype(np.float32)
+    h = p["hdr"].reshape(rows, k // 256, 16)
+    d = h[..., 0:2].copy().view(np.float16)[..., 0].astype(np.float32)
+    extra = h[..., 2:4].copy().view(np.uint16)[..., 0].astype(np.int32)
+    s = np.arange(16)
+    sl = (h[..., 8 + (s >> 1)].astype(np.int32) >> (4 * (s & 1))) & 15
+    shi = (h[..., 4 + (s >> 2)].astype(np.int32) >> (2 * (s & 3))) & 3
+    dl = d[..., None] * ((sl | (shi << 4)) - 32).astype(np.float32)          # [rows, nb, 16]
+    e = (extra[..., None] >> s) & 1
+    v = IQ5NL[u.reshape(rows, k // 256, 16, 16) + 32 * e[..., None]]
+    return (v * dl[..., None]).reshape(rows, k).astype(np.float32)
+
+
 # ---------------------------------------------------------------- reader
 
 class Pack:
@@ -681,6 +761,8 @@ class Pack:
                "q4k": {"codes": torch.uint8, "hdr": torch.uint8},
                "q5k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8},
                "q6k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8, "d": torch.float16},
+               "iq5k": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8},
+               "iq5ks": {"codes": torch.uint8, "hdr": torch.uint8, "hbits": torch.uint8, "rd": torch.float32},
                "q8_0": {"data": torch.uint8},
                "bf16": {"data": torch.bfloat16}, "f16": {"data": torch.float16}, "f32": {"data": torch.float32},
                "i64": {"data": torch.int64}, "bytes": {"data": torch.uint8}}[enc]

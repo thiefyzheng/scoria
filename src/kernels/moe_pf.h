@@ -96,6 +96,13 @@ __device__ __forceinline__ PrefW<FMT, K> prefetch_w32(const moe2::EW& w, size_t 
     } else if constexpr (FMT == moe2::FK4 || FMT == moe2::FK5) {
         if constexpr (FMT == moe2::FK5) p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
         p.hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+    } else if constexpr (FMT == moe2::FI5S) {
+        p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        p.hb1 = w.hd[row * (K / 32) + g];   // raw scale byte and row scale: decoded in dequant32 (keeps the
+        p.d = w.rd[row];                    // prefetch's loads in flight across the WMMA loop)
+    } else if constexpr (FMT == moe2::FI5K) {
+        p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+        p.hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
     } else { // FK6
         p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 4))[2 * g];
         p.hb1 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 4))[2 * g + 1];
@@ -182,6 +189,43 @@ __device__ __forceinline__ void dequant32_pref_to_f16(const PrefW<FMT, K>& pw, i
             }
             st_f16x8(dst + j * 8, f16x8{p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1]});
         }
+    } else if constexpr (FMT == moe2::FI5S || FMT == moe2::FI5K) {
+        // consecutive elements (byte k of word j: low, high nibble) -> one iq5_tab pair
+        _Float16 af[2];
+        int eo[2];
+        if constexpr (FMT == moe2::FI5S) {
+            af[0] = af[1] = (_Float16)(pw.d * (float)((int)(pw.hb1 & 254u) - 127));
+            eo[0] = eo[1] = (int)(pw.hb1 & 1u) << 10;
+        } else {
+            const uint4 hd = pw.hd;
+            const int jg = g & 7;
+            const uint32_t sl = ((jg < 4 ? hd.z : hd.w) >> (8 * (jg & 3))) & 255u;
+            const uint32_t sh = (hd.y >> (8 * (jg >> 1) + 4 * (jg & 1))) & 15u;
+            __half dh;
+            const uint16_t xd = hd.x & 0xffffu;
+            __builtin_memcpy(&dh, &xd, 2);
+            const float d = __half2float(dh);
+            af[0] = (_Float16)(d * (float)((int)((sl & 15u) | (sh & 3u) << 4) - 32));
+            af[1] = (_Float16)(d * (float)((int)((sl >> 4) | (sh >> 2) << 4) - 32));
+            const uint32_t ex = hd.x >> (16 + 2 * jg);
+            eo[0] = (int)(ex & 1u) << 10; eo[1] = (int)((ex >> 1) & 1u) << 10;
+        }
+        const uint32_t hb = pw.hb0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t u = words[j];
+            const uint32_t h8 = hb >> (8 * j);
+            const f16x2 a2 = {af[j >> 1], af[j >> 1]};
+            const f16x2* t = moe2::iq5_tab + eo[j >> 1];
+            f16x2 p[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t uk = u >> (8 * k), hk = h8 >> (2 * k);
+                const uint32_t i0 = (uk & 15u) | (hk & 1u) << 4, i1 = ((uk >> 4) & 15u) | (hk & 2u) << 3;
+                p[k] = t[i0 | i1 << 5] * a2;
+            }
+            st_f16x8(dst + j * 8, f16x8{p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1]});
+        }
     } else { // FK6
         const uint32_t h0 = pw.hb0, h1 = pw.hb1;
         const _Float16 a0 = (_Float16)(pw.d * (float)pw.scs[2 * (g & 7)]);
@@ -220,6 +264,7 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
     __half* __restrict__ eh) {
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
+    if constexpr (moe2::uses_iq5<FG, FU>) { moe2::iq5_fill(); __syncthreads(); }
     const MoETile tile = tiles[tidx];
     const int n0 = blockIdx.x * 32;
     const int tid = threadIdx.x;
@@ -335,6 +380,7 @@ __global__ void __launch_bounds__(256) moe_down_pf(
     __half* __restrict__ moe_y) {
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
+    if constexpr (moe2::uses_iq5<FD>) { moe2::iq5_fill(); __syncthreads(); }
     const MoETile tile = tiles[tidx];
     const int n0 = blockIdx.x * 128;
     const int tid = threadIdx.x;

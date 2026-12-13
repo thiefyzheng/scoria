@@ -114,7 +114,7 @@ def plan(ck, a):
             parts = (("gate_proj", "gate"), ("up_proj", "up")) if k.endswith("gate_up_proj") else (("down_proj", "down"),)
             for part, gn in parts:
                 rec = kq_recipe(a.experts_kq[gn], li)
-                enc = {"Q4_K": "q4k", "Q5_K": "q5k", "Q6_K": "q6k"}[rec[:4]]
+                enc = KQ_ENC[kq_split(rec)[0]]
                 n_rows = shp[1] // 2 if gn != "down" else shp[1]
                 lo = (shp[1] // 2 if gn == "up" else 0) if gn != "down" else 0
                 out.append(dict(name=short.replace("gate_up_proj", part) if gn != "down" else short, enc=enc,
@@ -152,11 +152,22 @@ def ck_layers(a):
     return a.n_layers
 
 
+KQ_ENC = {"Q4_K": "q4k", "Q5_K": "q5k", "Q6_K": "q6k", "IQ5_K": "iq5k", "IQ5_KS": "iq5ks"}
+
+
+def kq_split(rec):
+    """"Q5_Kg" -> ("Q5_K", "g"), "IQ5_KSw" -> ("IQ5_KS", "w")"""
+    m = re.fullmatch(r"(Q\d_K|IQ5_KS?)([gw]?)", rec)
+    if not m:
+        raise ValueError(f"bad expert recipe entry {rec!r}")
+    return m.group(1), m.group(2)
+
+
 def kq_recipe(spec, li):
     """"A@0-15+B@16-39" -> the entry for layer li (None, the MTP layer: the last entry's type, no imatrix)"""
     parts = spec.split("+")
     if li is None:
-        return parts[-1].split("@")[0][:4]
+        return kq_split(parts[-1].split("@")[0])[0]
     for p in parts:
         if "@" not in p:
             return p
@@ -174,7 +185,7 @@ def kq_blocks(a, ck, e):
     """K-quant block bytes [E * rows, nb * block] for a how="kq" entry"""
     import numpy as np
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ref"))
-    fmt, kind = e["kq"][:4], e["kq"][4:]
+    fmt, kind = kq_split(e["kq"])
     if kind == "g":
         if e["layer"] not in _kq_files:
             _kq_files.clear()
@@ -194,6 +205,12 @@ def kq_blocks(a, ck, e):
         seen = im[li]["n"] > 0
         if (~seen).any():
             imp[~seen] = imp[seen].mean(0)
+    if fmt.startswith("IQ"):   # ik_llama.cpp's quantizer, in a torch-free subprocess (ref/ik_q.py)
+        import ik_q
+        os.environ.setdefault("SCORIA_TMP", os.path.join(os.path.dirname(os.path.abspath(a.out)), "tmp"))
+        os.makedirs(os.environ["SCORIA_TMP"], exist_ok=True)
+        raw = ik_q.qraw(w, fmt, imp, threads=a.threads)
+        return raw.reshape(raw.shape[0] * raw.shape[1], -1)
     ggml_q.lib()
     x = w.numpy()
     from concurrent.futures import ThreadPoolExecutor
@@ -347,12 +364,13 @@ def main():
                 e["rel_err"] = float(np.mean(errs))
             elif e["how"] == "kq":
                 raw = kq_blocks(a, ck, e)
-                p = SP.kq_repack(raw, e["enc"])
+                iq = e["enc"].startswith("iq")
+                p = SP.iq_repack(raw, e["enc"], e["shape"][-1]) if iq else SP.kq_repack(raw, e["enc"])
                 for pn, (po, pnb) in e["parts"].items():
                     assert p[pn].nbytes == pnb, (e["name"], pn, p[pn].nbytes, pnb)
                     f.seek(data_start + po); f.write(p[pn].tobytes())
                 w = load(ck, dict(e, how="rows1"))
-                ref = SP.dec_kq({pn: v for pn, v in p.items()}, e["enc"], e["shape"][-1])
+                ref = (SP.dec_iq if iq else SP.dec_kq)({pn: v for pn, v in p.items()}, e["enc"], e["shape"][-1])
                 e["rel_err"] = round(float(((torch.from_numpy(ref) - w.float().reshape(-1, w.shape[-1])) ** 2).sum()
                                            / (w.float() ** 2).sum()) ** 0.5, 6)
             elif e["how"] == "gguf":
