@@ -123,6 +123,24 @@ on every layer tried. Up rows have higher relative error than gate rows under ev
 **Decode speed, plain Q5_K experts** (scoria-run, 1,024 code tokens, 8K ctx): 156.1 / 158.2 tok/s vs q5g64
 160.2 / 160.8 (-1.9%); VRAM 23.19 vs 22.39 GiB at 8K.
 
+**Full-depth GPTQ-K, 24x512 KLD** (code / wiki; dense i8g64, PLE q8_0; experts-bf16 floor 0.0122 / 0.0218):
+q5g64 0.0169 / 0.0417; UD-Q4_K_XL experts 0.0162 / 0.0358; Q5_K + codechat imatrix 0.0154 / 0.0321;
+GPTQ-Q5_K (codechat calibration) 0.0145 / 0.0329, paired vs plain Q5_K -6.1% (z -1.2) / +2.5% (z +0.6);
+gate Q5_K + up Q4_K + down Q5_K (GPTQ, 5.17 bpw) 0.0157 / 0.0399; same + Q6_K down (5.52) 0.0149 / 0.0368.
+The proxy's large gains shrink to noise in the KLD: experts are only part of it (code: 0.0033 of 0.0154 above the
+floor) and GPTQ fits the code-heavy calibration (code expert error -30%, wiki +8%).
+
+**Band sweep** on GPTQ-Q5_K (each band move changes the average expert size by ~0.083 bpw), code / wiki:
+
+| change | 0-9 | 10-19 | 20-29 | 30-39 |
+|---|---|---|---|---|
+| up Q5_K -> Q4_K | +0.8% / +4.0% | +1.6% / +3.3% | -0.1% / +6.7% | +2.7% / +2.6% |
+| down Q5_K -> Q6_K | -9.2% / -4.5% | -5.6% / -6.8% | -2.9% / -4.9% | -0.0% / -3.4% |
+
+Up on all 40 layers costs +21% on wiki vs a band sum of +16.6%: cuts add up worse than linearly. Q6_K down on
+layers 0-19 buys ~2.5x per bit what Q4_K up costs. Early layers matter for down here, unlike the dymoo band study
+(a different change, Q4_K -> IQ3_S, on a different ruler).
+
 ## Sources
 
 - exllamav3 README and docs: https://github.com/turboderp-org/exllamav3 (doc/convert.md, doc/optimize.md)
