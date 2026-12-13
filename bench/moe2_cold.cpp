@@ -1,0 +1,107 @@
+// Cold-cache timing of the decode MoE kernels (moe2::gateup routed blocks, moe2::down) for whatever expert formats a
+// pack uses: all 40 layers' experts resident, every iteration walks layers 0..39 with fresh random top-8 ids, so no
+// expert is MALL-hot (as in real decode). The shared expert is zeros (down still reads it, as in the engine).
+// usage: moe2_cold PACK [reps]
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+#include "kernels/moe2.h"
+#include "pack.h"
+#define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { printf("%s:%d %s\n", __FILE__, __LINE__, hipGetErrorString(e_)); exit(1); } } while (0)
+using namespace scoria;
+
+static int fmt_of(const Tensor& t) {
+    if (t.enc == "q4g32") return moe2::FQ4;
+    if (t.enc == "q5g64") return moe2::FQ5;
+    if (t.enc == "q4k") return moe2::FK4;
+    if (t.enc == "q5k") return moe2::FK5;
+    if (t.enc == "q6k") return moe2::FK6;
+    if (t.enc == "iq5k") return moe2::FI5K;
+    if (t.enc == "iq5ks") return moe2::FI5S;
+    fprintf(stderr, "%s: unsupported %s\n", t.name.c_str(), t.enc.c_str()); exit(1);
+}
+
+// as Model's ew(): view of tensor t (separate gate / up / down tensors only)
+static moe2::EW ew_of(const Tensor& t, int stride) {
+    const int f = fmt_of(t), K = (int)t.shape.back();
+    moe2::EW v{(const uint8_t*)t.part("codes").dev, nullptr, nullptr, stride};
+    if (f == moe2::FQ5 || f == moe2::FK5 || f == moe2::FI5K || f == moe2::FI5S) v.hb = (const uint8_t*)t.part("hbits").dev;
+    if (f == moe2::FK6) v.hb = (const uint8_t*)t.part("hbits").dev;
+    if (f == moe2::FQ4 || f == moe2::FQ5) v.s = (const __half*)t.part("scales").dev;
+    else v.hd = (const uint8_t*)t.part("hdr").dev;
+    if (f == moe2::FI5S) v.rd = (const float*)t.part("rd").dev;
+    if (f == moe2::FK6) v.d = (const __half*)t.part("d").dev;
+    (void)K;
+    return v;
+}
+
+static double bytes_per_expert(const Tensor& t) {
+    double b = 0;
+    for (const auto& kv : t.parts) b += (double)kv.second.bytes;
+    return b / t.shape[0];
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { fprintf(stderr, "usage: moe2_cold PACK [reps]\n"); return 2; }
+    const int reps = argc > 2 ? atoi(argv[2]) : 3;
+    Pack pk(argv[1]);
+    const int L = 40;
+    pk.upload([](const Tensor& t) { return t.name.find("experts.") != std::string::npos && t.name.rfind("mtp.", 0) != 0; });
+    struct LW { moe2::EW g, u, d; int gf, uf, df; };
+    std::vector<LW> lw(L);
+    double gu_b = 0, dn_b = 0;
+    for (int l = 0; l < L; ++l) {
+        const std::string P = "layers." + std::to_string(l) + ".mlp.experts.";
+        const Tensor &g = pk.t(P + "gate_proj"), &u = pk.t(P + "up_proj"), &d = pk.t(P + "down_proj");
+        lw[l] = {ew_of(g, moe::F), ew_of(u, moe::F), ew_of(d, moe::H), fmt_of(g), fmt_of(u), fmt_of(d)};
+        gu_b += 8 * (bytes_per_expert(g) + bytes_per_expert(u)) / L;
+        dn_b += 8 * bytes_per_expert(d) / L;
+    }
+    printf("formats gate/up/down %d/%d/%d; per layer: gate+up %.2f MB, down %.2f MB (8 experts)\n", lw[0].gf, lw[0].uf,
+           lw[0].df, gu_b / 1e6, dn_b / 1e6);
+    std::mt19937 rng(1);
+    const int IT = 20;
+    std::vector<int> ids_h(IT * L * 8);
+    for (int i = 0; i < IT * L; ++i) {
+        std::set<int> s; while (s.size() < 8) s.insert(rng() % 256);
+        int j = 0; for (int e : s) ids_h[i * 8 + j++] = e;
+    }
+    int* ids; CK(hipMalloc(&ids, ids_h.size() * 4)); CK(hipMemcpy(ids, ids_h.data(), ids_h.size() * 4, hipMemcpyHostToDevice));
+    std::vector<float> xh(2048), wh(8, 0.125f);
+    for (auto& v : xh) v = std::normal_distribution<float>()(rng);
+    float *x, *wts, *sgu, *out, *sg; __half *h, *shs; int8_t* shc;
+    CK(hipMalloc(&x, 2048 * 4)); CK(hipMemcpy(x, xh.data(), 2048 * 4, hipMemcpyHostToDevice));
+    CK(hipMalloc(&wts, 32)); CK(hipMemcpy(wts, wh.data(), 32, hipMemcpyHostToDevice));
+    CK(hipMalloc(&sgu, 1024 * 4)); CK(hipMemset(sgu, 0, 4096)); CK(hipMalloc(&out, 2048 * 4)); CK(hipMalloc(&sg, 4)); CK(hipMemset(sg, 0, 4));
+    CK(hipMalloc(&h, 8 * 512 * 2)); CK(hipMemset(h, 0, 8 * 512 * 2));
+    CK(hipMalloc(&shc, 2048 * 512)); CK(hipMemset(shc, 0, 2048 * 512));
+    CK(hipMalloc(&shs, 2048 * 8 * 2)); CK(hipMemset(shs, 0, 2048 * 8 * 2));
+    hipEvent_t a, b; CK(hipEventCreate(&a)); CK(hipEventCreate(&b));
+    auto run = [&](int mode) {   // 1 gateup, 2 down, 3 both
+        for (int it = 0; it < IT; ++it)
+            for (int l = 0; l < L; ++l) {
+                const auto& w = lw[l];
+                const int* id = ids + (it * L + l) * 8;
+                if (mode & 1) moe2::gu_fmt(w.gf, w.uf, [&](auto G, auto U) {
+                    moe2::gateup<moe2::GU_RPW, decltype(U)::value, decltype(G)::value><<<moe2::GU_BLOCKS, 128>>>(
+                        w.g, w.u, id, x, h, shc, shs, sgu);
+                });
+                if (mode & 2) moe2::dn_fmt(w.df, [&](auto D) {
+                    moe2::down<1, 8, decltype(D)::value><<<moe::H / 8, 256>>>(w.d, id, wts, h, shc, shs, sgu, sg, out);
+                });
+            }
+    };
+    for (int r = 0; r < reps; ++r)
+        for (int mode : {1, 2, 3}) {
+            run(mode); CK(hipDeviceSynchronize());
+            CK(hipEventRecord(a)); run(mode); CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
+            float ms; CK(hipEventElapsedTime(&ms, a, b));
+            const double us = ms * 1000 / (IT * L);
+            const double by = (mode & 1 ? gu_b : 0) + (mode & 2 ? dn_b + 2048.0 * 512 : 0);
+            printf("%-7s %6.2f us/layer  %5.0f GB/s\n", mode == 1 ? "gateup" : mode == 2 ? "down" : "both", us, by / us / 1e3);
+        }
+    return 0;
+}

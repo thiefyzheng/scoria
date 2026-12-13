@@ -105,6 +105,10 @@ add_executable(moe_cold bench/moe_cold.cpp)
 set_source_files_properties(bench/moe_cold.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(moe_cold PRIVATE scoria_core)
 
+add_executable(moe2_cold bench/moe2_cold.cpp)
+set_source_files_properties(bench/moe2_cold.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(moe2_cold PRIVATE scoria_core)
+
 add_executable(dense_cold bench/dense_cold.cpp)
 set_source_files_properties(bench/dense_cold.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(dense_cold PRIVATE scoria_core)
