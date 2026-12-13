@@ -264,3 +264,20 @@ picks the table per kernel (gate/up: 64-entry, down: pairs) -> 18.2 / 17.3, +2.5
   size-matched recipe with it beats UD-Q4_K_XL's experts by 18-20% on both texts. (Dense is ours in every row,
   so the expert comparison is like for like; the hc gain is on top.)
 - Next: gate IQ5_K + up IQ5_KS + down IQ5_K + hc f16 (5.42 bpw); engine speed of the hc f16 packs.
+
+### Speed and fit of the IQ / hc-f16 packs (2026-12-13, stock VRAM clock, idle GPU)
+
+| pack | decode tok/s (scoria-run, 3 warm rounds) | production profile (q5-stream, 262K, int8 KV) | VRAM | MTP 3 serve |
+|---|---|---|---|---|
+| g5u5d5 (q5g64, production) | 156.1 | 153.2 | 22.74 GiB | 209 tok/s mean (code 212 / prose 188 / json 227) |
+| kq555w (Q5_K) | 153.7 | | | |
+| iqks-ks-k (IQ5_KS/IQ5_K) | 153.8 (-1.5%) | | | OOM on first request (kv-cache-g 4096) |
+| + mix-v2 imatrix, hc up f16 | 148.0 (-5.2%) | 145.1 | 23.24 GiB | OOM (kv-cache-g 4096, 3072, 2048) |
+| + hc up and down f16 | 147.3 (-5.6%) | 138.2 | 23.54 GiB | OOM |
+
+- The IQ expert formats themselves cost ~1.5% decode. 16-bit hc costs ~4% more: it doubles the bytes of tensors
+  read every token, the opposite of the experts' trade.
+- MTP at 262K context does not fit any IQ pack in 24 GiB today. They are 0.35-0.8 GiB bigger in VRAM, and MTP allocates
+  at the first request. A shipping recipe has to give the VRAM back (e.g. stream more experts or a smaller GPU KV
+  cache) or keep hc int8 with a finer group.
+- moe2_cold: down<2,8> is no faster for IQ5_K down (17.5 vs 17.4 us/layer). It stays on down<1,..>.
