@@ -196,8 +196,11 @@ def kq_blocks(a, ck, e):
             imp[~seen] = imp[seen].mean(0)
     ggml_q.lib()
     x = w.numpy()
-    rows = [ggml_q._quant(fmt, np.ascontiguousarray(x[i]), None if imp is None else np.ascontiguousarray(imp[i].float().numpy()))
-            for i in range(x.shape[0])]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(a.threads) as ex:   # ggml_quantize_chunk releases the GIL
+        rows = list(ex.map(lambda i: ggml_q._quant(fmt, np.ascontiguousarray(x[i]),
+                                                   None if imp is None else np.ascontiguousarray(imp[i].float().numpy())),
+                           range(x.shape[0])))
     return np.stack(rows).reshape(x.shape[0] * x.shape[1], -1)
 
 

@@ -88,6 +88,34 @@ Sources: https://atomic.chat/blog/guides/exl3-vs-gguf , https://arxiv.org/abs/26
 https://github.com/ikawrakow/ik_llama.cpp/discussions/8 , https://github.com/lifeidle/Qwen4-35B-A3B-Benchmarks ,
 https://huggingface.co/dymoo/Qwen4-35B-A3B-Sensitivity , https://huggingface.co/ngquocvinh/Qwen4-35B-A3B-GGUF
 
+## Measurements (2026-12-13, branch exp-quant-quality)
+
+**GPTQ q5g64 on layers 0-7, 24x512 KLD** (paired vs q5g64): code 0.01688 vs 0.01689 (z -0.0), wiki 0.0398 vs
+0.0417 (-4.6%, z -1.5). Calibration-set error GPTQ/RTN 0.09-0.31 gate/up, 0.39-0.68 down.
+
+**Held-out proxy** (ref/ref_screen.py): rel = sum_e tr(dW Ht dW^T) / sum_e tr(W Ht W^T) with Ht the r^2-weighted
+expert-input Hessian of 100K tokens disjoint from both the calibration text and the KLD chunks
+(data/proxy_heldout.txt = code.test.raw[250K:400K] + wiki.test.raw[500K:750K] characters). 64 experts per layer.
+Error relative to plain q5g64 rounding:
+
+| variant | bpw | gate/up L0 | L3 | L7 | down L0 | L3 | L7 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GPTQ q5g64 (prior 256) | 5.25 | 0.30 | 0.54 | 0.72 | 0.91 | 0.93 | 1.06 |
+| + Hadamard rotation, scale search, prior 2048, damp 0.1 | 5.25 | 0.20 | 0.385 | 0.51 | 0.50 | 0.68 | 0.80 |
+| Q5_K + imatrix (llama.cpp) | 5.5 | 0.41 | 0.48 | 0.475 | 0.47 | 0.51 | 0.54 |
+| GPTQ in the Q5_K grid (prior 2048, damp 0.1) | 5.5 | | 0.26 | 0.34 | | 0.46 | 0.53 |
+
+- GPTQ overfits the calibration set (L3 gate/up in-sample 0.26 vs held-out 0.54) but keeps a real held-out gain.
+- r vs r^2 token weighting: identical. Shrinkage prior 2048 > 256 > 32; 8192+ no better.
+- Rotation helps the absmax q5g64 grid (fewer outliers) but not Q5_K (its 6-bit scale + min per 32 already adapt).
+- On down, the grid matters more than the rounding: Q5_K's asymmetric 32-wide sub-blocks halve the weight error.
+- GPTQ's gain shrinks with depth on gate/up (layer 0's inputs are highly structured).
+
+**GPTQ in llama.cpp's K-quant grids** (ref_gptq.py --fmt kq): each 256-column super-block's d / dmin / 6-bit
+scales come from llama.cpp's own quantizer (imatrix = Hessian diagonal) run on the error-updated weights; GPTQ then
+chooses the codes. Byte-exact with llama.cpp when the Hessian is the identity. Runs on the existing Q4_K/Q5_K
+kernels, no engine change; convert.py --experts-kq packs it.
+
 ## Sources
 
 - exllamav3 README and docs: https://github.com/turboderp-org/exllamav3 (doc/convert.md, doc/optimize.md)
