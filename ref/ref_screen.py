@@ -80,6 +80,11 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
             fmt = "Q4_K" if name == "gptqk4" else "Q5_K"
             out.append(G.deq_kq(G.gptq_kq(W[e0:e0 + 32].clone(), Hi, imp[e0:e0 + 32], fmt)).to(dev))
         return torch.cat(out)
+    if name.startswith("ik."):   # ik_llama.cpp IQK types, cal-Hessian diagonal as the imatrix
+        import ik_q
+        imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
+        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        return ik_q.fq(W.cpu(), name[3:], imp.cpu()).to(dev)
     if name[0] in "QI":   # llama.cpp types, cal-Hessian diagonal as the imatrix
         import ggml_q
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)

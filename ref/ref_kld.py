@@ -206,6 +206,17 @@ def fq_expert(w, enc, layer_idx, which):
         if w.shape[1] == 1024:   # whole gate_up: gate rows then up rows
             return torch.cat([part("gate", 512), part("up", 512)], 1)
         return part("gate", w.shape[1])
+    m = re.fullmatch(r"ik\.(IQ\d_KS?S?|Q\d_K)(w2?)?", enc)   # ik_llama.cpp IQK types (ref/ik_q.py); w / w2: imatrix
+    if m:
+        import ik_q
+        os.environ.setdefault("SCORIA_TMP", os.path.join(WS, "refout", "tmp"))
+        os.makedirs(os.environ["SCORIA_TMP"], exist_ok=True)
+        imp = None
+        if m.group(2) == "w":
+            imp = imat(layer_idx, which)
+        elif m.group(2) == "w2":
+            imp = imat2(layer_idx, which)
+        return ik_q.fq(w, m.group(1), imp, threads=8)
     m = re.fullmatch(r"(Q[3-6]_K|IQ4_XS|Q8_0)w2", enc)   # llama.cpp's quantizer with the second imatrix
     if m:
         import ggml_q, hashlib
