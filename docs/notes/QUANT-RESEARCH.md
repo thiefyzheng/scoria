@@ -221,3 +221,25 @@ K-quants (the mixed imatrix trades code for wiki). Engine support: FI5K / FI5S (
 Trellis (QTIP-style) in ik_llama.cpp, proxy L7 gate_up, 16 experts, error relative to Q5_K + imatrix: IQ5_KS 0.99,
 IQ4_K (4.5 bpw) 2.97, IQ4_KT (4.0 bpw, trellis) 5.5, IQ3_KT (3.0+) 17.5. IQ4_KT is ~0.25 bit better per bit than
 the 4x-per-bit rule, but ik has no 5-bit trellis type; at our ~5.3 bpw target it would only matter for a 4-bit up.
+
+### Which hc tensor (2026-12-13; Q5_Kw experts, 24x512, vs all-hc i8g64)
+
+| hc change | code | wiki |
+|---|---|---|
+| all hc bf16 | -12.1% (z -3.9) | -3.6% (z -0.9) |
+| input_mix_weight_up bf16 | -10.2% (z -3.3) | +1.3% (z +0.4) |
+| input_mix_weight_down bf16 | -5.1% (z -2.6) | -3.7% (z -1.3) |
+| block_inject bf16 | -1.1% | -1.0% |
+| all hc i8g32 | -3.6% | -1.0% |
+| all hc i8g16 | -4.7% | -1.4% |
+
+The hc up weights' int8 error is only 8e-5 relative MSE, yet worth 10% of the code KLD; finer groups recover it in
+proportion to the MSE (i8g16 halves the MSE, recovers ~40%), so it needs 16 bits: f16 holds the bf16 checkpoint
+exactly (convert --hc-up f16, +0.16 GiB, engine: Mat scales == nullptr).
+
+### IQ5 decode speed (gfx1100, VRAM 1250 MHz stock)
+
+scoria-run, code1024.ids, 8K ctx, 4 interleaved rounds: q5g64 ~163, Q5_K ~159.5, IQ5_KS gate/up + IQ5_K down 155
+tok/s (-3% vs Q5_K). moe2_cold (cold decode MoE kernels, us/layer): Q5_K gate/up 18.9, down 15.7. IQ5 with the
+2048-entry pair table: 20.5 / 17.3; with a 64-entry f16 table (one entry per LDS bank): 18.2 / 18.1. The engine now
+picks the table per kernel (gate/up: 64-entry, down: pairs) -> 18.2 / 17.3, +2.5% over Q5_K for the MoE.
