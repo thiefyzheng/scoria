@@ -326,6 +326,6 @@ Speed at stock clocks (q5-stream, 262K, int8 KV; MTP 3; 3 rounds of specbench, n
 | pack | GPU | decode tok/s | MTP tok/s (mean) |
 |---|---|---|---|
 | production g5u5d5 (q5g64) | 22.50 GiB | 156 | 207.9 |
-| A: IQ5_KSw2 + head q6g32 | 22.44 GiB | 155-158 | 202.5 (-2.6%) |
+| A: IQ5_KSw2 + head q6g32 | 22.52 GiB | 155-158 | 202.5 (-2.6%) |
 | C: A + hc up f16 in layers 0-9 | 22.56 GiB | ~156 | 203.1 (-2.3%) |
 | B: A + hc up f16 everywhere (2048-group cache) | 22.68 GiB | 149 | 199.6 (-4.0%) |
