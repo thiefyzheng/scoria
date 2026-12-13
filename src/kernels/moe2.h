@@ -174,12 +174,14 @@ enum : int { FQ4 = 0, FQ5 = 1, FK4 = 2, FK5 = 3, FK6 = 4, FI5K = 5, FI5S = 6 };
 // grid's values for every pair of indices (entry e * 1024 + a + 32 b = {grid[a] + 2e, grid[b] + 2e}), so a pair of
 // weights costs one LDS read; then __syncthreads.
 template <int... Fs> constexpr bool uses_iq5 = ((Fs == FI5K || Fs == FI5S) || ...);
-// Decode kernels read single values from iq5_t16 (64 f16: entry 32e + u) instead when IQ5_T16: one entry per LDS
-// bank, so no bank conflicts, at two reads per pair.
+// Decode kernels with K = 2048 (gate / up) read single values from iq5_t16 (64 f16: entry 32e + u; one entry per LDS
+// bank, so no bank conflicts, at two reads per pair); down (K = 512, whose activations are in LDS too) reads the pair
+// table. Measured (moe2_cold, IQ5_KS gate/up + IQ5_K down): gate/up 18.2 vs 20.5 us/layer, down 17.3 vs 18.1.
+// SCORIA_IQ5_T16=0 / 2: pairs / single values everywhere.
 #ifndef SCORIA_IQ5_T16
 #define SCORIA_IQ5_T16 1
 #endif
-constexpr bool IQ5_T16 = SCORIA_IQ5_T16;
+template <int K> constexpr bool IQ5_T16 = SCORIA_IQ5_T16 == 2 || (SCORIA_IQ5_T16 == 1 && K == 2048);
 __shared__ _Float16 __attribute__((ext_vector_type(2))) iq5_tab[2048];
 __shared__ _Float16 iq5_t16[64];
 template <bool PAIRS = true>
@@ -196,9 +198,9 @@ __device__ __forceinline__ void iq5_fill() {
         iq5_t16[t] = (_Float16)(float)(g[t & 31] + 2 * (t >> 5));
     }
 }
-// what the decode kernels fill, and the table offset of the extra bit
-__device__ __forceinline__ void iq5_fill_dec() { iq5_fill<!IQ5_T16>(); }
-constexpr int IQ5_EOFF = IQ5_T16 ? 32 : 1024;
+// what a decode kernel over rows of K weights fills, and the table offset of the extra bit
+template <int K> __device__ __forceinline__ void iq5_fill_dec() { iq5_fill<!IQ5_T16<K>>(); }
+template <int K> constexpr int IQ5_EOFF = IQ5_T16<K> ? 32 : 1024;
 
 // K-quant dot helpers: word w of codes (8 low nibbles) with up to two high-bit planes (8 bits each, already shifted to
 // the word) against 4 activation pairs; u = 1024 + code via the exponent trick, minus OFF.
@@ -304,13 +306,14 @@ template <int K> struct Ck<FK6, K> {
 };
 
 // iq5 dot of word w's 8 weights (indices: nibbles + bit planes h8) against 4 activation pairs, table t (iq5_tab + e)
+template <bool T16>
 __device__ __forceinline__ float dot_iq5w(uint32_t u, uint32_t h8, const h2_t* x4, int e, float acc) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const uint32_t i0 = ((u >> (4 * k)) & 15u) | ((h8 >> k) & 1u) << 4;
         const uint32_t i1 = ((u >> (4 * k + 16)) & 15u) | ((h8 >> (k + 4)) & 1u) << 4;
         h2_t q;
-        if constexpr (IQ5_T16) q = h2_t{iq5_t16[e + i0], iq5_t16[e + i1]};
+        if constexpr (T16) q = h2_t{iq5_t16[e + i0], iq5_t16[e + i1]};
         else q = iq5_tab[e + (i0 | i1 << 5)];
         acc = __builtin_amdgcn_fdot2(q, x4[k], acc, false);
     }
@@ -325,12 +328,12 @@ template <int K> struct Ck<FI5S, K> {
         h = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
         const uint32_t b = w.hd[row * (K / 32) + g];
         a = w.rd[row] * (float)((int)(b & 254u) - 127);
-        e = (int)(b & 1u) * IQ5_EOFF;
+        e = (int)(b & 1u) * IQ5_EOFF<K>;
     }
     __device__ __forceinline__ float dot(const h2_t* x, float) const {
         float acc = 0.f;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) acc = dot_iq5w((uint32_t)c[w], h >> (8 * w), x + 4 * w, e, acc);
+        for (int w = 0; w < 4; ++w) acc = dot_iq5w<IQ5_T16<K>>((uint32_t)c[w], h >> (8 * w), x + 4 * w, e, acc);
         return a * acc;
     }
     __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
@@ -354,13 +357,13 @@ template <int K> struct Ck<FI5K, K> {
         __builtin_memcpy(&dh, &xd, 2);
         const float d = __half2float(dh);
         a0 = d * (float)sc0; a1 = d * (float)sc1;
-        e0 = (int)(ex & 1u) * IQ5_EOFF; e1 = (int)((ex >> 1) & 1u) * IQ5_EOFF;
+        e0 = (int)(ex & 1u) * IQ5_EOFF<K>; e1 = (int)((ex >> 1) & 1u) * IQ5_EOFF<K>;
     }
     __device__ __forceinline__ float dot(const h2_t* x, float) const {
-        float lo = dot_iq5w((uint32_t)c[0], h, x, e0, 0.f);
-        lo = dot_iq5w((uint32_t)c[1], h >> 8, x + 4, e0, lo);
-        float hi = dot_iq5w((uint32_t)c[2], h >> 16, x + 8, e1, 0.f);
-        hi = dot_iq5w((uint32_t)c[3], h >> 24, x + 12, e1, hi);
+        float lo = dot_iq5w<IQ5_T16<K>>((uint32_t)c[0], h, x, e0, 0.f);
+        lo = dot_iq5w<IQ5_T16<K>>((uint32_t)c[1], h >> 8, x + 4, e0, lo);
+        float hi = dot_iq5w<IQ5_T16<K>>((uint32_t)c[2], h >> 16, x + 8, e1, 0.f);
+        hi = dot_iq5w<IQ5_T16<K>>((uint32_t)c[3], h >> 24, x + 12, e1, hi);
         return a0 * lo + a1 * hi;
     }
     __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
@@ -375,7 +378,7 @@ __global__ void __launch_bounds__(128) gateup(EW gw, EW uw, const int* __restric
                                               __half* __restrict__ h, const int8_t* __restrict__ shc,
                                               const __half* __restrict__ shs, float* __restrict__ sgu) {
     constexpr int GB = (F / (4 * RPW)) * 8;
-    if constexpr (uses_iq5<GF, UF>) { iq5_fill_dec(); __syncthreads(); }
+    if constexpr (uses_iq5<GF, UF>) { iq5_fill_dec<H>(); __syncthreads(); }
     if (blockIdx.x >= GB) {
         const int b = blockIdx.x - GB;
         gemv::i8k_rows<H, SH_RPW>(shc, shs, x, sgu, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
@@ -440,7 +443,7 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
     constexpr int RP = 17, SP = 17;
     __shared__ h2_t hr[8 * 16 * RP];
     __shared__ float hs[32 * SP];
-    if constexpr (uses_iq5<DF>) iq5_fill_dec();   // visible after the prologue's __syncthreads
+    if constexpr (uses_iq5<DF>) iq5_fill_dec<F>();   // visible after the prologue's __syncthreads
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * WPB + (threadIdx.x >> 5)) * RPW;
     // weight loads first (they only need ids), so DRAM latency overlaps the activation prologue below
@@ -548,7 +551,7 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
         return;
     }
     __shared__ int uq[8 * M], flag[8 * M], sid[8 * M], nu;
-    if constexpr (uses_iq5<GF, UF>) iq5_fill_dec();   // visible after expert_union's __syncthreads
+    if constexpr (uses_iq5<GF, UF>) iq5_fill_dec<H>();   // visible after expert_union's __syncthreads
     expert_union<M>(ids, uq, &nu, flag, sid);
     const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
     if (u >= nu) return;
@@ -616,7 +619,7 @@ __global__ void __launch_bounds__(256) down_m(EW dw, const int* __restrict__ ids
     constexpr int RP = 17, SP = 17, WPB = 8;
     __shared__ h2_t hr[8 * 16 * RP];
     __shared__ float hs[32 * SP];
-    if constexpr (uses_iq5<DF>) iq5_fill_dec();   // visible after the token loop's __syncthreads
+    if constexpr (uses_iq5<DF>) iq5_fill_dec<F>();   // visible after the token loop's __syncthreads
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * WPB + (threadIdx.x >> 5);
     const v4i_t cs = ld_nt(shc + (size_t)n * F + lane * 16);

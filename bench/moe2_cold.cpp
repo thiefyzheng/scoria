@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
         dn_b += 8 * bytes_per_expert(d) / L;
     }
     printf("IQ5_T16 %d; formats gate/up/down %d/%d/%d; per layer: gate+up %.2f MB, down %.2f MB (8 experts)\n",
-           (int)moe2::IQ5_T16, lw[0].gf, lw[0].uf, lw[0].df, gu_b / 1e6, dn_b / 1e6);
+           (int)SCORIA_IQ5_T16, lw[0].gf, lw[0].uf, lw[0].df, gu_b / 1e6, dn_b / 1e6);
     std::mt19937 rng(1);
     const int IT = 20;
     std::vector<int> ids_h(IT * L * 8);
@@ -95,16 +95,20 @@ int main(int argc, char** argv) {
                 if (mode & 2) moe2::dn_fmt(w.df, [&](auto D) {
                     moe2::down<1, 8, decltype(D)::value><<<moe::H / 8, 256>>>(w.d, id, wts, h, shc, shs, sgu, sg, out);
                 });
+                if (mode & 4) moe2::dn_fmt(w.df, [&](auto D) {   // 2 rows per wave
+                    moe2::down<2, 8, decltype(D)::value><<<moe::H / 16, 256>>>(w.d, id, wts, h, shc, shs, sgu, sg, out);
+                });
             }
     };
     for (int r = 0; r < reps; ++r)
-        for (int mode : {1, 2, 3}) {
+        for (int mode : {1, 2, 4, 3}) {
             run(mode); CK(hipDeviceSynchronize());
             CK(hipEventRecord(a)); run(mode); CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
             float ms; CK(hipEventElapsedTime(&ms, a, b));
             const double us = ms * 1000 / (IT * L);
-            const double by = (mode & 1 ? gu_b : 0) + (mode & 2 ? dn_b + 2048.0 * 512 : 0);
-            printf("%-7s %6.2f us/layer  %5.0f GB/s\n", mode == 1 ? "gateup" : mode == 2 ? "down" : "both", us, by / us / 1e3);
+            const double by = (mode & 1 ? gu_b : 0) + (mode & 6 ? dn_b + 2048.0 * 512 : 0);
+            printf("%-7s %6.2f us/layer  %5.0f GB/s\n", mode == 1 ? "gateup" : mode == 2 ? "down" : mode == 4 ? "down2" : "both",
+                   us, by / us / 1e3);
         }
     return 0;
 }
