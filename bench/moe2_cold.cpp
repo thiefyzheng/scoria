@@ -117,38 +117,42 @@ int main(int argc, char** argv) {
             int j = 0; for (int e : s) v[i * 8 + j++] = e; }
         CK(hipMemcpy(idm, v.data(), v.size() * 4, hipMemcpyHostToDevice));
     }
-    auto run_m = [&](auto MC, auto RC, bool gu) {
-        constexpr int M = decltype(MC)::value, R = decltype(RC)::value;
+    auto run_m = [&](auto MC, auto RC, bool gu, auto WC) {
+        constexpr int M = decltype(MC)::value, R = decltype(RC)::value, W = decltype(WC)::value;
         for (int it = 0; it < IT; ++it)
             for (int l = 0; l < L; ++l) {
                 const auto& w = lw[l];
                 const int* id = idm + (it * L + l) * 64;
                 if (gu) moe2::gu_fmt(w.gf, w.uf, [&](auto G, auto U) {
-                    moe2::gateup_m<M, decltype(U)::value, R, false, 4, decltype(G)::value>
-                        <<<8 * M * (moe::F / (4 * R)), 32 * 4>>>(w.g, w.u, id, xm, 2048, ehm, shc, shs, tmpm, TS);
+                    moe2::gateup_m<M, decltype(U)::value, R, false, W, decltype(G)::value>
+                        <<<8 * M * (moe::F / (W * R)), 32 * W>>>(w.g, w.u, id, xm, 2048, ehm, shc, shs, tmpm, TS);
                 });
                 else moe2::dn_fmt(w.df, [&](auto D) {
                     moe2::down_m<M, decltype(D)::value><<<moe::H / 8, 256>>>(w.d, id, wm, ehm, shc, shs, tmpm, TS, sgm, outm, 2048);
                 });
             }
     };
-    auto time_m = [&](const char* name, auto MC, auto RC, bool gu) {
-        run_m(MC, RC, gu); CK(hipDeviceSynchronize());
-        CK(hipEventRecord(a)); run_m(MC, RC, gu); CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
+    auto time_m = [&](const char* name, auto MC, auto RC, bool gu, auto WC) {
+        run_m(MC, RC, gu, WC); CK(hipDeviceSynchronize());
+        CK(hipEventRecord(a)); run_m(MC, RC, gu, WC); CK(hipEventRecord(b)); CK(hipEventSynchronize(b));
         float ms; CK(hipEventElapsedTime(&ms, a, b));
         printf("%-12s %6.2f us/layer\n", name, ms * 1000 / (IT * L));
     };
     using I1 = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>;
-    using I3 = std::integral_constant<int, 3>; using I4 = std::integral_constant<int, 4>;
+    using I3 = std::integral_constant<int, 3>; using I4 = std::integral_constant<int, 4>; using I8 = std::integral_constant<int, 8>;
     for (int r = 0; r < reps; ++r) {
-        time_m("gu_m2 r1", I2{}, I1{}, true);
-        time_m("gu_m3 r2", I3{}, I2{}, true);
-        time_m("gu_m3 r1", I3{}, I1{}, true);
-        time_m("gu_m4 r2", I4{}, I2{}, true);
-        time_m("gu_m4 r1", I4{}, I1{}, true);
-        time_m("dn_m2", I2{}, I1{}, false);
-        time_m("dn_m3", I3{}, I1{}, false);
-        time_m("dn_m4", I4{}, I1{}, false);
+        time_m("gu_m2 r1", I2{}, I1{}, true, I4{});
+        time_m("gu_m3 r2", I3{}, I2{}, true, I4{});
+        time_m("gu_m3 r1", I3{}, I1{}, true, I4{});
+        time_m("gu_m4 r2", I4{}, I2{}, true, I4{});
+        time_m("gu_m4 r1", I4{}, I1{}, true, I4{});
+        time_m("gu_m3 r1 w2", I3{}, I1{}, true, I2{});
+        time_m("gu_m3 r1 w8", I3{}, I1{}, true, I8{});
+        time_m("gu_m4 r1 w2", I4{}, I1{}, true, I2{});
+        time_m("gu_m4 r1 w8", I4{}, I1{}, true, I8{});
+        time_m("dn_m2", I2{}, I1{}, false, I4{});
+        time_m("dn_m3", I3{}, I1{}, false, I4{});
+        time_m("dn_m4", I4{}, I1{}, false, I4{});
     }
     for (int r = 0; r < reps; ++r)
         for (int mode : {1, 2, 4, 3}) {

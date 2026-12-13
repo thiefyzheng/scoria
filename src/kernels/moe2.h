@@ -534,9 +534,10 @@ __device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* u
     __syncthreads();
 }
 
-// grid 8M * (F/4) + SH_BLOCKS, block 128. Block (u, bx) streams expert uq[u]'s gate and up rows bx*4 + wave once and
+// grid 8M * (F/(WPB*R)) + GUM_SH_BLOCKS<WPB>, block 32*WPB. Block (u, bx) streams expert uq[u]'s gate and up rows bx*4 + wave once and
 // applies them to every token that routed to it (h[t][slot]). Blocks past the union exit. The shared-expert blocks
-// run the M-token i8 GEMV (sgu + t * ss).
+// run the M-token i8 GEMV (sgu + t * ss), on min(WPB, 4) waves each: launch GUM_SH_BLOCKS<WPB> of them.
+template <int WPB> constexpr int GUM_SH_BLOCKS = SH_BLOCKS * 4 / (WPB < 4 ? WPB : 4);
 template <int M, int UF = FQ4, int R = 1, bool SPLIT_SH = false, int WPB = 4, int GF = FQ4>
 __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
                                                 int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
@@ -546,9 +547,10 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
     if constexpr (SPLIT_SH) {
         (void)shc; (void)shs; (void)sgu; (void)ss;
     } else if (blockIdx.x >= GB) {
-        if (threadIdx.x >= 128) return;   // the shared expert's GEMV runs on 4 waves
+        constexpr int SW = WPB < 4 ? WPB : 4;   // the shared expert's GEMV runs on (up to) 4 waves
+        if (threadIdx.x >= 32 * SW) return;
         const int b = blockIdx.x - GB;
-        gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * 4 + (threadIdx.x >> 5)) * SH_RPW);
+        gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * SW + (threadIdx.x >> 5)) * SH_RPW);
         return;
     }
     __shared__ int uq[8 * M], flag[8 * M], sid[8 * M], nu;
@@ -574,8 +576,8 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
         for (int k = 0; k < 8; ++k) if (sid[8 * t + k] == e) slot = k;
         if (slot < 0) continue;   // uniform over the block
         __syncthreads();          // the previous token's pairs are no longer read
-        if (threadIdx.x < 128) {
-            const int i = threadIdx.x, half = i >> 6, l = (i >> 1) & 31, p = i & 1;
+        for (int i = threadIdx.x; i < 128; i += 32 * WPB) {   // 128 work items over the block's threads
+            const int half = i >> 6, l = (i >> 1) & 31, p = i & 1;
             const float4* xp = reinterpret_cast<const float4*>(x + (size_t)t * xs + half * (H / 2) + l * 32);
 #pragma unroll
             for (int q = 0; q < 2; ++q) {

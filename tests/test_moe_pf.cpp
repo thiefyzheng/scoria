@@ -247,6 +247,40 @@ static void test_decode(const char* name) {
     moe2::gateup_m<M, FU, 1, true, 4, FG><<<8 * M * (moe::F / 4), 128>>>(dg, du, dIds, dX, moe::H, dEh, dShc, dShs, dSgu, 2 * moe::F);
     moe2::down_m<M, FD><<<moe::H / 8, 256>>>(dd, dIds, dW, dEh, dShc, dShs, dSgu, 2 * moe::F, dSg, dOut, moe::H);
     check("M-token", M);
+    {   // gateup_m with the shared expert inside (no split): 2 waves per block must match 4 bit for bit (eh and sgu)
+        std::vector<int8_t> sc((size_t)2 * moe::F * moe::H);
+        std::vector<__half> ss((size_t)2 * moe::F * (moe::H / 64));
+        std::mt19937 r2(7);
+        for (auto& v : sc) v = (int8_t)((int)(r2() % 255) - 127);
+        for (auto& v : ss) v = __float2half(1e-3f * (1 + r2() % 8));
+        int8_t* gShc = dalloc<int8_t>(sc.size());
+        __half* gShs = dalloc<__half>(ss.size());
+        HC(hipMemcpy(gShc, sc.data(), sc.size(), hipMemcpyHostToDevice));
+        HC(hipMemcpy(gShs, ss.data(), ss.size() * 2, hipMemcpyHostToDevice));
+        auto run = [&](auto WC) {
+            constexpr int W = decltype(WC)::value;
+            HC(hipMemset(dSgu, 0, (size_t)M * 2 * moe::F * 4));
+            moe2::gateup_m<M, FU, 1, false, W, FG><<<8 * M * (moe::F / W) + moe2::GUM_SH_BLOCKS<W>, 32 * W>>>(
+                dg, du, dIds, dX, moe::H, dEh, gShc, gShs, dSgu, 2 * moe::F);
+            HC(hipDeviceSynchronize());
+            std::vector<uint16_t> eh((size_t)M * 8 * moe::F);
+            std::vector<float> sg((size_t)M * 2 * moe::F);
+            HC(hipMemcpy(eh.data(), dEh, eh.size() * 2, hipMemcpyDeviceToHost));
+            HC(hipMemcpy(sg.data(), dSgu, sg.size() * 4, hipMemcpyDeviceToHost));
+            return std::make_pair(eh, sg);
+        };
+        const auto a4 = run(std::integral_constant<int, 4>{}), a2 = run(std::integral_constant<int, 2>{});
+        double nz = 0;
+        for (float v : a4.second) nz += v != 0.f;
+        const bool same = a4.first == a2.first && a4.second == a2.second && nz > a4.second.size() / 2;
+        size_t deh = 0, dsg = 0;
+        for (size_t i = 0; i < a4.first.size(); ++i) deh += a4.first[i] != a2.first[i];
+        for (size_t i = 0; i < a4.second.size(); ++i) dsg += a4.second[i] != a2.second[i];
+        printf("moe2 %-8s %-18s: 2 vs 4 waves (shared expert in): %s (eh diff %zu, sgu diff %zu, sgu nonzero %.0f/%zu)\n",
+               "M-token", name, same ? "PASS" : "FAIL", deh, dsg, nz, a4.second.size());
+        if (!same) exit(1);
+        HC(hipFree(gShc)); HC(hipFree(gShs));
+    }
     free_ew(dg); free_ew(du); free_ew(dd);
     HC(hipFree(dX)); HC(hipFree(dW)); HC(hipFree(dOut)); HC(hipFree(dSgu)); HC(hipFree(dSg)); HC(hipFree(dIds));
     HC(hipFree(dShc)); HC(hipFree(dShs)); HC(hipFree(dEh));
