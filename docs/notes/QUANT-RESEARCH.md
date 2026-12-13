@@ -329,3 +329,25 @@ Speed at stock clocks (q5-stream, 262K, int8 KV; MTP 3; 3 rounds of specbench, n
 | A: IQ5_KSw2 + head q6g32 | 22.52 GiB | 155-158 | 202.5 (-2.6%) |
 | C: A + hc up f16 in layers 0-9 | 22.56 GiB | ~156 | 203.1 (-2.3%) |
 | B: A + hc up f16 everywhere (2048-group cache) | 22.68 GiB | 149 | 199.6 (-4.0%) |
+
+### Release candidate: pack C, qwen4-35b-a3b-iqks3-m2-hcu10-h6-i8g64 (2026-12-13)
+
+After the gateup_m fixes (1 row and 2 waves per block for IQ5 at M >= 3; single-value table for down):
+
+| pack | MTP tok/s (4 rounds) | decode tok/s | engine NLL (code1024) | KLD / top-1 vs Q5_K pack |
+|---|---|---|---|---|
+| production g5u5d5 | 207.4 (209.8 without one stalled round) | 153 | 1.0685 | 0.0181 / 94.7% |
+| A iqks3-m2-h6 | 205.1 | 150-155 | 1.0643 | 0.0156 / 95.6% |
+| C iqks3-m2-hcu10-h6 | 206.5 | 154 | 1.0675 | 0.0171 / 95.3% |
+
+Pack C:
+- Routed experts (gate, up, down; 40 layers + MTP): IQ5_KS (ik_llama.cpp quantizer via ref/ik_q.py; imatrix =
+  imatrix-mix-v2.pt), 5.266 bpw for gate/up, 5.3125 for down; repacked to iq5ks (codes, hbits, hdr, rd), GPU-resident.
+- hc input_mix_weight_up: f16 in layers 0-9 (20 tensors, 80 MiB); i8g64 elsewhere, including the final mixer and MTP.
+- lm_head: q6g32 (394 MiB). Other dense: i8g64 (attention, GDN, shared experts, hc down/inject as i8g64_t). PLE: q8_0
+  in host RAM (mlocked). GPU 22.56 GiB, host 22.06 GiB; file 44.61 GiB.
+- Production profile: q5-stream, 262K ctx, int8 KV stream, 4096-group GPU cache, MTP 3 (fits; ~150 MiB VRAM free).
+- Converter: convert/convert.py --experts-kq gate=IQ5_KSw,up=IQ5_KSw,down=IQ5_KSw
+  --imatrix refout/imatrix-mix-v2.pt --head-enc q6g32 --hc-up f16@0-9 --threads 8 --out <pack>
+- 24x512 KLD: code 0.01464 (UD-Q4_K_XL 0.01619: -9.6%, production q5g64 0.01689: -13%), wiki 0.03542 (UD 0.03575:
+  -0.9%, production 0.04173: -15%). Top-1 on the ruler: code 96.2%, wiki 92.9% (UD code 95.8%).
