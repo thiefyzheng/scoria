@@ -64,6 +64,16 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
             u, s = G.gptq_q5g64(W[e0:e0 + 32].clone(), Hi)
             out.append(G.deq(u, s))
         return torch.cat(out)
+    if name in ("gptqk", "gptqk4"):   # GPTQ in llama.cpp's Q5_K grid (cal-Hessian diagonal as the imatrix for its scale search)
+        prior = float(opts.get("prior", 2048)); damp = float(opts.get("damp", 0.1))
+        imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
+        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        out = []
+        for e0 in range(0, W.shape[0], 32):
+            Hi = G.hinv_upper(Hc[e0:e0 + 32] + prior * POOLED, damp)
+            fmt = "Q4_K" if name == "gptqk4" else "Q5_K"
+            out.append(G.deq_kq(G.gptq_kq(W[e0:e0 + 32].clone(), Hi, imp[e0:e0 + 32], fmt)).to(dev))
+        return torch.cat(out)
     if name[0] in "QI":   # llama.cpp types, cal-Hessian diagonal as the imatrix
         import ggml_q
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)

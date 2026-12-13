@@ -177,6 +177,102 @@ def gptq_q5g64(W, Hinv, bs=128):
     return u, s
 
 
+# ---- GPTQ inside llama.cpp's Q5_K grid (blocks of 256: f16 d, dmin; 8 sub-blocks of 32 with 6-bit scale and min) ----
+# Each super-block's d/dmin/scales come from llama.cpp's own quantizer (imatrix-weighted search) run on the
+# error-updated weights at the start of that super-block; GPTQ then picks the 5-bit codes with error feedback.
+# Output is the exact block_q5_K bytes, so the engine's Q5_K kernels and the GGUF dequantizer read it unchanged.
+
+def _q5k_hdr_parse(hdr):
+    """hdr uint8 [..., 16] (d, dmin as f16, scales[12]) -> D [..., 8], M [..., 8] float32 (y = D * q - M)"""
+    h = hdr.to(torch.int32)
+    d = hdr[..., 0:2].contiguous().view(torch.float16).float()[..., 0]
+    dmin = hdr[..., 2:4].contiguous().view(torch.float16).float()[..., 0]
+    q = h[..., 4:16]
+    sc, mn = [], []
+    for j in range(8):
+        if j < 4:
+            sc.append(q[..., j] & 63); mn.append(q[..., j + 4] & 63)
+        else:
+            sc.append((q[..., j + 4] & 0xF) | ((q[..., j - 4] >> 6) << 4))
+            mn.append((q[..., j + 4] >> 4) | ((q[..., j] >> 6) << 4))
+    sc = torch.stack(sc, -1).float(); mn = torch.stack(mn, -1).float()
+    return d[..., None] * sc, dmin[..., None] * mn
+
+
+KQ = {"Q4_K": (144, 15), "Q5_K": (176, 31)}   # block bytes, max code
+
+
+def _kq_pack(hdr, q, fmt):
+    """hdr uint8 [N, 16], codes q uint8 [N, 256] -> block bytes uint8 [N, 144 | 176] (Q4_K | Q5_K)"""
+    N = q.shape[0]
+    q = q.to(torch.int32).reshape(N, 4, 2, 32)            # [g, half, l]: element 64g + 32*half + l
+    qs = ((q[:, :, 0] & 15) | ((q[:, :, 1] & 15) << 4)).reshape(N, 128)
+    if fmt == "Q4_K":
+        return torch.cat([hdr, qs.to(torch.uint8)], 1)
+    qh = torch.zeros(N, 32, dtype=torch.int32)
+    for g in range(4):
+        qh |= (q[:, g, 0] >> 4) << (2 * g)
+        qh |= (q[:, g, 1] >> 4) << (2 * g + 1)
+    return torch.cat([hdr, qh.to(torch.uint8), qs.to(torch.uint8)], 1)
+
+
+def kq_headers(Wc, imp, fmt, threads=8):
+    """llama.cpp Q4_K / Q5_K of Wc [E, R, 256] (imatrix imp [E, 256]) -> hdr uint8 [E, R, 16]"""
+    import ggml_q
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+    ggml_q.lib()
+    x = Wc.float().cpu().numpy()
+    im = imp.float().cpu().numpy()
+    def one(e):
+        b = ggml_q._quant(fmt, np.ascontiguousarray(x[e]), np.ascontiguousarray(im[e]))
+        return b.reshape(x.shape[1], KQ[fmt][0])[:, :16]
+    with ThreadPoolExecutor(threads) as ex:
+        hs = list(ex.map(one, range(x.shape[0])))
+    return torch.from_numpy(np.stack(hs))
+
+
+def gptq_kq(W, Hinv, imp, fmt="Q5_K", threads=8):
+    """W [E, R, K] fp32 (modified in place), Hinv [E, K, K] upper, imp [E, K] (imatrix for the scale search)
+    -> Q4_K / Q5_K block bytes uint8 [E, R, K/256, 144 | 176] on the CPU"""
+    E, R, K = W.shape
+    B = 256
+    nbytes, qmax = KQ[fmt]
+    out = torch.empty(E, R, K // B, nbytes, dtype=torch.uint8)
+    for i1 in range(0, K, B):
+        i2 = i1 + B
+        W1 = W[:, :, i1:i2].clone()
+        Err1 = torch.zeros_like(W1)
+        Hi1 = Hinv[:, i1:i2, i1:i2]
+        hdr = kq_headers(W1, imp[:, i1:i2], fmt, threads)   # [E, R, 16] from the error-updated weights
+        D, M = _q5k_hdr_parse(hdr)
+        D, M = D.to(W.device), M.to(W.device)                 # [E, R, 8]
+        Dinv = torch.where(D != 0, 1.0 / D, torch.zeros_like(D))
+        codes = torch.empty(E, R, B, dtype=torch.uint8, device=W.device)
+        for i in range(B):
+            j = i // 32
+            w = W1[:, :, i]
+            q = torch.round((w + M[:, :, j]) * Dinv[:, :, j]).clamp(0, qmax)
+            codes[:, :, i] = q.to(torch.uint8)
+            err = (w - (q * D[:, :, j] - M[:, :, j])) / Hi1[:, i, i][:, None]
+            Err1[:, :, i] = err
+            if i + 1 < B:
+                W1[:, :, i + 1:] -= err[:, :, None] * Hi1[:, i, i + 1:][:, None, :]
+        out[:, :, i1 // B] = _kq_pack(hdr.reshape(-1, 16), codes.cpu().reshape(-1, B), fmt).reshape(E, R, nbytes)
+        if i2 < K:
+            W[:, :, i2:] -= torch.bmm(Err1, Hinv[:, i1:i2, i2:])
+    return out
+
+
+def deq_kq(blocks):
+    """uint8 [E, R, nb, 144 | 176] -> float32 [E, R, nb * 256] (llama.cpp's dequantizer)"""
+    import ggml_q
+    E, R, nb, nbytes = blocks.shape
+    fmt = {144: "Q4_K", 176: "Q5_K"}[nbytes]
+    y = ggml_q._deq(fmt, blocks.contiguous().numpy().reshape(-1), E * R, nb * 256)
+    return torch.from_numpy(y).reshape(E, R, nb * 256)
+
+
 def deq(u, s):
     E, R, K = u.shape
     return ((u.float() - 16.0).reshape(E, R, K // 64, 64) * s.float()[..., None]).reshape(E, R, K)
@@ -228,6 +324,38 @@ def quantize(W0, H, n, prior, damp, eb, dev, R=None):
     return torch.cat(us), torch.cat(ss), torch.cat(og), torch.cat(orr)
 
 
+def quantize_kq(W0, H, n, prior, damp, eb, dev, parts):
+    """K-quant GPTQ. W0 [E, Rows, K]; parts: list of (name, row0, row1, fmt) sharing the Hessian H.
+    -> {name: blocks uint8 [E, rows, K/256, nbytes]}, {name: (gptq_obj, plain_obj)} with plain = llama.cpp alone"""
+    import ggml_q
+    import numpy as np
+    E, Rows, K = W0.shape
+    Hs = shrink(H, n.to(H.device), prior)
+    nn_ = n.to(H.device).clamp_min(1)[:, None].float()
+    out = {p[0]: [] for p in parts}
+    objs = {p[0]: ([], []) for p in parts}
+    for e0 in range(0, E, eb):
+        Hb = H[e0:e0 + eb]
+        imp = torch.diagonal(Hb, dim1=1, dim2=2) / nn_[e0:e0 + eb]
+        seen = (n[e0:e0 + eb] > 0).to(H.device)[:, None]
+        imp = torch.where(seen, imp, imp.mean(0, keepdim=True)).clamp_min(1e-12)
+        Hi = hinv_upper(Hs[e0:e0 + eb], damp)
+        Wb = W0[e0:e0 + eb].to(dev).float()
+        for name, r0, r1, fmt in parts:
+            blk = gptq_kq(Wb[:, r0:r1].clone(), Hi, imp, fmt)
+            out[name].append(blk)
+            Wp = Wb[:, r0:r1]
+            q_g = deq_kq(blk).to(dev)
+            x = Wp.cpu().numpy(); im = imp.cpu().numpy()
+            pl = torch.from_numpy(np.stack([ggml_q._one(fmt, np.ascontiguousarray(x[e]), np.ascontiguousarray(im[e]))
+                                            for e in range(x.shape[0])])).to(dev)
+            objs[name][0].append(objective(Wp, q_g, Hb).cpu())
+            objs[name][1].append(objective(Wp, pl, Hb).cpu())
+        del Hi, Wb
+    return ({k: torch.cat(v) for k, v in out.items()},
+            {k: (torch.cat(a), torch.cat(b)) for k, (a, b) in objs.items()})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"))
@@ -244,6 +372,8 @@ def main():
     ap.add_argument("--eb", type=int, default=32, help="experts per GPTQ batch")
     ap.add_argument("--rotate", action="store_true", help="random-sign Hadamard on the input dim (seed 1000+layer)")
     ap.add_argument("--scale-search", action="store_true", help="weighted-MSE q5g64 scale search per group")
+    ap.add_argument("--fmt", default="q5g64", choices=("q5g64", "kq"),
+                    help="kq: llama.cpp K-quant grid; saves kq.gate Q5_K, kq.up Q5_K + Q4_K, kq.down Q5_K")
     ap.add_argument("--only", default=None, choices=("gate_up", "down"), help="quantize one projection only")
     ap.add_argument("--hessian-only", action="store_true",
                     help="no GPTQ: save each layer's Hessians to OUT/H{layer}.pt (Hg, Hd: r^2-weighted; Hg1, Hd1: r-weighted)")
@@ -314,6 +444,27 @@ def main():
                 layer.to("cpu")   # room for the GPTQ batches
                 t1 = time.time()
                 rec = {"n": n.cpu().clone(), "obj": {}}
+                if a.fmt == "kq":
+                    F = ex.gate_up_proj.shape[1] // 2
+                    rec["kq"] = {}
+                    for name, W0, H, parts in (
+                            ("gate_up", ex.gate_up_proj.data, STATS["Hg"],
+                             [("gate/Q5_K", 0, F, "Q5_K"), ("up/Q5_K", F, 2 * F, "Q5_K"), ("up/Q4_K", F, 2 * F, "Q4_K")]),
+                            ("down", ex.down_proj.data, STATS["Hd"], [("down/Q5_K", 0, ex.down_proj.shape[1], "Q5_K")])):
+                        blks, objs = quantize_kq(W0, H, n, a.prior, a.damp, a.eb, dev, parts)
+                        for k, v in blks.items():
+                            rec["kq"][k] = v
+                            og, opl = objs[k]
+                            rec["obj"][k] = {"gptq": og, "plain": opl}
+                            print(f"layer {i:2d} {k:10s} calib error GPTQ/plain {og.sum() / opl.sum():.3f}", flush=True)
+                    torch.save(rec, path + ".tmp")
+                    os.replace(path + ".tmp", path)
+                    print(f"layer {i:2d} done: GPTQ {time.time() - t1:.0f}s  t={time.time() - t0:.0f}s", flush=True)
+                    STATS.clear()
+                    layer.to("cpu")
+                    model.layers[i] = nn.Identity()
+                    torch.cuda.empty_cache() if dev.type == "cuda" else None
+                    continue
                 for name, W0, H, prior in (("gate_up", ex.gate_up_proj.data, STATS["Hg"], a.prior),
                                            ("down", ex.down_proj.data, STATS["Hd"], a.prior)):
                     if a.only and name != a.only:

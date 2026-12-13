@@ -108,7 +108,9 @@ _imat = None
 
 
 def imat(layer_idx, which):
-    """mean squared expert input [256, K] (which: gate|down): scoria's own .pt imatrix (ref_imatrix.py) or llama.cpp's"""
+    """mean squared expert input [256, K] (which: gate|up|down): scoria's own .pt imatrix (ref_imatrix.py) or llama.cpp's"""
+    if which == "up":   # gate and up share their input
+        which = "gate"
     global _imat
     if IMATRIX.endswith(".pt"):
         if _imat is None:
@@ -168,6 +170,24 @@ def fq_expert(w, enc, layer_idx, which):
         R = hadamard(K, 1000 + layer_idx)
         wr = (w.float().reshape(-1, K) @ R.T).reshape(w.shape)
         return (fq_expert(wr, enc[1:], layer_idx, which).float().reshape(-1, K) @ R).reshape(w.shape)
+    m = re.fullmatch(r"(Q[45]_K)g", enc)   # K-quant GPTQ blocks from ref_gptq.py --fmt kq (directory SCORIA_GPTQ)
+    if m:
+        import ggml_q
+        kq = _gptq_layer(layer_idx)["kq"]
+        def part(nm, rows):
+            b = kq[f"{nm}/{m.group(1)}"]
+            if b.shape[1] != rows:
+                raise ValueError(f"{enc}: {nm} has {b.shape[1]} rows, expected {rows}")
+            E_, R_, nb, nby = b.shape
+            y = ggml_q._deq(m.group(1), b.contiguous().numpy().reshape(-1), E_ * R_, nb * 256)
+            return torch.from_numpy(y).reshape(E_, R_, nb * 256)
+        if which == "down":
+            return part("down", w.shape[1])
+        if which == "up":
+            return part("up", w.shape[1])
+        if w.shape[1] == 1024:   # whole gate_up: gate rows then up rows
+            return torch.cat([part("gate", 512), part("up", 512)], 1)
+        return part("gate", w.shape[1])
     m = re.fullmatch(r"(Q[3-6]_K|IQ4_XS|Q8_0)(w?)", enc)   # llama.cpp's quantizer; ...w: with our imatrix
     if m:
         import ggml_q, hashlib
@@ -229,7 +249,7 @@ def fake_quant_layer(layer, spec, layer_idx=None):
                     d = [i for i, n_ in enumerate(p.shape) if n_ == 1024][0]
                     g, u = p.data.split(512, dim=d)
                     p.copy_(torch.cat([fq_expert(g.contiguous(), spec["eg"], layer_idx, "gate"),
-                                       fq_expert(u.contiguous(), spec["eu"], layer_idx, "gate")], dim=d))
+                                       fq_expert(u.contiguous(), spec["eu"], layer_idx, "up")], dim=d))
             elif n.endswith("experts.down_proj"):
                 p.copy_(fq_expert(p.data, spec["edn"], layer_idx, "down"))
             elif DENSE.search(n):
