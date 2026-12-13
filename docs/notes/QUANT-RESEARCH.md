@@ -217,3 +217,7 @@ PLE q8_0. 24x512, paired; bpw = expert average.
 IQ5_K is the best 5.5-bpw grid we have measured (Q5_K's size, -7% KLD on both texts). IQ5_KS (one 8-bit scale per
 32 + an f32 row scale) is as good as IQ5_K on code but loses on wiki, and it is more sensitive to the imatrix than the
 K-quants (the mixed imatrix trades code for wiki). Engine support: FI5K / FI5S (LDS pair table), see FORMAT.md.
+
+Trellis (QTIP-style) in ik_llama.cpp, proxy L7 gate_up, 16 experts, error relative to Q5_K + imatrix: IQ5_KS 0.99,
+IQ4_K (4.5 bpw) 2.97, IQ4_KT (4.0 bpw, trellis) 5.5, IQ3_KT (3.0+) 17.5. IQ4_KT is ~0.25 bit better per bit than
+the 4x-per-bit rule, but ik has no 5-bit trellis type; at our ~5.3 bpw target it would only matter for a 4-bit up.

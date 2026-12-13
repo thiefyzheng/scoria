@@ -9,7 +9,7 @@ import numpy as np
 
 LIB = os.environ.get("SCORIA_IK_LIB", os.path.expanduser("~/qwen4/ik_llama.cpp/build-cpu/ggml/src/libggml.so"))
 TYPES = {"Q5_K": 13, "IQ4_XS": 23, "IQ4_K": 139, "IQ5_K": 140, "IQ6_K": 141, "IQ4_KS": 144, "IQ4_KSS": 146,
-         "IQ5_KS": 152}
+         "IQ5_KS": 152, "IQ4_KT": 155, "IQ3_KT": 154}
 _lib = None
 _to_float = {}
 
