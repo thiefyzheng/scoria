@@ -294,8 +294,8 @@ def fake_quant_layer(layer, spec, layer_idx=None):
                                        fq_expert(u.contiguous(), spec["eu"], layer_idx, "up")], dim=d))
             elif n.endswith("experts.down_proj"):
                 p.copy_(fq_expert(p.data, spec["edn"], layer_idx, "down"))
-            elif DENSE.search(n):
-                p.copy_(fq(p.data, spec[dense_class(n)]))
+            elif DENSE.search(n):   # per-layer recipes too ("A@0-19+B@20-39"); the final mixer and MTP count as layer 39
+                p.copy_(fq(p.data, by_layer(spec[dense_class(n)], 39 if layer_idx is None else min(layer_idx, 39))))
 
 
 class GGUFNgram(nn.Module):
