@@ -110,6 +110,18 @@ Model::Mat Model::mat(const std::string& name) const {
     if (t.enc != "i8g64") throw std::runtime_error(name + ": expected i8g64, got " + t.enc);
     return Mat{(const int8_t*)t.part("codes").dev, (const __half*)t.part("scales").dev, (int)t.shape[0], (int)t.shape[1]};
 }
+// hc down weights stored f16 [rows <= 272][8192] (host part) -> device f16 [8192][272], zero-padded (see hc.h)
+_Float16* Model::hc_f16_t(const Tensor& t) const {
+    const int n = (int)t.shape[0], k = (int)t.shape[1];
+    if (k != hc::HD || n > hc::NOP) throw std::runtime_error(t.name + ": unexpected shape for an f16 hc down tensor");
+    const _Float16* src = (const _Float16*)t.part("data").host;
+    std::vector<_Float16> out((size_t)hc::HD * hc::NOP, (_Float16)0.f);
+    for (int r = 0; r < n; ++r)
+        for (int c = 0; c < k; ++c) out[(size_t)c * hc::NOP + r] = src[(size_t)r * k + c];
+    _Float16* d = dalloc<_Float16>(out.size());
+    HIPCHECK(hipMemcpy(d, out.data(), out.size() * 2, hipMemcpyHostToDevice));
+    return d;
+}
 // hc input_mix_weight_up: i8g64, or f16 (Mat with scales == nullptr, codes -> the f16 weights; see hc.h)
 Model::Mat Model::hcup(const std::string& name) const {
     const Tensor& t = pack_.t(name);
@@ -218,9 +230,14 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         for (int h = 0; h < 2; ++h) {
             const std::string H = P + (h == 0 ? "attn" : "mlp") + "_hyper_connection.";
             const Tensor& d = pack_.t(H + "down_inject");
-            if (d.enc != "i8g64_t") throw std::runtime_error("down_inject enc");
-            (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)d.part("codes").dev;
-            (h == 0 ? w->ad_s : w->md_s) = (const __half*)d.part("scales").dev;
+            if (d.enc == "f16") {   // f16 [260][8192] -> [8192][272] (hc.h); scales nullptr
+                (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)hc_f16_t(d);
+                (h == 0 ? w->ad_s : w->md_s) = nullptr;
+            } else {
+                if (d.enc != "i8g64_t") throw std::runtime_error("down_inject enc");
+                (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)d.part("codes").dev;
+                (h == 0 ? w->ad_s : w->md_s) = (const __half*)d.part("scales").dev;
+            }
             (h == 0 ? w->a_up : w->m_up) = hcup(H + "input_mix_weight_up.weight");
             (h == 0 ? w->a_gam : w->m_gam) = gam(H + "hc_norm.weight");
         }
@@ -372,6 +389,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     // final mixers: pad a [256, 8192] transposed down matrix to the 272-wide layout the hc kernel expects
     auto pad_mixer = [&](const std::string& name, int8_t** codes, __half** scales) {
         const Tensor& d = pack_.t(name);
+        if (d.enc == "f16") { *codes = (int8_t*)hc_f16_t(d); *scales = nullptr; return; }
         const int np_in = 256;
         std::vector<int8_t> c((size_t)hc::HD * hc::NOP, 0);
         std::vector<uint16_t> sc((size_t)(hc::HD / 64) * hc::NOP, 0);

@@ -81,8 +81,10 @@ def plan(ck, a):
             inj = k.replace("input_mix_weight_down", "block_inject_weight")
             done.update([k, inj])
             n = shp[0] + ck.shape(inj)[0]
-            out.append(dict(name=short.replace("input_mix_weight_down.weight", "down_inject"), enc=a.dense_t,
-                            shape=[n, shp[1]], res="gpu", src=[k, inj], how="cat0"))
+            f16 = a.hc_down == "f16"   # f16: kept on the host, transposed into the GPU layout at load
+            out.append(dict(name=short.replace("input_mix_weight_down.weight", "down_inject"),
+                            enc="f16" if f16 else a.dense_t, shape=[n, shp[1]], res="host" if f16 else "gpu",
+                            src=[k, inj], how="cat0"))
             continue
         done.add(k)
         if k.startswith("model.visual."):
@@ -135,7 +137,7 @@ def plan(ck, a):
         elif k.endswith("input_mix_weight_up.weight") and a.hc_up != "dense":
             enc, res = a.hc_up, "gpu"   # the hc up weights: the most quantization-sensitive dense tensors
         elif k.endswith("hyper_connection_mixer.input_mix_weight_down.weight"):
-            enc, res = a.dense_t, "gpu"
+            enc, res = ("f16", "host") if a.hc_down == "f16" else (a.dense_t, "gpu")
         elif I8.search(k):
             enc, res = a.dense, "gpu"
         elif k.endswith(("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")):
@@ -269,6 +271,8 @@ def main():
     ap.add_argument("--hc-up", default="dense", choices=["dense", "f16"],
                     help="hyper-connection input_mix_weight_up: as --dense, or f16 (lossless for the bf16 checkpoint; "
                          "-10%% KLD on code for +0.16 GiB)")
+    ap.add_argument("--hc-down", default="dense", choices=["dense", "f16"],
+                    help="hyper-connection input_mix_weight_down (+ block_inject): as --dense, or f16")
     ap.add_argument("--gptq-dir", default=None, help="ref_gptq.py --fmt kq output directory")
     ap.add_argument("--imatrix", default=None, help="scoria .pt imatrix (ref_imatrix.py) for <T>w experts")
     ap.add_argument("--dense", default="i8g64", help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row)")
@@ -331,7 +335,7 @@ def main():
              "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "expert_gate": a.expert_gate, "expert_up": a.expert_up,
                            "expert_down": a.expert_down, "dense": a.dense, "head_enc": a.head_enc,
                            "experts_gguf": os.path.abspath(a.experts_gguf) if a.experts_gguf else None,
-                           "experts_kq": a.experts_kq, "hc_up": a.hc_up, "gptq_dir": os.path.abspath(a.gptq_dir) if a.gptq_dir else None,
+                           "experts_kq": a.experts_kq, "hc_up": a.hc_up, "hc_down": a.hc_down, "gptq_dir": os.path.abspath(a.gptq_dir) if a.gptq_dir else None,
                            "imatrix": os.path.abspath(a.imatrix) if a.imatrix else None,
                            "ple": "q8_0" if a.ple else None, "rounding": "gptq" if a.gptq_dir else "rtn", "layers": a.layers},
              "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi", "layer", "part")} for e in es]}

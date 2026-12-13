@@ -1,5 +1,6 @@
 // Hyper-connection mix (Qwen4MoeTextGatedResidual) for one token, on the pack layouts:
-//   down_inject  i8g64_t  codes [8192][272], scales f16 [128][272]   (rows 0-255 mix-down, 256-259 inject)
+//   down_inject  i8g64_t  codes [8192][272], scales f16 [128][272]   (rows 0-255 mix-down, 256-259 inject);
+//                         or f16 [8192][272] (St == nullptr, Wt points at them; built at load from the pack's f16)
 //   up           i8g64    codes [8192][256], scales f16 [8192][4]; or f16 [8192][256] (Su == nullptr: the weights
 //                         are 16-bit, Wu points at them) - the up weights are the hc's most quantization-sensitive
 //   gam = 1 + hc_norm.weight (f32 [8192], prepared at load)
@@ -56,12 +57,19 @@ __device__ __forceinline__ void down_body(int b, int nb, const int8_t* __restric
             const float r = res[k];
             ss[s] += r * r;
             const float x = r * gam[k];
+            if (St == nullptr) {   // f16 weights
+                const uint2 wv = *reinterpret_cast<const uint2*>(reinterpret_cast<const _Float16*>(Wt) + (size_t)k * NOP + 4 * t);
+                const _Float16* wh = reinterpret_cast<const _Float16*>(&wv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) a[s][j] += (float)wh[j] * x;
+            } else {
             const int w = *reinterpret_cast<const int*>(Wt + (size_t)k * NOP + 4 * t);
             const __half2* sp = reinterpret_cast<const __half2*>(St + (size_t)(k / G) * NOP + 4 * t);
             const float2 s01 = __half22float2(sp[0]), s23 = __half22float2(sp[1]);
             const float sc[4] = {s01.x, s01.y, s23.x, s23.y};
 #pragma unroll
             for (int j = 0; j < 4; ++j) a[s][j] += (float)(int8_t)(w >> (8 * j)) * sc[j] * x;
+            }
         }
     }
     // ((g0 + g1) + g2) + g3 in two LDS buffers (half the LDS of one buffer per group: more blocks resident)

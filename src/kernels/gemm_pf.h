@@ -203,7 +203,9 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
     const f16x2 off128 = {(_Float16)1152.f, (_Float16)1152.f};
 
-    auto store_tile = [&](int buf, int kg, const f16x8 xv[2], uint4 wv) {
+    const bool wf16 = St == nullptr;   // f16 weights [8192][272] (see hc.h)
+    auto store_tile = [&](int buf, int kg, const f16x8 xv[2], const uint4* wv2) {
+        const uint4 wv = wv2[0];
         if (m_ok) {
             st_f16x8(&As[buf][a_row][a_col], xv[0]);
             st_f16x8(&As[buf][a_row][a_col + 8], xv[1]);
@@ -212,7 +214,10 @@ __global__ void __launch_bounds__(128) hc_down_pf(
             st_f16x8(&As[buf][a_row][a_col], z);
             st_f16x8(&As[buf][a_row][a_col + 8], z);
         }
-        if (gn0 + 15 < Np) {
+        if (wf16) {
+            const _Float16* wh = reinterpret_cast<const _Float16*>(wv2);
+            for (int j = 0; j < 16; ++j) Bs[buf][b_n + j][b_k] = wh[j];
+        } else if (gn0 + 15 < Np) {
             const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
             const f16x2* sp2 = reinterpret_cast<const f16x2*>(St + (size_t)kg * Np + gn0);
 #pragma unroll
@@ -240,20 +245,27 @@ __global__ void __launch_bounds__(128) hc_down_pf(
         }
     };
 
-    auto load_global = [&](int kg, f16x8 xv[2], uint4& wv) {
+    auto load_global = [&](int kg, f16x8 xv[2], uint4* wv) {
         const int k0 = kg << 6;
         if (m_ok) {
             const f16x8* xp = reinterpret_cast<const f16x8*>(xn + (size_t)gm * K + k0 + a_col);
             xv[0] = xp[0];
             xv[1] = xp[1];
         }
-        if (gn0 + 15 < Np) {
-            wv = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
+        if (wf16) {   // 16 columns from gn0 (a multiple of 16; Np = 272 is too): all present, or none
+            if (gn0 < Np) {
+                const uint4* wp = reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(Wt) + (size_t)(k0 + b_k) * Np + gn0);
+                wv[0] = wp[0]; wv[1] = wp[1];
+            } else {
+                wv[0] = wv[1] = uint4{0u, 0u, 0u, 0u};
+            }
+        } else if (gn0 + 15 < Np) {
+            wv[0] = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
         }
     };
 
     {
-        f16x8 xv[2]; uint4 wv;
+        f16x8 xv[2]; uint4 wv[2];
         load_global(0, xv, wv);
         store_tile(0, 0, xv, wv);
     }
@@ -263,7 +275,7 @@ __global__ void __launch_bounds__(128) hc_down_pf(
     for (int kg = 0; kg < k_groups; ++kg) {
         const int cur = kg & 1;
         const int nxt = cur ^ 1;
-        f16x8 nxv[2]; uint4 nwv;
+        f16x8 nxv[2]; uint4 nwv[2];
         if (kg + 1 < k_groups) load_global(kg + 1, nxv, nwv);
 
 #pragma unroll

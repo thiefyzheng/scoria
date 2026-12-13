@@ -43,19 +43,25 @@ int main() {
     std::vector<float> res(HD), gam(HD);
     for (auto& v : res) v = nd(rng);
     for (auto& v : gam) v = ur(rng);
+    std::vector<__half> Wtf((size_t)HD * NOP);   // the down weights as f16 [8192][272] (hc.h)
+    for (size_t k = 0; k < (size_t)HD; ++k)
+        for (int o = 0; o < NOP; ++o) Wtf[k * NOP + o] = __float2half((float)Wt[k * NOP + o] * __half2float(St[(k / G) * NOP + o]));
     int8_t *dWt = up(Wt), *dWu = up(Wu);
+    __half* dWtf = up(Wtf);
     __half *dSt = up(St), *dSu = up(Su), *dWf = up(Wf);
     float *dres = up(res), *dgam = up(gam), *dmixed, *dinj;
     CK(hipMalloc(&dmixed, NE * 4)); CK(hipMalloc(&dinj, 8 * 4));
     Acc* dacc; CK(hipMalloc(&dacc, sizeof(Acc)));
     constexpr int NB = 96, NBU = 64;
-    auto run = [&](bool fused, const void* wu, const __half* su) {
+    auto run = [&](bool fused, const void* wu, const __half* su, bool df16 = false) {
         CK(hipMemset(dacc, 0, sizeof(Acc)));
         CK(hipMemcpy(dres, res.data(), HD * 4, hipMemcpyHostToDevice));
+        const int8_t* wt = df16 ? (const int8_t*)dWtf : dWt;
+        const __half* st = df16 ? nullptr : dSt;
         if (fused) {
-            mix<<<NB + NBU, 272>>>(dWt, dSt, (const int8_t*)wu, su, dres, dgam, dacc, nullptr, nullptr, dmixed, dinj, nullptr, NB);
+            mix<<<NB + NBU, 272>>>(wt, st, (const int8_t*)wu, su, dres, dgam, dacc, nullptr, nullptr, dmixed, dinj, nullptr, NB);
         } else {
-            down_partial<<<NB, 272>>>(dWt, dSt, dres, dgam, dacc);
+            down_partial<<<NB, 272>>>(wt, st, dres, dgam, dacc);
             up_mix<<<NBU, 256>>>((const int8_t*)wu, su, dacc, dres, dgam, dmixed, dinj, nullptr, NB);
         }
         CK(hipDeviceSynchronize());
@@ -67,6 +73,12 @@ int main() {
         const double r = rel(b, a);
         printf("%-9s f16 vs int8 up weights: mixed rel %.2e %s\n", fused ? "hc::mix" : "up_mix", r, r < 2e-3 ? "PASS" : "FAIL");
         ok &= r < 2e-3;
+        const auto c = run(fused, dWu, dSu, true), ci = down(dinj, 4);
+        const auto ai = (run(fused, dWu, dSu), down(dinj, 4));
+        const double r2 = rel(c, a), r3 = rel(ci, ai);
+        printf("%-9s f16 vs int8 down weights: mixed rel %.2e, inject rel %.2e %s\n", fused ? "hc::mix" : "down", r2, r3,
+               r2 < 2e-3 && r3 < 2e-3 ? "PASS" : "FAIL");
+        ok &= r2 < 2e-3 && r3 < 2e-3;
     }
     {   // prefill
         const int M = 40;
@@ -83,6 +95,24 @@ int main() {
         const auto a = runp(dWu, dSu), b = runp(dWf, nullptr);
         const double r = rel(b, a);
         printf("%-9s f16 vs int8 up weights: mixed rel %.2e %s\n", "prefill", r, r < 2e-3 ? "PASS" : "FAIL");
+        ok &= r < 2e-3;
+    }
+    {   // prefill down (hc_down_pf): lo and inject from f16 vs int8 down weights
+        const int M = 40;
+        std::vector<__half> xn((size_t)M * HD);
+        for (auto& v : xn) v = __float2half(nd(rng));
+        __half* dxn = up(xn); float *dlo, *dij;
+        CK(hipMalloc(&dlo, (size_t)M * LR * 4)); CK(hipMalloc(&dij, (size_t)M * 4 * 4));
+        auto runp = [&](const int8_t* wt, const __half* st) {
+            pf::hc_down_pf<<<dim3((NO + 31) / 32, (M + 31) / 32), 128>>>(wt, st, dxn, dlo, dij, M);
+            CK(hipDeviceSynchronize());
+            auto l = down(dlo, (size_t)M * LR), i = down(dij, (size_t)M * 4);
+            l.insert(l.end(), i.begin(), i.end());
+            return l;
+        };
+        const auto a = runp(dWt, dSt), b = runp((const int8_t*)dWtf, nullptr);
+        const double r = rel(b, a);
+        printf("%-9s f16 vs int8 down weights: lo+inject rel %.2e %s\n", "prefill", r, r < 2e-3 ? "PASS" : "FAIL");
         ok &= r < 2e-3;
     }
     printf("%s\n", ok ? "PASS" : "FAIL");

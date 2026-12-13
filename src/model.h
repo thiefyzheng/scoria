@@ -161,6 +161,7 @@ private:
     void gemv_head(const float* x, float* y);
     Mat mat(const std::string& name) const;
     Mat hcup(const std::string& name) const;   // i8g64 or f16 (scales == nullptr)
+    _Float16* hc_f16_t(const Tensor& t) const;   // f16 hc down weights -> device [8192][272]
     Mat fmat(const std::vector<std::string>& names) const;   // fused upload group as one matrix
     const float* f32(const std::string& name) const;
     const void* raw(const std::string& name) const;
