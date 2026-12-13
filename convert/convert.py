@@ -134,8 +134,8 @@ def plan(ck, a):
             enc, res = a.expert_gate, "gpu"
         elif k.endswith("experts.down_proj"):
             enc, res = a.expert_down, "gpu"
-        elif k.endswith("input_mix_weight_up.weight") and a.hc_up != "dense":
-            enc, res = a.hc_up, "gpu"   # the hc up weights: the most quantization-sensitive dense tensors
+        elif k.endswith("input_mix_weight_up.weight") and a.hc_up != "dense" and hc_up_here(a.hc_up, k):
+            enc, res = "f16", "gpu"   # the hc up weights: the most quantization-sensitive dense tensors
         elif k.endswith("hyper_connection_mixer.input_mix_weight_down.weight"):
             enc, res = ("f16", "host") if a.hc_down == "f16" else (a.dense_t, "gpu")
         elif I8.search(k):
@@ -247,6 +247,18 @@ def rel_err(w, enc, parts, shape):
     return float((w2 - d2).pow(2).mean().sqrt() / w2.pow(2).mean().sqrt().clamp_min(1e-30))
 
 
+def hc_up_here(spec, name):
+    """--hc-up f16 / f16@A-B: whether tensor `name` gets f16 (the final mixer and MTP count as the last layer)"""
+    if spec == "f16":
+        return True
+    m = re.fullmatch(r"f16@(\d+)-(\d+)", spec)
+    if not m:
+        raise SystemExit(f"--hc-up {spec}: expected dense, f16 or f16@A-B")
+    li = re.search(r"(?<!mtp\.)layers\.(\d+)\.", name)
+    layer = int(li.group(1)) if li and not name.startswith("mtp.") else 10 ** 6
+    return int(m.group(1)) <= layer <= int(m.group(2))
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Convert a BF16 Hugging Face Qwen4 safetensors checkpoint into a .scoria pack.",
@@ -268,9 +280,10 @@ def main():
     ap.add_argument("--experts-kq", default=None,
                     help="routed experts as K-quant blocks, e.g. gate=Q5_Kg,up=Q4_Kg,down=Q5_Kg@0-19+Q6_Kw@20-39 "
                          "(<T>g: GPTQ blocks from --gptq-dir; <T>w: llama.cpp quantizer with --imatrix; <T>: no imatrix)")
-    ap.add_argument("--hc-up", default="dense", choices=["dense", "f16"],
-                    help="hyper-connection input_mix_weight_up: as --dense, or f16 (lossless for the bf16 checkpoint; "
-                         "-10%% KLD on code for +0.16 GiB)")
+    ap.add_argument("--hc-up", default="dense",
+                    help="hyper-connection input_mix_weight_up: dense (as --dense), f16 (every layer; lossless for the bf16 "
+                         "checkpoint; -10%% KLD on code for +0.16 GiB), or f16@A-B (layers A..B only; f16@0-9 has all of "
+                         "the gain for a quarter of the bytes)")
     ap.add_argument("--hc-down", default="dense", choices=["dense", "f16"],
                     help="hyper-connection input_mix_weight_down (+ block_inject): as --dense, or f16")
     ap.add_argument("--gptq-dir", default=None, help="ref_gptq.py --fmt kq output directory")
