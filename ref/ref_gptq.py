@@ -264,6 +264,43 @@ def gptq_kq(W, Hinv, imp, fmt="Q5_K", threads=8):
     return out
 
 
+def gptq_kq_actorder(W, H, imp, fmt="Q5_K", damp=0.1, threads=8):
+    """act-order GPTQ in a K-quant grid with static scales: d/dmin/scales of every super-block from llama.cpp on the
+    ORIGINAL weights, then columns quantized in descending diag(H) order. W [E, R, K], H [E, K, K] (shrunk)."""
+    E, R, K = W.shape
+    B = 256
+    nbytes, qmax = KQ[fmt]
+    hdr = torch.stack([kq_headers(W[:, :, i:i + B], imp[:, i:i + B], fmt, threads) for i in range(0, K, B)], 2)
+    D, M = _q5k_hdr_parse(hdr)                         # [E, R, nb, 8]
+    D = D.reshape(E, R, -1).repeat_interleave(32, -1).to(W.device)   # per column [E, R, K]
+    M = M.reshape(E, R, -1).repeat_interleave(32, -1).to(W.device)
+    Dinv = torch.where(D != 0, 1.0 / D, torch.zeros_like(D))
+    codes = torch.empty(E, R, K, dtype=torch.uint8, device=W.device)
+    for e in range(E):
+        perm = torch.argsort(torch.diagonal(H[e]), descending=True)
+        Hp = H[e][perm][:, perm]
+        Hi = hinv_upper(Hp[None], damp)[0]
+        Wp = W[e][:, perm].clone()
+        Dp, Mp, Dip = D[e][:, perm], M[e][:, perm], Dinv[e][:, perm]
+        for i1 in range(0, K, 128):
+            i2 = min(i1 + 128, K)
+            W1 = Wp[:, i1:i2].clone(); Err1 = torch.zeros_like(W1); Hi1 = Hi[i1:i2, i1:i2]
+            for i in range(i2 - i1):
+                c = i1 + i
+                w = W1[:, i]
+                q = torch.round((w + Mp[:, c]) * Dip[:, c]).clamp(0, qmax)
+                codes[e, :, perm[c]] = q.to(torch.uint8)
+                err = (w - (q * Dp[:, c] - Mp[:, c])) / Hi1[i, i]
+                Err1[:, i] = err
+                W1[:, i + 1:] -= err[:, None] * Hi1[i, i + 1:][None, :]
+            Wp[:, i2:] -= Err1 @ Hi[i1:i2, i2:]
+    out = torch.empty(E, R, K // B, nbytes, dtype=torch.uint8)
+    for b in range(K // B):
+        out[:, :, b] = _kq_pack(hdr[:, :, b].reshape(-1, 16), codes[:, :, b * B:(b + 1) * B].cpu().reshape(-1, B),
+                                fmt).reshape(E, R, nbytes)
+    return out
+
+
 def deq_kq(blocks):
     """uint8 [E, R, nb, 144 | 176] -> float32 [E, R, nb * 256] (llama.cpp's dequantizer)"""
     import ggml_q

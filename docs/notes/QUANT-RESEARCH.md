@@ -116,6 +116,13 @@ scales come from llama.cpp's own quantizer (imatrix = Hessian diagonal) run on t
 chooses the codes. Byte-exact with llama.cpp when the Hessian is the identity. Runs on the existing Q4_K/Q5_K
 kernels, no engine change; convert.py --experts-kq packs it.
 
+Tried and dropped: act-order GPTQ with static K-quant scales (fitted on the original weights): L3 gate/up 0.412 vs
+0.408e-3 rel for in-order with dynamic scales, down 1.014 vs 1.026e-3: no gain. IQ4_XS (4.25 bpw) is worse than Q4_K
+on every layer tried. Up rows have higher relative error than gate rows under every grid (L3 RTN 1.85e-3 vs 1.30e-3).
+
+**Decode speed, plain Q5_K experts** (scoria-run, 1,024 code tokens, 8K ctx): 156.1 / 158.2 tok/s vs q5g64
+160.2 / 160.8 (-1.9%); VRAM 23.19 vs 22.39 GiB at 8K.
+
 ## Sources
 
 - exllamav3 README and docs: https://github.com/turboderp-org/exllamav3 (doc/convert.md, doc/optimize.md)

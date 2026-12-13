@@ -64,6 +64,12 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
             u, s = G.gptq_q5g64(W[e0:e0 + 32].clone(), Hi)
             out.append(G.deq(u, s))
         return torch.cat(out)
+    if name in ("gptqkao", "gptqk4ao"):   # act-order, static scales
+        prior = float(opts.get("prior", 2048)); damp = float(opts.get("damp", 0.1))
+        imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
+        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        fmt = "Q4_K" if name == "gptqk4ao" else "Q5_K"
+        return G.deq_kq(G.gptq_kq_actorder(W.clone(), Hc + prior * POOLED, imp, fmt, damp)).to(dev)
     if name in ("gptqk", "gptqk4"):   # GPTQ in llama.cpp's Q5_K grid (cal-Hessian diagonal as the imatrix for its scale search)
         prior = float(opts.get("prior", 2048)); damp = float(opts.get("damp", 0.1))
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
@@ -97,6 +103,7 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--experts", type=int, default=256, help="first N experts only (quick runs)")
+    ap.add_argument("--rows", default=None, help="lo-hi: only these output rows (gate_up: 0-512 gate, 512-1024 up)")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     dev = torch.device(a.device)
@@ -106,7 +113,11 @@ def main():
     test = torch.load(os.path.join(a.test, f"H{L}.pt"), mmap=True)
     ck = Ckpt(a.model)
     E = a.experts
-    W = ck.get(f"{LM}layers.{L}.mlp.experts.{a.which}_proj")[:E].float().to(dev)
+    W = ck.get(f"{LM}layers.{L}.mlp.experts.{a.which}_proj")[:E].float()
+    if a.rows:
+        r0, r1 = (int(v) for v in a.rows.split("-"))
+        W = W[:, r0:r1]
+    W = W.contiguous().to(dev)
     n = cal["n"][:E]
     Ht = test[hk][:E].to(dev)
     print(f"layer {L} {a.which}: W {tuple(W.shape)}; cal tokens/expert median {n.median().item()} "
