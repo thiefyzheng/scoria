@@ -435,7 +435,8 @@ def main():
             model.layers[i] = nn.Identity()
             d = [((h - hs[0]).norm() / hs[0].norm()).item() for h in hs[1:]]
             print(f"layer {i:2d} rel-diff {' '.join(f'{x:.4f}' for x in d)}  t={time.time() - t0:.0f}s", flush=True)
-            if ckpt:
+            # GBs per write: every SCORIA_CKPT_EVERY layers (default 10), so small dirty-page limits don't stall the run
+            if ckpt and ((i + 1) % int(os.environ.get("SCORIA_CKPT_EVERY", "10")) == 0):
                 torch.save({"key": key, "layer": i, "hs": [h.cpu() for h in hs]}, ckpt + ".tmp")
                 os.replace(ckpt + ".tmp", ckpt)
 
