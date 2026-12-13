@@ -199,3 +199,21 @@ hc is the only dense class whose quantization costs real KLD: ~0.003 on both tex
 experts score in total. ref_kld quantizes hc exactly as the pack stores it (down_inject = input_mix_weight_down +
 block_inject rows, i8g64 along K; _t is layout only). Follow-up: which hc tensor, and does i8g32 / i8g16 suffice
 (run-hc.sh).
+
+### IQK experts on the KLD ruler (2026-12-13)
+
+ik_llama.cpp's quantizer (ref/ik_q.py) with our imatrix (w = codechat_v1, w2 = calibration_mix_v2), dense i8g64,
+PLE q8_0. 24x512, paired; bpw = expert average.
+
+| experts | bpw | code | vs UD | wiki | vs UD |
+|---|---|---|---|---|---|
+| UD-Q4_K_XL (its GGUF experts) | 5.32 | 0.01619 | | 0.03575 | |
+| Q5_Kw | 5.5 | 0.01543 | -4.7% (z -1.1) | 0.03208 | -10.3% (z -3.4) |
+| IQ5_KSw | 5.28 | 0.01441 | -11.0% (z -3.2) | 0.03472 | -2.9% (z -0.5) |
+| IQ5_KSw2 | 5.28 | 0.01507 | -6.9% (z -1.8) | 0.03386 | -5.3% (z -1.6) |
+| IQ5_Kw | 5.5 | 0.01430 | -11.7% (z -4.2) | 0.02963 | -17.1% (z -5.8) |
+| gate/up IQ5_KSw, down IQ5_Kw | 5.34 | 0.01424 | -12.0% (z -3.0) | 0.03344 | -6.5% (z -1.0) |
+
+IQ5_K is the best 5.5-bpw grid we have measured (Q5_K's size, -7% KLD on both texts). IQ5_KS (one 8-bit scale per
+32 + an f32 row scale) is as good as IQ5_K on code but loses on wiki, and it is more sensitive to the imatrix than the
+K-quants (the mixed imatrix trades code for wiki). Engine support: FI5K / FI5S (LDS pair table), see FORMAT.md.
