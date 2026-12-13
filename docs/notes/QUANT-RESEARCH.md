@@ -243,3 +243,24 @@ scoria-run, code1024.ids, 8K ctx, 4 interleaved rounds: q5g64 ~163, Q5_K ~159.5,
 tok/s (-3% vs Q5_K). moe2_cold (cold decode MoE kernels, us/layer): Q5_K gate/up 18.9, down 15.7. IQ5 with the
 2048-entry pair table: 20.5 / 17.3; with a 64-entry f16 table (one entry per LDS bank): 18.2 / 18.1. The engine now
 picks the table per kernel (gate/up: 64-entry, down: pairs) -> 18.2 / 17.3, +2.5% over Q5_K for the MoE.
+
+### Round 2: size-matched recipes vs UD-Q4_K_XL (2026-12-13; w2 = calibration_mix_v2 imatrix)
+
+24x512, paired vs UD-Q4_K_XL's experts (5.32 bpw); dense i8g64 unless noted.
+
+| experts | bpw | code | vs UD | wiki | vs UD |
+|---|---|---|---|---|---|
+| UD-Q4_K_XL | 5.32 | 0.01619 | | 0.03575 | |
+| gate/up IQ5_KSw2, down IQ5_Kw2 | 5.34 | 0.01460 | -9.8% (z -2.4) | 0.03386 | -5.3% (z -0.9) |
+| gate IQ5_Kw2, up IQ5_KSw2, down IQ5_Kw2 | 5.42 | 0.01480 | -8.5% (z -2.0) | 0.03062 | -14.4% (z -5.4) |
+| gate/up IQ5_K in layers 10-29, else as row 2 | 5.42 | 0.01449 | -10.5% (z -2.4) | 0.03329 | -6.9% (z -1.1) |
+| all IQ5_Kw2 | 5.5 | 0.01431 | -11.6% (z -3.2) | 0.03087 | -13.7% (z -5.4) |
+| gate IQ5_Kw, up IQ5_KSw, down IQ5_Kw (codechat imatrix) | 5.42 | 0.01475 | -8.9% (z -2.9) | 0.03121 | -12.7% (z -4.0) |
+| row 2 + hc bf16 | 5.34 | 0.01303 | -19.5% (z -4.7) | 0.02930 | -18.0% (z -5.3) |
+
+- IQ5_KS on gate is what costs wiki; on up it is free. gate IQ5_K + up IQ5_KS + down IQ5_K matches all-IQ5_K
+  at 0.08 bpw less.
+- hc in 16 bits (engine: --hc-up f16 --hc-down f16, +0.33 GiB) is worth more than any expert-bit move: the
+  size-matched recipe with it beats UD-Q4_K_XL's experts by 18-20% on both texts. (Dense is ours in every row,
+  so the expert comparison is like for like; the hc gain is on top.)
+- Next: gate IQ5_K + up IQ5_KS + down IQ5_K + hc f16 (5.42 bpw); engine speed of the hc f16 packs.
