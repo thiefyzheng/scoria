@@ -306,3 +306,26 @@ down (+163 MiB) don't fit next to it. The fitting recipe is all IQ5_KS (+123 MiB
   free) and reaches 129-183 tok/s vs ~207: its adaptive draft depth sticks at 1 (drafted == steps in serve-log) and
   some runs stall. VRAM pressure is not the cause: production with a 196 MiB ballast (SCORIA_VRAM_BALLAST_MB) to the same
   112 MiB free still does 205-208.
+
+### Per-layer hc up f16, and the A / B / C packs (2026-12-13)
+
+hc up f16 by layer range (base A = all IQ5_KSw2 + head q6g32, 24x512 KLD, change vs A):
+
+| hc up f16 in | code | wiki |
+|---|---|---|
+| all layers | -5.7% (z -2.3) | -3.7% (z -1.2) |
+| 0-19 | -6.8% (z -2.3) | -0.6% |
+| 20-39 | -0.3% | -2.2% (z -2.0) |
+| 0-9 | -5.6% (z -1.7) | +2.0% (z +0.5) |
+| 30-39 | -0.5% | -0.3% |
+
+Code's gain sits in the early layers, wiki's in the late ones; every partial range loses one of the two.
+
+Speed at stock clocks (q5-stream, 262K, int8 KV; MTP 3; 3 rounds of specbench, n = 512):
+
+| pack | GPU | decode tok/s | MTP tok/s (mean) |
+|---|---|---|---|
+| production g5u5d5 (q5g64) | 22.50 GiB | 156 | 207.9 |
+| A: IQ5_KSw2 + head q6g32 | 22.44 GiB | 155-158 | 202.5 (-2.6%) |
+| C: A + hc up f16 in layers 0-9 | 22.56 GiB | ~156 | 203.1 (-2.3%) |
+| B: A + hc up f16 everywhere (2048-group cache) | 22.68 GiB | 149 | 199.6 (-4.0%) |
