@@ -399,6 +399,7 @@ def main():
     ap.add_argument("--text", required=True)
     ap.add_argument("--chunks", type=int, default=400)
     ap.add_argument("--ctx", type=int, default=512)
+    ap.add_argument("--spread", action="store_true", help="chunks evenly spaced over the text")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--device", default="cuda")
@@ -435,7 +436,9 @@ def main():
     ids_all = tok(open(a.text).read(), add_special_tokens=False)["input_ids"]
     T = a.ctx
     nck = min(a.chunks, len(ids_all) // T)
-    chunks = [ids_all[i * T:(i + 1) * T] for i in range(nck)]
+    tot = len(ids_all) // T   # --spread: nck chunks evenly spaced over the whole text, not the first nck
+    pick = [round(j * (tot - 1) / max(1, nck - 1)) for j in range(nck)] if a.spread else range(nck)
+    chunks = [ids_all[i * T:(i + 1) * T] for i in pick]
     print(f"{len(ids_all)} calibration tokens; using {nck} x {T}", flush=True)
     ck = Ckpt(a.model)
     t0 = time.time()

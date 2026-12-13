@@ -104,7 +104,22 @@ def fq_nvfp4(w):
 
 QCACHE = os.environ.get("SCORIA_QCACHE", os.path.join(WS, "refout", "qcache"))   # "" disables
 IMATRIX = os.environ.get("SCORIA_IMATRIX", os.path.join(WS, "gguf/imatrix-calv3.gguf"))
+IMATRIX2 = os.environ.get("SCORIA_IMATRIX2")   # second imatrix, for "...w2" specs (.pt only)
 _imat = None
+_imat2 = None
+
+
+def imat2(layer_idx, which):
+    global _imat2
+    if which == "up":
+        which = "gate"
+    if _imat2 is None:
+        _imat2 = torch.load(IMATRIX2)
+    v = _imat2[layer_idx][which].clone()
+    seen = _imat2[layer_idx]["n"] > 0
+    if (~seen).any():
+        v[~seen] = v[seen].mean(0)
+    return v
 
 
 def imat(layer_idx, which):
@@ -133,11 +148,14 @@ def imat(layer_idx, which):
 _gptq = {}
 
 
-def _gptq_layer(layer_idx):
-    if layer_idx not in _gptq:
-        _gptq.clear()   # one layer at a time (~0.8 GB each)
-        _gptq[layer_idx] = torch.load(os.path.join(os.environ["SCORIA_GPTQ"], f"L{layer_idx}.pt"))
-    return _gptq[layer_idx]
+def _gptq_layer(layer_idx, src=""):
+    """src "" -> SCORIA_GPTQ, "2" -> SCORIA_GPTQ2 (one layer per source cached at a time, ~0.8 GB each)"""
+    key = (src, layer_idx)
+    if key not in _gptq:
+        for k in [k for k in _gptq if k[0] == src]:
+            del _gptq[k]
+        _gptq[key] = torch.load(os.path.join(os.environ["SCORIA_GPTQ" + src], f"L{layer_idx}.pt"))
+    return _gptq[key]
 
 
 def by_layer(enc, layer_idx):
@@ -170,10 +188,10 @@ def fq_expert(w, enc, layer_idx, which):
         R = hadamard(K, 1000 + layer_idx)
         wr = (w.float().reshape(-1, K) @ R.T).reshape(w.shape)
         return (fq_expert(wr, enc[1:], layer_idx, which).float().reshape(-1, K) @ R).reshape(w.shape)
-    m = re.fullmatch(r"(Q[45]_K)g", enc)   # K-quant GPTQ blocks from ref_gptq.py --fmt kq (directory SCORIA_GPTQ)
+    m = re.fullmatch(r"(Q[45]_K)g(2?)", enc)   # K-quant GPTQ blocks, ref_gptq.py --fmt kq (SCORIA_GPTQ / SCORIA_GPTQ2)
     if m:
         import ggml_q
-        kq = _gptq_layer(layer_idx)["kq"]
+        kq = _gptq_layer(layer_idx, m.group(2))["kq"]
         def part(nm, rows):
             b = kq[f"{nm}/{m.group(1)}"]
             if b.shape[1] != rows:
@@ -188,6 +206,15 @@ def fq_expert(w, enc, layer_idx, which):
         if w.shape[1] == 1024:   # whole gate_up: gate rows then up rows
             return torch.cat([part("gate", 512), part("up", 512)], 1)
         return part("gate", w.shape[1])
+    m = re.fullmatch(r"(Q[3-6]_K|IQ4_XS|Q8_0)w2", enc)   # llama.cpp's quantizer with the second imatrix
+    if m:
+        import ggml_q, hashlib
+        cache = None
+        if QCACHE:
+            tag = hashlib.sha1(f"{w.shape}{w.reshape(-1)[::7919].double().sum().item():.12e}"
+                               f"{w.reshape(-1)[1::104729].double().sum().item():.12e}".encode()).hexdigest()[:12]
+            cache = os.path.join(QCACHE, os.path.basename(IMATRIX2), f"L{layer_idx}-{which}-{m.group(1)}-{tag}.npy")
+        return ggml_q.fq_ggml(w, m.group(1), imat2(layer_idx, which), cache=cache)
     m = re.fullmatch(r"(Q[3-6]_K|IQ4_XS|Q8_0)(w?)", enc)   # llama.cpp's quantizer; ...w: with our imatrix
     if m:
         import ggml_q, hashlib
