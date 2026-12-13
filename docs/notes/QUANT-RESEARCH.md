@@ -148,3 +148,35 @@ layers 0-19 buys ~2.5x per bit what Q4_K up costs. Early layers matter for down 
 - MoEQuant: https://arxiv.org/abs/2505.03804
 - EAQuant: https://arxiv.org/abs/2506.13329
 - AWQ: https://arxiv.org/abs/2306.00978 (not read in full this pass)
+
+### Mixed calibration (2026-12-13)
+
+calibration_mix_v2 = codechat_v1 + datav3 + 297 C4 docs (448K tokens). imatrix-mix-v2 and GPTQ-K (gptq-kq-mix2) on it.
+24x512 KLD, code / wiki (base Q5_Kw = codechat imatrix):
+
+| experts | bpw | code | wiki |
+|---|---|---|---|
+| Q5_Kw | 5.5 | 0.01543 | 0.03208 |
+| Q5_Kw2 (mix imatrix) | 5.5 | 0.01541 (-0.1%) | 0.03214 (+0.2%) |
+| Q5_Kg (codechat GPTQ) | 5.5 | 0.01448 (-6.1%) | 0.03289 (+2.5%) |
+| Q5_Kg2 (mix GPTQ) | 5.5 | 0.01540 (-0.2%) | 0.03160 (-1.5%, z -0.5) |
+| gate_up Q5_Kg2, down Q6_Kw2 | ~5.85 | 0.01287 (-16.6%, z -5) | 0.02791 (-13.0%, z -4.1) |
+
+The imatrix barely cares about calibration. GPTQ does: a code-only calibration buys code KLD with wiki KLD, a mixed one
+spreads the (small) gain. GPTQ-K on Q5_K is worth at most a few percent; bits in down are worth far more.
+
+### ik_llama.cpp IQK types (held-out proxy, 64 experts, error relative to Q5_K + imatrix)
+
+ref/ik_q.py wraps a CPU build of ik_llama.cpp's libggml (it needs ggml_init for its tables, its exported
+dequantize_row_* for K types are unusable, and it segfaults when loaded next to torch, so it runs in a subprocess).
+
+| type | bpw (K=2048 / 512) | L3 gu | L3 down | L7 gu | L7 down |
+|---|---|---|---|---|---|
+| IQ5_KS | 5.27 / 5.31 | 1.01 | 0.99 | 1.00 | 0.99 |
+| IQ5_K | 5.5 | 0.79 | 0.79 | 0.79 | 0.79 |
+| IQ6_K | 6.63 | 0.19 | 0.19 | 0.19 | 0.19 |
+| IQ4_K | 4.5 | 2.95 | 3.00 | 2.99 | 3.05 |
+| IQ4_KS | 4.27 / 4.31 | 4.11 | 4.07 | 4.09 | 4.10 |
+
+IQ5_KS = Q5_K quality at 0.2 bpw less; IQ5_K = 21% less error at the same size (non-linear 5-bit grid, 32-weight
+blocks). KLD queued (run-ik.sh).
