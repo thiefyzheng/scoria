@@ -1,7 +1,7 @@
 // Cold-cache timing of the decode MoE kernels (moe2::gateup routed blocks, moe2::down) for whatever expert formats a
 // pack uses: all 40 layers' experts resident, every iteration walks layers 0..39 with fresh random top-8 ids, so no
 // expert is MALL-hot (as in real decode). The shared expert is zeros (down still reads it, as in the engine).
-// usage: moe2_cold PACK [reps]
+// usage: moe2_cold PACK [reps] [layers]   (fewer layers: still cold, for when the GPU is shared)
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <random>
@@ -47,9 +47,12 @@ static double bytes_per_expert(const Tensor& t) {
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: moe2_cold PACK [reps]\n"); return 2; }
     const int reps = argc > 2 ? atoi(argv[2]) : 3;
+    const int L = argc > 3 ? atoi(argv[3]) : 40;
     Pack pk(argv[1]);
-    const int L = 40;
-    pk.upload([](const Tensor& t) { return t.name.find("experts.") != std::string::npos && t.name.rfind("mtp.", 0) != 0; });
+    pk.upload([L](const Tensor& t) {
+        if (t.name.find("experts.") == std::string::npos || t.name.rfind("layers.", 0) != 0) return false;
+        return atoi(t.name.c_str() + 7) < L;
+    });
     struct LW { moe2::EW g, u, d; int gf, uf, df; };
     std::vector<LW> lw(L);
     double gu_b = 0, dn_b = 0;
@@ -60,8 +63,8 @@ int main(int argc, char** argv) {
         gu_b += 8 * (bytes_per_expert(g) + bytes_per_expert(u)) / L;
         dn_b += 8 * bytes_per_expert(d) / L;
     }
-    printf("formats gate/up/down %d/%d/%d; per layer: gate+up %.2f MB, down %.2f MB (8 experts)\n", lw[0].gf, lw[0].uf,
-           lw[0].df, gu_b / 1e6, dn_b / 1e6);
+    printf("IQ5_T16 %d; formats gate/up/down %d/%d/%d; per layer: gate+up %.2f MB, down %.2f MB (8 experts)\n",
+           (int)moe2::IQ5_T16, lw[0].gf, lw[0].uf, lw[0].df, gu_b / 1e6, dn_b / 1e6);
     std::mt19937 rng(1);
     const int IT = 20;
     std::vector<int> ids_h(IT * L * 8);
