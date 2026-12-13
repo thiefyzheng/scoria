@@ -1841,7 +1841,16 @@ void Model::alloc_prefill() {
     if (pf_) return;
     size_t vfree = 0, vtot = 0;
     HIPCHECK(hipMemGetInfo(&vfree, &vtot));
-    const int cap = (vfree > (400ull << 20)) ? 1024 : 512;
+    // per-token bytes of the buffers below (floats unless noted) + fixed scratch; pick the largest cap that leaves 64 MiB
+    const size_t per_tok = 4ull * (2 * hc::HD + 2 * hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 4 + 2 * hc::NE
+                           + 2 * gdn::NV + 256 + 8 + 1 + 8 + 1 + 8 * 3 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1 + 3)
+                           + 2ull * hc::NE + 2ull * 8 * moe::F + (cuda_ ? 2ull * hc::HD : 0);
+    const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + (64ull << 20);
+    int cap = (vfree > (400ull << 20)) ? 1024 : 512;
+    while (cap > 128 && fixed + per_tok * cap > vfree) cap /= 2;
+    if (getenv("SCORIA_VERBOSE") || cap < 512)
+        fprintf(stderr, "prefill buffers: %d tokens/chunk (%.0f MiB; %.0f MiB VRAM free)\n", cap,
+                (fixed - (64ull << 20) + per_tok * cap) / 1048576.0, vfree / 1048576.0);
     const int max_tiles = (cap * 8 + 63) / 64 + 256;
     auto* p = new PrefillBuf{};
     p->cap     = cap;
