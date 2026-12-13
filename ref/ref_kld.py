@@ -30,8 +30,8 @@ DENSE = re.compile(r"(q_proj|k_proj|v_proj|o_proj|index_qk_proj|in_proj_qkv|in_p
 
 
 def dense_class(n):
-    if "hyper_connection" in n or "input_mix" in n or "block_inject" in n:
-        return "hc"
+    if "hyper_connection" in n or "input_mix" in n or "block_inject" in n:   # hc; sub-classes hcd / hcu / hcb
+        return "hcd" if "input_mix_weight_down" in n else "hcu" if "input_mix_weight_up" in n else "hcb"
     if "self_attn" in n:
         return "attn"
     if "linear_attn" in n:
@@ -46,13 +46,17 @@ def dense_class(n):
 def parse_spec(s):
     d = {"experts": "bf16", "dense": "bf16", "ple": "bf16", "head": None, "hc": None,
          "attn": None, "gdn": None, "shexp": None, "pleproj": None, "egu": None, "edn": None, "eg": None, "eu": None,
-         "gguf": None, "gguf_experts": None, "act": None}
+         "gguf": None, "gguf_experts": None, "act": None,
+         "hcd": None, "hcu": None, "hcb": None}
     for kv in s.split(","):
         k, v = kv.split("=")
         d[k] = v
     for k in ("head", "hc", "attn", "gdn", "shexp", "pleproj"):
         if d[k] is None:
             d[k] = d["dense"]
+    for k in ("hcd", "hcu", "hcb"):   # input_mix_weight_down / _up, block_inject_weight (default: hc)
+        if d[k] is None:
+            d[k] = d["hc"]
     for k in ("egu", "edn"):
         if d[k] is None:
             d[k] = d["experts"]

@@ -180,3 +180,22 @@ dequantize_row_* for K types are unusable, and it segfaults when loaded next to 
 
 IQ5_KS = Q5_K quality at 0.2 bpw less; IQ5_K = 21% less error at the same size (non-linear 5-bit grid, 32-weight
 blocks). KLD queued (run-ik.sh).
+
+### Where the experts-bf16 floor comes from (2026-12-13)
+
+Experts bf16, everything else as shipped (dense i8g64, PLE q8_0), then one class at a time in bf16. 24x512:
+
+| class in bf16 | code | wiki | size at i8g64 |
+|---|---|---|---|
+| none (floor) | 0.01216 | 0.02180 | |
+| hc (input_mix down/up, block_inject) | -22.7% (z -3.2) | -13.9% (z -2.4) | 0.36 GiB |
+| attn | -10.1% (z -3.5) | +0.3% | 1.55 GiB |
+| shexp | -7.6% (z -1.5) | +0.4% | 0.12 GiB |
+| gdn | -2.2% | -1.7% | |
+| head | -0.4% | -0.5% | 0.49 GiB |
+| PLE (q8_0 -> bf16) | -2.8% | +2.2% | host |
+
+hc is the only dense class whose quantization costs real KLD: ~0.003 on both texts, about 18% / 9% of what Q5_K
+experts score in total. ref_kld quantizes hc exactly as the pack stores it (down_inject = input_mix_weight_down +
+block_inject rows, i8g64 along K; _t is layout only). Follow-up: which hc tensor, and does i8g32 / i8g16 suffice
+(run-hc.sh).
