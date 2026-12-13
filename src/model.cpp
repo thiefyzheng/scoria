@@ -110,6 +110,12 @@ Model::Mat Model::mat(const std::string& name) const {
     if (t.enc != "i8g64") throw std::runtime_error(name + ": expected i8g64, got " + t.enc);
     return Mat{(const int8_t*)t.part("codes").dev, (const __half*)t.part("scales").dev, (int)t.shape[0], (int)t.shape[1]};
 }
+// hc input_mix_weight_up: i8g64, or f16 (Mat with scales == nullptr, codes -> the f16 weights; see hc.h)
+Model::Mat Model::hcup(const std::string& name) const {
+    const Tensor& t = pack_.t(name);
+    if (t.enc == "f16") return Mat{(const int8_t*)t.part("data").dev, nullptr, (int)t.shape[0], (int)t.shape[1]};
+    return mat(name);
+}
 Model::Mat Model::fmat(const std::vector<std::string>& names) const {
     Mat m = mat(names.front());
     for (size_t i = 1; i < names.size(); ++i) {
@@ -215,7 +221,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             if (d.enc != "i8g64_t") throw std::runtime_error("down_inject enc");
             (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)d.part("codes").dev;
             (h == 0 ? w->ad_s : w->md_s) = (const __half*)d.part("scales").dev;
-            (h == 0 ? w->a_up : w->m_up) = mat(H + "input_mix_weight_up.weight");
+            (h == 0 ? w->a_up : w->m_up) = hcup(H + "input_mix_weight_up.weight");
             (h == 0 ? w->a_gam : w->m_gam) = gam(H + "hc_norm.weight");
         }
         if (w->gdn) {
@@ -402,7 +408,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         mtp_we_ = gam("mtp.pre_fc_norm_embedding.weight");
         mtp_wh_ = gam("mtp.pre_fc_norm_hidden.weight");
         pad_mixer("mtp.hyper_connection_mixer.input_mix_weight_down.weight", &mtp_hc_codes_, &mtp_hc_scales_);
-        mtp_hc_up_ = mat("mtp.hyper_connection_mixer.input_mix_weight_up.weight");
+        mtp_hc_up_ = hcup("mtp.hyper_connection_mixer.input_mix_weight_up.weight");
         mtp_hc_gam_ = gam("mtp.hyper_connection_mixer.hc_norm.weight");
         // draft head: lm_head rows of the draft vocabulary (base tier of a Basalt draft-vocab file), or all rows
         const Tensor& hd = pack_.t("lm_head.weight");
@@ -1215,7 +1221,7 @@ void Model::enqueue(int parity) {
     gate_close();
     {   // final hyper-connection mixer (no inject) + head
         if (mix_i != n_mix) throw std::runtime_error("hc mix count");
-        const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+        const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
         if (hc_old()) {
             hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
                                                    pending ? blk_ : nullptr, inject_);
@@ -1581,7 +1587,7 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     mark("io/embed");
     for (int l = 0; l < n_layers_; ++l) layer_b(L_[l], B, M, parity0, n_mix, mix_i, pending, keep, gdn_index_[l]);
     if (mix_i != n_mix) throw std::runtime_error("hc mix count");
-    const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+    const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
     if (hc_old() || M > 1) {
         hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
                                                         pending ? B.blk : nullptr, B.inject);
@@ -2207,7 +2213,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     int argmax = -1;
     if (want_logits) {
         // Run final hc mixer + lm_head on ONLY the last token (n - 1)
-        const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+        const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
         __half* xnh = reinterpret_cast<__half*>(p->xn);
         pf::hc_norm_combine_pf<<<dim3(hc::HC, 1), 256, 0, st_>>>(
             p->res + (size_t)(n - 1) * hc::HD, gam_all_, xnh, nullptr, nullptr);

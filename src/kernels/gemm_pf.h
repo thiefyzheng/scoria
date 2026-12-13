@@ -355,6 +355,11 @@ __global__ void __launch_bounds__(256) hc_up_mix_pf(
 #pragma unroll
                 for (int q = 0; q < 4; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
             }
+            if (Su == nullptr) {   // f16 weights (see hc.h): straight to LDS
+                const uint4* wp = reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(Wu) + (size_t)gn * K + k0 + b_col);
+                *reinterpret_cast<uint4*>(&Bs[b_row][b_col]) = wp[0];
+                *reinterpret_cast<uint4*>(&Bs[b_row][b_col + 8]) = wp[1];
+            } else {
             const _Float16 sch = *reinterpret_cast<const _Float16*>(&Su[(size_t)gn * 4 + kg]);
             const f16x2 sc2 = {sch, sch};
             const uint4 wv = *reinterpret_cast<const uint4*>(Wu + (size_t)gn * K + k0 + b_col);
@@ -376,6 +381,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_pf(
             deq4(wv.w, reinterpret_cast<_Float16*>(&r1) + 4);
             st_f16x8(&Bs[b_row][b_col], r0);
             st_f16x8(&Bs[b_row][b_col + 8], r1);
+            }
             __syncthreads();
 
 #pragma unroll

@@ -1,6 +1,7 @@
 // Hyper-connection mix (Qwen4MoeTextGatedResidual) for one token, on the pack layouts:
 //   down_inject  i8g64_t  codes [8192][272], scales f16 [128][272]   (rows 0-255 mix-down, 256-259 inject)
-//   up           i8g64    codes [8192][256], scales f16 [8192][4]
+//   up           i8g64    codes [8192][256], scales f16 [8192][4]; or f16 [8192][256] (Su == nullptr: the weights
+//                         are 16-bit, Wu points at them) - the up weights are the hc's most quantization-sensitive
 //   gam = 1 + hc_norm.weight (f32 [8192], prepared at load)
 // xn_s = res_s * rsqrt(mean(res_s^2) + eps) * gam_s            (per stream s of 4, 2048 each)
 // lo = silu(Wd . xn / 4); gate = Wu . lo; mixed = mean_s xn_s * sigmoid(gate_s); inject_s = 2 sigmoid(Wi . xn / 4)
@@ -126,7 +127,7 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
     const int nw = nu * 8, i0 = ub * 8 + (threadIdx.x >> 5);
     int4 pw[PF][2];
     float psc[PF][2];
-    if (WAIT && act) {
+    if (WAIT && act && Su) {
 #pragma unroll
         for (int it = 0; it < PF; ++it) {
             const int i = i0 + it * nw;
@@ -173,6 +174,17 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
             const int s = h + 2 * q, row = s * NE + i;
+            float d = 0.f;
+            if (Su == nullptr) {   // f16 weights (no prefetch: the prefetched rows are int8)
+                const int4* wp = reinterpret_cast<const int4*>(reinterpret_cast<const _Float16*>(Wu) + (size_t)row * LR + 16 * g);
+                const int4 w0 = wp[0], w1 = wp[1];
+                const _Float16* wh0 = reinterpret_cast<const _Float16*>(&w0);
+                const _Float16* wh1 = reinterpret_cast<const _Float16*>(&w1);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d += (float)wh0[j] * lr[j];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d += (float)wh1[j] * lr[8 + j];
+            } else {
             int4 w;
             float sc;
             if (WAIT && it < PF) {
@@ -184,12 +196,12 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
                 sc = __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
             }
             const int wv[4] = {w.x, w.y, w.z, w.w};
-            float d = 0.f;
 #pragma unroll
             for (int c = 0; c < 4; ++c)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) d += (float)(int8_t)(wv[c] >> (8 * j)) * lr[4 * c + j];
             d *= sc;
+            }
 #pragma unroll
             for (int o = 8; o; o >>= 1) d += __shfl_xor(d, o, 32);
             const float xn = res[row] * gam[row] * rinv[s];

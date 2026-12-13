@@ -132,6 +132,8 @@ def plan(ck, a):
             enc, res = a.expert_gate, "gpu"
         elif k.endswith("experts.down_proj"):
             enc, res = a.expert_down, "gpu"
+        elif k.endswith("input_mix_weight_up.weight") and a.hc_up != "dense":
+            enc, res = a.hc_up, "gpu"   # the hc up weights: the most quantization-sensitive dense tensors
         elif k.endswith("hyper_connection_mixer.input_mix_weight_down.weight"):
             enc, res = a.dense_t, "gpu"
         elif I8.search(k):
@@ -264,6 +266,9 @@ def main():
     ap.add_argument("--experts-kq", default=None,
                     help="routed experts as K-quant blocks, e.g. gate=Q5_Kg,up=Q4_Kg,down=Q5_Kg@0-19+Q6_Kw@20-39 "
                          "(<T>g: GPTQ blocks from --gptq-dir; <T>w: llama.cpp quantizer with --imatrix; <T>: no imatrix)")
+    ap.add_argument("--hc-up", default="dense", choices=["dense", "f16"],
+                    help="hyper-connection input_mix_weight_up: as --dense, or f16 (lossless for the bf16 checkpoint; "
+                         "-10%% KLD on code for +0.16 GiB)")
     ap.add_argument("--gptq-dir", default=None, help="ref_gptq.py --fmt kq output directory")
     ap.add_argument("--imatrix", default=None, help="scoria .pt imatrix (ref_imatrix.py) for <T>w experts")
     ap.add_argument("--dense", default="i8g64", help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row)")
@@ -326,7 +331,7 @@ def main():
              "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "expert_gate": a.expert_gate, "expert_up": a.expert_up,
                            "expert_down": a.expert_down, "dense": a.dense, "head_enc": a.head_enc,
                            "experts_gguf": os.path.abspath(a.experts_gguf) if a.experts_gguf else None,
-                           "experts_kq": a.experts_kq, "gptq_dir": os.path.abspath(a.gptq_dir) if a.gptq_dir else None,
+                           "experts_kq": a.experts_kq, "hc_up": a.hc_up, "gptq_dir": os.path.abspath(a.gptq_dir) if a.gptq_dir else None,
                            "imatrix": os.path.abspath(a.imatrix) if a.imatrix else None,
                            "ple": "q8_0" if a.ple else None, "rounding": "gptq" if a.gptq_dir else "rtn", "layers": a.layers},
              "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi", "layer", "part")} for e in es]}

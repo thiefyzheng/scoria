@@ -160,6 +160,7 @@ private:
     void gemv_q6(const Q6Mat& m, const float* x, float* y);
     void gemv_head(const float* x, float* y);
     Mat mat(const std::string& name) const;
+    Mat hcup(const std::string& name) const;   // i8g64 or f16 (scales == nullptr)
     Mat fmat(const std::vector<std::string>& names) const;   // fused upload group as one matrix
     const float* f32(const std::string& name) const;
     const void* raw(const std::string& name) const;
