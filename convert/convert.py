@@ -106,6 +106,21 @@ def plan(ck, a):
                 out.append(dict(name=short.replace("gate_up_proj", part) if gn != "down" else short, enc=enc,
                                 shape=[shp[0], n_rows, kk], res="gpu", src=[gname], how="gguf"))
             continue
+        elif a.experts_kq and k.endswith(("experts.gate_up_proj", "experts.down_proj")):
+            # routed experts as K-quant blocks: GPTQ-rounded (ref_gptq.py --fmt kq, "<T>g") or llama.cpp's own
+            # quantizer with our imatrix ("<T>w"); per projection and per layer (A@0-15+B@16-39)
+            m = re.match(re.escape(LM) + r"layers\.(\d+)\.", k)
+            li = int(m.group(1)) if m else None   # None: the MTP layer
+            parts = (("gate_proj", "gate"), ("up_proj", "up")) if k.endswith("gate_up_proj") else (("down_proj", "down"),)
+            for part, gn in parts:
+                rec = kq_recipe(a.experts_kq[gn], li)
+                enc = {"Q4_K": "q4k", "Q5_K": "q5k", "Q6_K": "q6k"}[rec[:4]]
+                n_rows = shp[1] // 2 if gn != "down" else shp[1]
+                lo = (shp[1] // 2 if gn == "up" else 0) if gn != "down" else 0
+                out.append(dict(name=short.replace("gate_up_proj", part) if gn != "down" else short, enc=enc,
+                                shape=[shp[0], n_rows, shp[2]], res="gpu", src=[k], how="kq", kq=rec, layer=li,
+                                part=gn, lo=lo, hi=lo + n_rows))
+            continue
         elif k.endswith("experts.gate_up_proj") and a.expert_gate != a.expert_up:
             # different formats for gate and up: two tensors, rows [0, F) and [F, 2F) of each expert
             f = shp[1] // 2
@@ -135,6 +150,55 @@ def plan(ck, a):
 
 def ck_layers(a):
     return a.n_layers
+
+
+def kq_recipe(spec, li):
+    """"A@0-15+B@16-39" -> the entry for layer li (None, the MTP layer: the last entry's type, no imatrix)"""
+    parts = spec.split("+")
+    if li is None:
+        return parts[-1].split("@")[0][:4]
+    for p in parts:
+        if "@" not in p:
+            return p
+        e, rng = p.split("@")
+        lo, hi = (int(v) for v in rng.split("-"))
+        if lo <= li <= hi:
+            return e
+    raise ValueError(f"recipe {spec} does not cover layer {li}")
+
+
+_kq_files = {}
+
+
+def kq_blocks(a, ck, e):
+    """K-quant block bytes [E * rows, nb * block] for a how="kq" entry"""
+    import numpy as np
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ref"))
+    fmt, kind = e["kq"][:4], e["kq"][4:]
+    if kind == "g":
+        if e["layer"] not in _kq_files:
+            _kq_files.clear()
+            _kq_files[e["layer"]] = torch.load(os.path.join(a.gptq_dir, f"L{e['layer']}.pt"))["kq"]
+        b = _kq_files[e["layer"]][f"{e['part']}/{fmt}"]
+        assert list(b.shape[:2]) == e["shape"][:2], (e["name"], b.shape, e["shape"])
+        return b.reshape(b.shape[0] * b.shape[1], -1).numpy()
+    import ggml_q
+    w = ck.get(e["src"][0])[:, e["lo"]:e["hi"]].float()
+    imp = None
+    if kind == "w":
+        im = torch.load(a.imatrix) if not hasattr(a, "_im") else a._im
+        a._im = im
+        key = "down" if e["part"] == "down" else "gate"
+        li = e["layer"]
+        imp = im[li][key].clone()
+        seen = im[li]["n"] > 0
+        if (~seen).any():
+            imp[~seen] = imp[seen].mean(0)
+    ggml_q.lib()
+    x = w.numpy()
+    rows = [ggml_q._quant(fmt, np.ascontiguousarray(x[i]), None if imp is None else np.ascontiguousarray(imp[i].float().numpy()))
+            for i in range(x.shape[0])]
+    return np.stack(rows).reshape(x.shape[0] * x.shape[1], -1)
 
 
 def load(ck, e):
@@ -177,6 +241,11 @@ def main():
     ap.add_argument("--expert-down", default=None, help="quantization for routed expert down_proj (q4g32 | q5g64)")
     ap.add_argument("--experts-gguf", default=None,
                     help="take the routed experts (Q4_K/Q5_K/Q6_K) from this llama.cpp GGUF (first shard)")
+    ap.add_argument("--experts-kq", default=None,
+                    help="routed experts as K-quant blocks, e.g. gate=Q5_Kg,up=Q4_Kg,down=Q5_Kg@0-19+Q6_Kw@20-39 "
+                         "(<T>g: GPTQ blocks from --gptq-dir; <T>w: llama.cpp quantizer with --imatrix; <T>: no imatrix)")
+    ap.add_argument("--gptq-dir", default=None, help="ref_gptq.py --fmt kq output directory")
+    ap.add_argument("--imatrix", default=None, help="scoria .pt imatrix (ref_imatrix.py) for <T>w experts")
     ap.add_argument("--dense", default="i8g64", help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row)")
     ap.add_argument("--head-enc", default=None, choices=["i8g64", "q6g32"],
                     help="quantization for lm_head.weight (defaults to --dense)")
@@ -198,6 +267,8 @@ def main():
     a.expert_gate = a.expert_gate or a.experts
     a.expert_up = a.expert_up or a.experts
     a.expert_down = a.expert_down or a.experts
+    if a.experts_kq:
+        a.experts_kq = dict(kv.split("=") for kv in a.experts_kq.split(","))
     t0 = time.time()
     ck = Ckpt(a.model)
     a.n_layers = json.load(open(f"{a.model}/config.json"))["text_config"]["num_hidden_layers"]
@@ -235,8 +306,10 @@ def main():
              "converter": {"source": os.path.abspath(a.model), "experts": a.experts, "expert_gate": a.expert_gate, "expert_up": a.expert_up,
                            "expert_down": a.expert_down, "dense": a.dense, "head_enc": a.head_enc,
                            "experts_gguf": os.path.abspath(a.experts_gguf) if a.experts_gguf else None,
-                           "ple": "q8_0" if a.ple else None, "rounding": "rtn", "layers": a.layers},
-             "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi")} for e in es]}
+                           "experts_kq": a.experts_kq, "gptq_dir": os.path.abspath(a.gptq_dir) if a.gptq_dir else None,
+                           "imatrix": os.path.abspath(a.imatrix) if a.imatrix else None,
+                           "ple": "q8_0" if a.ple else None, "rounding": "gptq" if a.gptq_dir else "rtn", "layers": a.layers},
+             "tensors": [{k: v for k, v in e.items() if k not in ("src", "how", "lo", "hi", "layer", "part")} for e in es]}
         return json.dumps(h, separators=(",", ":")).encode()
 
     # rel_err values are filled in after writing, so reserve header room generously
@@ -269,6 +342,16 @@ def main():
                         errs.append(rel_err(w, "q8_0", p, list(w.shape)))
                 assert pos == e["parts"]["data"][1], (pos, e["parts"]["data"][1])
                 e["rel_err"] = float(np.mean(errs))
+            elif e["how"] == "kq":
+                raw = kq_blocks(a, ck, e)
+                p = SP.kq_repack(raw, e["enc"])
+                for pn, (po, pnb) in e["parts"].items():
+                    assert p[pn].nbytes == pnb, (e["name"], pn, p[pn].nbytes, pnb)
+                    f.seek(data_start + po); f.write(p[pn].tobytes())
+                w = load(ck, dict(e, how="rows1"))
+                ref = SP.dec_kq({pn: v for pn, v in p.items()}, e["enc"], e["shape"][-1])
+                e["rel_err"] = round(float(((torch.from_numpy(ref) - w.float().reshape(-1, w.shape[-1])) ** 2).sum()
+                                           / (w.float() ** 2).sum()) ** 0.5, 6)
             elif e["how"] == "gguf":
                 gt = a.gguf_t[e["src"][0]]
                 raw = np.asarray(gt.data).reshape(-1, gt.data.shape[-1])

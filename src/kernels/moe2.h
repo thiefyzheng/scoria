@@ -577,6 +577,8 @@ template <class Fn> inline void gu_fmt(int gf, int uf, Fn&& fn) {
     else if (gf == FK4 && uf == FK4) fn(IC<FK4>{}, IC<FK4>{});
     else if (gf == FK5 && uf == FK5) fn(IC<FK5>{}, IC<FK5>{});
     else if (gf == FK6 && uf == FK6) fn(IC<FK6>{}, IC<FK6>{});
+    else if (gf == FK5 && uf == FK4) fn(IC<FK5>{}, IC<FK4>{});   // K-quant mixes: up is the cheapest to cut
+    else if (gf == FK4 && uf == FK5) fn(IC<FK4>{}, IC<FK5>{});
     else throw std::runtime_error("unsupported expert gate/up format pair " + std::to_string(gf) + "/" + std::to_string(uf));
 }
 template <class Fn> inline void dn_fmt(int df, Fn&& fn) {
