@@ -386,3 +386,21 @@ C + down IQ5_K in layers 0-19 beats UD-Q4_K_XL on both texts by 9-13%. It needs 
 Speed, 4 rounds of MTP specbench, 262K / int8 KV (stock clocks):
 production 208.5, C 206.7, F (A + down IQ5_K 10-19) 205.2, E (4096-group cache) 205.4, E (2048) 206.3 tok/s. Plain
 decode: all 154-157. VRAM free at the first request (4096): production 214 MiB, C 176, F 154.
+
+### Release candidate 2: pack G, qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64 (2026-12-14)
+
+- Routed experts, layers 0-39: gate and up IQ5_KS (5.266 bpw); down IQ5_K (5.5 bpw) in layers 0-19, IQ5_KS (5.3125) in
+  20-39. ik_llama.cpp quantizer (ref/ik_q.py) with imatrix-mix-v2.pt; repacked to iq5k / iq5ks; GPU-resident.
+- MTP layer experts: Q4_K (llama.cpp, no imatrix; they draft only): 432 MiB instead of 507.
+- hc input_mix_weight_up f16 in layers 0-9 (80 MiB), i8g64 elsewhere; lm_head q6g32; other dense i8g64 (hc down/inject
+  i8g64_t); PLE q8_0 in host RAM. GPU 22.60 GiB, host 22.06 GiB, file 44.66 GiB.
+- Production profile fits: q5-stream, 262K, int8 KV, 4096-group cache, MTP 3; 130 MiB VRAM free at the first request
+  (prefill chunk 128 tokens).
+- Converter: convert/convert.py --experts-kq "gate=IQ5_KSw+Q4_K@mtp,up=IQ5_KSw+Q4_K@mtp,down=IQ5_Kw@0-19+IQ5_KSw@20-39+Q4_K@mtp"
+  --imatrix refout/imatrix-mix-v2.pt --head-enc q6g32 --hc-up f16@0-9 --threads 8 --out <pack>
+- 24x512 KLD (main model; the MTP layer doesn't enter it): code 0.01408 (UD-Q4_K_XL 0.01619: -13.0%; production q5g64
+  0.01689: -16.6%), wiki 0.03244 (UD 0.03575: -9.3%; production 0.04173: -22.3%).
+- Engine check (code1024): NLL 1.0690, KLD vs the Q5_K pack 0.0171, top-1 95.5% (production 1.0685 / 0.0181 / 94.7%).
+- Speed: plain decode 152-156 (production 153); MTP specbench 4 rounds 203.0 vs 210.8; 24 prompts (tools/specbench.py
+  --prompts tools/specprompts.txt, 2 rounds) 192.5 vs 195.2 (-1.4%). Per-step time equals production's (10.0-10.2
+  ms); acceptance on 3 prompts is content noise (0.638 G vs 0.540 production over 24 prompts).

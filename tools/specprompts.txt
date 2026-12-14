@@ -1,0 +1,24 @@
+Write a complete Python implementation of a thread-safe LRU cache with TTL expiry, type hints, docstrings and pytest unit tests.
+Implement a red-black tree in C++ with insert, delete and an in-order iterator. Include comments.
+Write a Rust command-line tool that counts word frequencies in files given as arguments, using rayon for parallelism.
+Explain, with code, how to build a simple HTTP server in Go that serves static files and logs requests.
+Write a TypeScript React component for a sortable, filterable data table with pagination.
+Write a SQL schema for a library system (books, members, loans, fines) and five useful queries with explanations.
+Refactor this idea into clean code: a bash script that backs up a directory to a dated tarball and keeps the last 7.
+Write a detailed explanation of how gradient descent works, with the math and a NumPy implementation.
+Write a long, detailed essay about the history of the printing press and its effects on European society, science and religion.
+Describe the water cycle in detail for a high-school textbook chapter, with sections and headings.
+Write a short story about a lighthouse keeper who discovers a message in a bottle from the future.
+Compare and contrast the economic policies of Keynes and Hayek in a structured essay.
+Explain how vaccines train the immune system, for a curious adult with no biology background.
+Write a travel guide for three days in Kyoto, with a day-by-day itinerary and food recommendations.
+Summarize the causes, key events and consequences of the French Revolution.
+Write a product requirements document for a habit-tracking mobile app.
+Generate a JSON array of 40 fictional employees. Each has id, name, email, department, title, salary, start_date and a skills list. Output only JSON.
+Produce a YAML configuration for a Kubernetes deployment, service and horizontal pod autoscaler for a web app, with comments.
+Write a Markdown table comparing 15 programming languages by typing, memory management, primary use and year created.
+Solve step by step: a train leaves at 9:00 at 80 km/h, another at 10:00 at 100 km/h on the same track; when does the second catch up? Then make five similar problems with solutions.
+Prove that the square root of 2 is irrational, then explain the proof in plain language.
+I'm planning a small vegetable garden in a temperate climate. What should I plant each month and why?
+Write a friendly but firm email to a contractor who is three weeks late, asking for a revised schedule.
+Explain the difference between TCP and UDP, with examples of protocols that use each and why.
