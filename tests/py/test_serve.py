@@ -514,6 +514,7 @@ def test_engine_cmd_forwards_kv_stream_mtp_and_draft_vocab(monkeypatch):
 
 @pytest.mark.parametrize("profile,expected_ctx", [
     (None, 65536),
+    ("iq5", 262144),
     ("q5-stream", 262144),
     ("q5k-max", 262144),
     ("desktop", 262144),

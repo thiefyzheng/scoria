@@ -18,7 +18,7 @@
 static void print_usage(FILE* f) {
     fprintf(f,
             "usage: scoria-run PACK (--ids a,b,c | --ids-file FILE) [--gen N] [--dump FILE]\n"
-            "                  [--ctx N] [--kv 8|16] [--profile q5-stream|q5k-max|desktop|ram32]\n"
+            "                  [--ctx N] [--kv 8|16] [--profile iq5|q5-stream|q5k-max|desktop|ram32]\n"
             "                  [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
             "                  [--prefill [C]] [--batch M] [--seek N] [--quiet] [-h|--help]\n");
 }
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     opt.kv_cache_g = kv_cache_g;
     opt.lock_ple = getenv("SCORIA_NO_LOCK") == nullptr;
     if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
-        fprintf(stderr, "unknown --profile '%s' (expected: q5-stream | q5k-max | desktop | ram32)\n", profile.c_str());
+        fprintf(stderr, "unknown --profile '%s' (expected: iq5 | q5-stream | q5k-max | desktop | ram32)\n", profile.c_str());
         return 2;
     }
     if (kv_stream >= 0) opt.kv_stream = kv_stream;

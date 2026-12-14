@@ -33,7 +33,7 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 
 ## What's in the box
 
-- **Quantization & memory layout:** `i8g64` dense layers, `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`) or repacked llama.cpp K-quant (`Q4_K`/`Q5_K`/`Q6_K`) MoE experts, and the 20.3 GiB PLE n-gram table kept in host RAM.
+- **Quantization & memory layout:** `i8g64` dense layers; MoE experts in ik_llama.cpp's non-linear `IQ5_KS`/`IQ5_K` grids (the default pack, 5.31 bpw, lower KLD than Unsloth's UD-Q4_K_XL at the same size), `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`) or repacked llama.cpp K-quants (`Q4_K`/`Q5_K`/`Q6_K`), and the 20.3 GiB PLE n-gram table kept in host RAM.
 - **Up to 1M context on 24 GiB:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile q5-stream`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md)).
 - **OpenAI-compatible server & SSD prefix cache:** `scoria-serve` + `tools/serve.py` support streaming chat completions, thinking tags, `stop` sequences, Qwen4 `tool_calls` (JSON and XML), instant cancel on disconnect, on-demand VRAM unload/reload (`/unload`, `/load`, `--idle-unload`), and a content-addressed 512-token SSD prefix cache (`--cache-dir`) with LRU/TTL and automatic pinning for repeated system/tool prefixes.
 - **Multimodal & optional second-GPU offload:** 3D mRoPE + OpenAI `image_url` support. Vision (ViT) runs lazily on **CPU by default** (zero XTX VRAM, pure ROCm build with no CUDA dependency), with an optional GPU vision mode (`--vision-device cuda` when built with `-DSCORIA_CUDA=ON`). Second-card prefill offload (`SCORIA_5060M_LAYERS`) is strictly **opt-in** and has only been tested on a secondary NVIDIA GPU (RTX 5060M) so far ([docs/EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md)).
@@ -42,7 +42,7 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 ## Requirements
 
 - **GPU:** Single AMD RX 7900 XTX (24 GiB, `gfx1100`) with ROCm / HIP and `cmake >= 3.21`. No CUDA or second GPU required.
-  - *Desktop VRAM note (no iGPU):* If your RX 7900 XTX also drives your desktop compositor (~0.5–2 GiB VRAM), use `--kv 8 --kv-cache-g 2048` with `q5-stream` or use the smaller `g4u5d5` pack (~1 GiB smaller than `q5-stream`) to leave comfortable headroom.
+  - *Desktop VRAM note (no iGPU):* If your RX 7900 XTX also drives your desktop compositor (~0.5–2 GiB VRAM), use the smaller `g4u5d5` pack with `--profile desktop`: the default `iq5` pack needs the whole card.
 - **Host RAM:** 48–64 GiB+ recommended (20.3 GiB for the mlocked PLE table, plus mapped host RAM when KV streaming is active).
 - **Python:** `pip install -r requirements.txt` for conversion, tokenization, serving, and CPU vision.
 
@@ -56,11 +56,13 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 # 1. Build (pure ROCm/HIP, no CUDA)
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
 
-# 2. Convert HF BF16 checkpoint -> .scoria pack (all-q5g64, 5.25 bpw)
-python convert/convert.py --model Qwen4-35B-A3B --out model-q5.scoria --profile q5-stream
+# 2. Download the default pack (or convert the BF16 checkpoint yourself:
+#    python convert/convert.py --model Qwen4-35B-A3B --out model-iq5.scoria --profile iq5 --imatrix imatrix-mix-v2.pt)
+python tools/serve.py --setup --yes --dir ./Qwen4-35B-A3B-scoria
 
 # 3. Serve OpenAI-compatible API (CPU vision + 24h SSD prefix cache)
-python tools/serve.py model-q5.scoria --profile q5-stream --port 8090 \
+python tools/serve.py ./Qwen4-35B-A3B-scoria/qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria \
+    --model-dir ./Qwen4-35B-A3B-scoria --profile iq5 --port 8090 \
     --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
 
 # 4. Optional live stats & VRAM control dashboard
@@ -75,7 +77,29 @@ python convert/convert.py --model Qwen4-35B-A3B --out model-q5k.scoria \
 python tools/serve.py model-q5k.scoria --profile q5k-max --port 8090
 ```
 
-### How pack names work
+### Packs
+
+| pack | status | experts | profile | use |
+|---|---|---|---|---|
+| `qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64` (48 GB) | **default** | IQ5_KS / IQ5_K, 5.31 bpw | `iq5` | dedicated XTX (iGPU or headless), ≥ 48 GiB RAM |
+| `qwen4-35b-a3b-g4u5d5-i8g64` (43 GB) | supported | gate `q4g32`, up/down `q5g64`, 5.00 bpw | `desktop`, `ram32` | XTX driving the desktop, or 32 GiB RAM |
+| `qwen4-35b-a3b-g5u5d5-i8g64` (44 GB) | deprecated, kept for archival | `q5g64`, 5.25 bpw | `q5-stream` | superseded by the default pack: higher KLD at the same speed |
+
+Default pack vs BF16 (24 chunks × 512 tokens of held-out code and wikitext, full-model next-token KLD; the
+research is in [docs/notes/QUANT-RESEARCH.md](docs/notes/QUANT-RESEARCH.md)):
+
+| experts | bpw | code KLD | code top-1 | wiki KLD | wiki top-1 |
+|---|---:|---:|---:|---:|---:|
+| `q5g64` (`g5u5d5`) | 5.25 | 0.01689 | 95.96% | 0.04173 | 92.39% |
+| Unsloth UD-Q4_K_XL experts | 5.32 | 0.01619 | 95.83% | 0.03575 | 92.86% |
+| **`iqks3-dk20-hcu10-h6-mq4` (default)** | **5.31** | **0.01408** | **96.24%** | **0.03244** | **93.07%** |
+
+The default pack's name: `iqks3` = experts in **IQ5_KS** for all **3** projections as the base; `dk20` = **d**own in
+IQ5_**K** (5.5 bpw) in the first **20** layers; `hcu10` = the **h**yper-**c**onnection `input_mix_weight_**u**p` tensors in
+f16 in the first **10** layers; `h6` = lm_**h**ead in `q6g32`; `mq4` = the **M**TP draft layer's experts in **Q4**_K;
+`i8g64` = all other GPU matrices int8. Recipe and imatrix: [Hugging Face model card](https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria).
+
+### How the older pack names work
 
 A pack name such as `qwen4-35b-a3b-g5u5d5-i8g64.scoria` spells out how each part of the model is quantized:
 
@@ -103,7 +127,11 @@ Per-tensor encodings and RAM/VRAM placement: [docs/FORMAT.md](docs/FORMAT.md). C
 Any Hugging Face BF16 `Qwen4-35B-A3B` derivative works with `convert/convert.py`:
 
 ```bash
-# 5.25 bpw flagship (q5-stream)
+# 5.31 bpw default (iq5): IQ5_KS/IQ5_K experts; imatrix/imatrix-mix-v2.pt is in the HF repo
+python convert/convert.py --model /path/to/custom-Qwen4-35B-A3B --out custom-iq5.scoria --profile iq5 \
+    --imatrix imatrix-mix-v2.pt
+
+# 5.25 bpw all-q5g64 (q5-stream; deprecated, superseded by iq5)
 python convert/convert.py --model /path/to/custom-Qwen4-35B-A3B --out custom-q5.scoria --profile q5-stream
 
 # 5.00 bpw (g4u5d5, -1 GiB VRAM for desktop/ram32; add --head-enc q6g32 to save another 106 MiB at +0.00095 KLD)

@@ -58,11 +58,11 @@ Use the pack and `--profile` recommended by `python3 tools/serve.py --setup --dr
 
 | Detected Host | Pack | Preset | Notes |
 |---|---|---|---|
-| ≥ 48 GiB RAM, dedicated XTX (≥ 22.8 GiB free VRAM) | `qwen4-35b-a3b-g5u5d5-i8g64.scoria` (44 GB) | `--profile q5-stream` | 5.25 bpw, 262K FP16 KV streaming |
+| ≥ 48 GiB RAM, dedicated XTX (≥ 22.8 GiB free VRAM) | `qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria` (48 GB) | `--profile iq5` | 5.31 bpw IQ5_KS/IQ5_K, 262K INT8 KV streaming |
 | ≥ 48 GiB RAM, single XTX driving desktop (< 22.8 GiB free VRAM) | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (43 GB) | `--profile desktop` | ~21.5 GiB total VRAM, keeps full FP16 KV |
 | 32 GiB RAM | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (43 GB) | `--profile ram32` | Disables PLE `mlock`, 65K VRAM-only KV |
 
-Confirm the ~44 GB download with the user, then run:
+Confirm the ~48 GB download with the user, then run:
 ```bash
 python3 tools/serve.py --setup --yes --dir ./Qwen4-35B-A3B-scoria
 ```

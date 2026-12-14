@@ -271,8 +271,9 @@ def main():
     ap.add_argument("--model", default=os.path.join(WS, "Qwen4-35B-A3B"),
                     help="path to source BF16 safetensors checkpoint directory")
     ap.add_argument("--out", required=True, help="output .scoria pack file path")
-    ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max"],
-                    help="quality/VRAM preset: q5-stream (all-q5g64 5.25 bpw + i8g64 dense) "
+    ap.add_argument("--profile", default=None, choices=["iq5", "q5-stream", "q5k-max"],
+                    help="quality/VRAM preset: iq5 (default pack: IQ5_KS/IQ5_K experts with --imatrix, f16 hc up in "
+                         "layers 0-9, q6g32 lm_head, Q4_K MTP experts), q5-stream (all-q5g64 5.25 bpw + i8g64 dense) "
                          "or q5k-max (Q5_K experts via --experts-gguf + i8g64 dense)")
     ap.add_argument("--layers", type=int, default=None, help="only convert the first N decoder layers (for test packs)")
     ap.add_argument("--experts", default="q4g32", help="default quantization for --expert-gate/--expert-up/--expert-down")
@@ -300,7 +301,16 @@ def main():
     ap.add_argument("--no-mtp", dest="mtp", action="store_false", help="omit multi-token prediction (MTP) draft head")
     ap.add_argument("--threads", type=int, default=8, help="PyTorch CPU worker threads for quantization")
     a = ap.parse_args()
-    if a.profile == "q5-stream":
+    if a.profile == "iq5":   # the published qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64 recipe
+        if not a.imatrix:
+            ap.error("--profile iq5 requires --imatrix PATH (imatrix/imatrix-mix-v2.pt from the HF repo)")
+        a.experts_kq = a.experts_kq or ("gate=IQ5_KSw+Q4_K@mtp,up=IQ5_KSw+Q4_K@mtp,"
+                                        "down=IQ5_Kw@0-19+IQ5_KSw@20-39+Q4_K@mtp")
+        a.head_enc = a.head_enc or "q6g32"
+        if a.hc_up == "dense":
+            a.hc_up = "f16@0-9"
+        a.dense = "i8g64"
+    elif a.profile == "q5-stream":
         a.experts = "q5g64"
         a.dense = "i8g64"
     elif a.profile == "q5k-max":

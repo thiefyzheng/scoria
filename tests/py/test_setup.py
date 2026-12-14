@@ -30,11 +30,11 @@ def _hw(ram_gib=64.0, vram_total_gib=24.0, vram_free_gib=23.8, disk_free_gib=100
 
 
 # ----------------------------------------------------------------------------------------------- recommendation engine
-def test_recommend_64g_ram_23_8g_vram_picks_q5_stream():
+def test_recommend_64g_ram_23_8g_vram_picks_iq5():
     rec = setup.recommend(_hw(ram_gib=64.0, vram_free_gib=23.8))
-    assert rec["pack"] == "qwen4-35b-a3b-g5u5d5-i8g64.scoria"
-    assert rec["profile"] == "q5-stream"
-    assert "5.25" in rec["reason"] or "q5" in rec["reason"].lower()
+    assert rec["pack"] == "qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria"
+    assert rec["profile"] == "iq5"
+    assert "5.31" in rec["reason"]
 
 
 def test_recommend_64g_ram_21_8g_vram_picks_desktop():
@@ -146,7 +146,7 @@ def test_yes_runs_hf_or_warns_when_missing(monkeypatch, capsys):
     assert setup.main(["-y", "--dir", "./dl"]) == 0
     assert len(ran) == 1
     assert ran[0][0] == "/usr/bin/hf"
-    assert ran[0][1:4] == ["download", setup.DEFAULT_HF_REPO, setup.PACK_Q5]
+    assert ran[0][1:4] == ["download", setup.DEFAULT_HF_REPO, setup.PACK_IQ5]
     assert ran[0][-2:] == ["--local-dir", "./dl"]
 
 
@@ -160,8 +160,8 @@ def test_serve_setup_dry_run_delegation(monkeypatch, capsys):
 
     serve.main(["--setup", "--dry-run"])
     out = capsys.readouterr().out
-    assert "qwen4-35b-a3b-g5u5d5-i8g64.scoria" in out
-    assert "q5-stream" in out
+    assert "qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria" in out
+    assert "--profile iq5" in out
     assert "hf download" in out
 
 

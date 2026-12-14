@@ -23,7 +23,8 @@ ROOT = os.path.dirname(HERE)
 DEFAULT_HF_REPO = "thiefyzheng/Qwen4-35B-A3B-scoria"
 DEFAULT_DIR = "./Qwen4-35B-A3B-scoria"
 
-PACK_Q5 = "qwen4-35b-a3b-g5u5d5-i8g64.scoria"
+PACK_IQ5 = "qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria"   # default
+PACK_Q5 = "qwen4-35b-a3b-g5u5d5-i8g64.scoria"   # deprecated (archival): PACK_IQ5 is better at the same speed
 PACK_Q4 = "qwen4-35b-a3b-g4u5d5-i8g64.scoria"
 
 SUPPORT_FILES = (
@@ -206,11 +207,11 @@ def recommend(hw):
             ),
         }
     return {
-        "pack": PACK_Q5,
-        "profile": "q5-stream",
+        "pack": PACK_IQ5,
+        "profile": "iq5",
         "reason": (
-            "Sufficient host RAM and free VRAM for the flagship 5.25 bpw all-q5g64 pack "
-            "with 262K FP16 KV streaming."
+            "Sufficient host RAM and free VRAM for the default 5.31 bpw IQ5_KS/IQ5_K pack "
+            "with 262K INT8 KV streaming (4096-group GPU cache)."
         ),
     }
 

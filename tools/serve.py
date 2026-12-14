@@ -27,13 +27,14 @@ def build_parser():
                     help="run hardware-scanning setup wizard (tools/setup.py) to recommend and download a model pack")
     ap.add_argument("--port", type=int, default=8090, help="HTTP listen port")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
-    ap.add_argument("--profile", default=None, choices=["q5-stream", "q5k-max", "desktop", "ram32"],
-                    help="VRAM/quality preset: q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache), "
+    ap.add_argument("--profile", default=None, choices=["iq5", "q5-stream", "q5k-max", "desktop", "ram32"],
+                    help="VRAM/quality preset: iq5 (default pack: 5.31 bpw IQ5_KS/IQ5_K + INT8 KV stream, 4096-group "
+                         "cache), q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache), "
                          "q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache), "
                          "desktop (no-iGPU single-XTX: FP16 KV stream + 2048-group cache, -510 MiB VRAM), or "
                          "ram32 (32 GiB host RAM: no PLE mlock + VRAM-only 65K INT8 KV)")
     ap.add_argument("--ctx", type=int, default=None,
-                    help="max context length (default 65536, or 262144 with --profile q5-stream|q5k-max|desktop)")
+                    help="max context length (default 65536, or 262144 with --profile iq5|q5-stream|q5k-max|desktop)")
     ap.add_argument("--kv", type=int, default=0, help="KV cache precision in bits (8, 16, or 0 for auto)")
     ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
                     help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
@@ -716,7 +717,7 @@ SSE_DONE = http_chunk(b"data: [DONE]\n\n") + b"0\r\n\r\n"
 
 
 def default_ctx(profile):
-    return 262144 if profile in ("q5-stream", "q5k-max", "desktop") else 65536
+    return 262144 if profile in ("iq5", "q5-stream", "q5k-max", "desktop") else 65536
 
 
 def init(argv=None):
