@@ -77,6 +77,11 @@ def fq(w, enc):
         return w * (1 + eps * torch.randn(w.shape, generator=gen))
     if enc == "nvfp4":   # approximation of Basalt's experts: E2M1 codes, E4M3 scale per 16, FP32 scale per matrix, RTN
         return fq_nvfp4(w)
+    if enc == "mxfp4":   # OCP MXFP4: E2M1 codes, power-of-two (E8M0) scale per 32 along K, RTN; 4.25 bpw
+        return fq_mxfp4(w)
+    m = re.fullmatch(r"hqq(\d)g(\d+)", enc)   # HQQ: asymmetric b-bit per G, fp16 scale + zero, zero by half-quadratic solve
+    if m:
+        return fq_hqq(w, int(m.group(1)), int(m.group(2)))
     if enc == "fp8row":  # E4M3 codes, one scale per row (amax / 448)
         sc = w.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448.0
         return (w / sc).to(torch.float8_e4m3fn).float() * sc
@@ -104,6 +109,49 @@ def fq_nvfp4(w):
     q = x / bs.clamp_min(1e-30)
     mag = E2M1[(q.abs()[..., None] - E2M1).abs().argmin(-1)]
     return (torch.sign(q) * mag * bs).reshape(shp)
+
+
+def fq_mxfp4(w):
+    shp = w.shape
+    x = w.float().reshape(-1, 32)
+    amax = x.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+    bs = torch.exp2(torch.floor(torch.log2(amax)) - 2)   # OCP spec: 2^(floor(log2 amax) - emax_elem), emax(E2M1) = 2
+    q = (x / bs).clamp(-6, 6)
+    mag = E2M1[(q.abs()[..., None] - E2M1).abs().argmin(-1)]
+    return (torch.sign(q) * mag * bs).reshape(shp).to(w.dtype)
+
+
+def _hqq_rows(x, b, iters=20, lp=0.7, beta=10.0, kappa=1.01):
+    """HQQ (Badri & Shaji 2023, optimize_weights_proximal_legacy): scale fixed at range / qmax, zero refined by a
+    half-quadratic solve with an lp<1 shrinkage of the error; keeps the best zero seen. Scale and zero stored in fp16."""
+    qmax = 2 ** b - 1
+    mn, mx = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
+    s = ((mx - mn) / qmax).clamp_min(1e-8).half().float()
+    z = (-mn / s)
+    best_e = torch.full_like(mn, float("inf")); best_z = z.clone()
+    for _ in range(iters):
+        q = (x / s + z).round().clamp(0, qmax)
+        r = (q - z) * s
+        err = (x - r).abs().mean(-1, keepdim=True)
+        upd = err < best_e
+        best_e = torch.where(upd, err, best_e); best_z = torch.where(upd, z, best_z)
+        e = x - r
+        ae = e.abs()
+        e = torch.sign(e) * torch.relu(ae - (1.0 / beta) * ae.clamp_min(1e-12).pow(lp - 1))
+        z = (q - (x - e) / s).mean(-1, keepdim=True)
+        beta *= kappa
+    z = best_z.half().float()
+    return ((x / s + z).round().clamp(0, qmax) - z) * s
+
+
+def fq_hqq(w, b, G):
+    dev = torch.device("cuda") if torch.cuda.is_available() else w.device
+    flat = w.reshape(-1, G)
+    out = torch.empty(flat.shape, dtype=w.dtype, device=w.device)
+    step = 1 << 19
+    for i in range(0, flat.shape[0], step):
+        out[i:i + step] = _hqq_rows(flat[i:i + step].to(dev).float(), b).to(w.device, w.dtype)
+    return out.reshape(w.shape)
 
 
 QCACHE = os.environ.get("SCORIA_QCACHE", os.path.join(WS, "refout", "qcache"))   # "" disables
