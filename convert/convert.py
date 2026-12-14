@@ -161,29 +161,96 @@ KQ_ENC = {"Q4_K": "q4k", "Q5_K": "q5k", "Q6_K": "q6k", "IQ5_K": "iq5k", "IQ5_KS"
 
 def kq_split(rec):
     """"Q5_Kg" -> ("Q5_K", "g"), "IQ5_KSw" -> ("IQ5_KS", "w")"""
-    m = re.fullmatch(r"(Q\d_K|IQ5_KS?)([gw]?)", rec)
+    m = re.fullmatch(r"(Q[456]_K|IQ5_KS?)([gw]?)", rec)
     if not m:
         raise ValueError(f"bad expert recipe entry {rec!r}")
     return m.group(1), m.group(2)
 
 
+def _kq_range(rng):
+    """"5" -> (5, 5), "0-19" -> (0, 19)"""
+    lo, _, hi = rng.partition("-")
+    return int(lo), int(hi or lo)
+
+
 def kq_recipe(spec, li):
     """"A@0-15+B@16-39" -> the entry for layer li. The MTP layer (li None): an "X@mtp" entry if there is one, else the
-    last entry's type; no imatrix either way (it sees no calibration tokens)"""
+    last entry's type; no imatrix either way (it sees no calibration tokens). kq_check() validates the spec first"""
     parts = spec.split("+")
     if li is None:
         mtp = [p.split("@")[0] for p in parts if p.endswith("@mtp")]
         return kq_split(mtp[0] if mtp else parts[-1].split("@")[0])[0]
+    rest = [p for p in parts if "@" not in p]   # an entry without a range covers the layers no range names
     for p in parts:
-        if p.endswith("@mtp"):
+        if "@" not in p or p.endswith("@mtp"):
             continue
-        if "@" not in p:
-            return p
         e, rng = p.split("@")
-        lo, hi = (int(v) for v in rng.split("-"))
+        lo, hi = _kq_range(rng)
         if lo <= li <= hi:
             return e
+    if rest:
+        return rest[0]
     raise ValueError(f"recipe {spec} does not cover layer {li}")
+
+
+# gate/up K-quant pairs the engine has kernels for (moe2::gu_fmt)
+KQ_GU_PAIRS = {("Q4_K", "Q4_K"), ("Q5_K", "Q5_K"), ("Q6_K", "Q6_K"), ("Q5_K", "Q4_K"), ("Q4_K", "Q5_K"),
+               ("IQ5_KS", "IQ5_KS"), ("IQ5_K", "IQ5_K"), ("IQ5_K", "IQ5_KS")}
+
+
+def kq_check(a):
+    """Validate --experts-kq before any work: every decoder layer covered exactly once, sane ranges, supported types
+    and gate/up pairs, and the inputs that <T>w / <T>g entries need. Returns an error message or None"""
+    kq = a.experts_kq
+    if set(kq) != {"gate", "up", "down"}:
+        return f"--experts-kq needs exactly gate=, up= and down= (got {sorted(kq)})"
+    per = {}
+    for part, spec in kq.items():
+        per[part] = [None] * a.n_layers
+        mtp, rest = 0, []
+        for p in spec.split("+"):
+            e, at, rng = p.partition("@")
+            try:
+                fmt, kind = kq_split(e)
+            except ValueError as ex:
+                return f"--experts-kq {part}: {ex}"
+            if rng == "mtp":
+                mtp += 1
+                if kind:
+                    return f"--experts-kq {part}: {p}: the MTP layer has no calibration data, use plain {fmt}@mtp"
+                continue
+            if kind == "w" and not a.imatrix:
+                return f"--experts-kq {part}: {e} needs --imatrix"
+            if kind == "g" and not a.gptq_dir:
+                return f"--experts-kq {part}: {e} needs --gptq-dir"
+            if not at:
+                rest.append(p)
+                continue
+            else:
+                try:
+                    lo, hi = _kq_range(rng)
+                except ValueError:
+                    return f"--experts-kq {part}: bad layer range in {p!r} (A-B, A or mtp)"
+                if not 0 <= lo <= hi < a.n_layers:
+                    return f"--experts-kq {part}: {p!r}: range must satisfy 0 <= A <= B < {a.n_layers}"
+            for li in range(lo, hi + 1):
+                if per[part][li] is not None:
+                    return f"--experts-kq {part}: layer {li} is covered by both {per[part][li]!r} and {p!r}"
+                per[part][li] = p
+        if mtp > 1 or len(rest) > 1:
+            return f"--experts-kq {part}: more than one @mtp entry or entry without a layer range"
+        for li in range(a.n_layers):
+            if per[part][li] is None and rest:
+                per[part][li] = rest[0]
+        miss = [li for li, v in enumerate(per[part]) if v is None]
+        if miss:
+            return f"--experts-kq {part}: layers {miss} are not covered"
+    for li in list(range(a.n_layers)) + [None]:
+        g = kq_split(kq_recipe(kq["gate"], li))[0]
+        u = kq_split(kq_recipe(kq["up"], li))[0]
+        if (g, u) not in KQ_GU_PAIRS:
+            return f"--experts-kq: gate {g} / up {u} (layer {'mtp' if li is None else li}) has no engine kernel"
+    return None
 
 
 _kq_files = {}
@@ -212,7 +279,7 @@ def kq_blocks(a, ck, e):
         imp = im[li][key].clone()
         seen = im[li]["n"] > 0
         if (~seen).any():
-            imp[~seen] = imp[seen].mean(0)
+            imp[~seen] = imp[seen].mean(0) if seen.any() else 1.0
     if fmt.startswith("IQ"):   # ik_llama.cpp's quantizer, in a torch-free subprocess (ref/ik_q.py)
         import ik_q
         os.environ.setdefault("SCORIA_TMP", os.path.join(os.path.dirname(os.path.abspath(a.out)), "tmp"))
@@ -285,15 +352,16 @@ def main():
     ap.add_argument("--experts-kq", default=None,
                     help="routed experts as K-quant blocks, e.g. gate=Q5_Kg,up=Q4_Kg,down=Q5_Kg@0-19+Q6_Kw@20-39 "
                          "(<T>g: GPTQ blocks from --gptq-dir; <T>w: llama.cpp quantizer with --imatrix; <T>: no imatrix)")
-    ap.add_argument("--hc-up", default="dense",
+    ap.add_argument("--hc-up", default=None,
                     help="hyper-connection input_mix_weight_up: dense (as --dense), f16 (every layer; lossless for the bf16 "
                          "checkpoint; -10%% KLD on code for +0.16 GiB), or f16@A-B (layers A..B only; f16@0-9 has all of "
-                         "the gain for a quarter of the bytes)")
+                         "the gain for a quarter of the bytes); default dense, f16@0-9 with --profile iq5")
     ap.add_argument("--hc-down", default="dense", choices=["dense", "f16"],
                     help="hyper-connection input_mix_weight_down (+ block_inject): as --dense, or f16")
     ap.add_argument("--gptq-dir", default=None, help="ref_gptq.py --fmt kq output directory")
     ap.add_argument("--imatrix", default=None, help="scoria .pt imatrix (ref_imatrix.py) for <T>w experts")
-    ap.add_argument("--dense", default="i8g64", help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row)")
+    ap.add_argument("--dense", default=None,
+                    help="dense matrix quantization (i8g32, i8g64, i8g128, or i8row); default i8g64")
     ap.add_argument("--head-enc", default=None, choices=["i8g64", "q6g32"],
                     help="quantization for lm_head.weight (defaults to --dense)")
     ap.add_argument("--no-ple", dest="ple", action="store_false", help="omit per-layer n-gram embedding (PLE) tables")
@@ -301,22 +369,24 @@ def main():
     ap.add_argument("--no-mtp", dest="mtp", action="store_false", help="omit multi-token prediction (MTP) draft head")
     ap.add_argument("--threads", type=int, default=8, help="PyTorch CPU worker threads for quantization")
     a = ap.parse_args()
+    if a.experts_gguf and (a.experts_kq or a.profile == "iq5"):
+        ap.error("--experts-gguf takes the experts from a GGUF: it cannot be combined with --experts-kq or --profile iq5")
     if a.profile == "iq5":   # the published qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64 recipe
         if not a.imatrix:
             ap.error("--profile iq5 requires --imatrix PATH (imatrix/imatrix-mix-v2.pt from the HF repo)")
         a.experts_kq = a.experts_kq or ("gate=IQ5_KSw+Q4_K@mtp,up=IQ5_KSw+Q4_K@mtp,"
                                         "down=IQ5_Kw@0-19+IQ5_KSw@20-39+Q4_K@mtp")
         a.head_enc = a.head_enc or "q6g32"
-        if a.hc_up == "dense":
-            a.hc_up = "f16@0-9"
-        a.dense = "i8g64"
+        a.hc_up = a.hc_up or "f16@0-9"
     elif a.profile == "q5-stream":
         a.experts = "q5g64"
-        a.dense = "i8g64"
     elif a.profile == "q5k-max":
-        a.dense = "i8g64"
         if not a.experts_gguf:
             ap.error("--profile q5k-max requires --experts-gguf PATH (a Q5_K GGUF first shard)")
+    a.hc_up = a.hc_up or "dense"
+    a.dense = a.dense or "i8g64"
+    if a.hc_up != "dense" and not re.fullmatch(r"f16(@\d+-\d+)?", a.hc_up):
+        ap.error(f"--hc-up {a.hc_up}: expected dense, f16 or f16@A-B")
     torch.set_num_threads(a.threads)
     a.dense_t = a.dense + "_t"
     a.head_enc = a.head_enc or a.dense
@@ -328,6 +398,10 @@ def main():
     t0 = time.time()
     ck = Ckpt(a.model)
     a.n_layers = json.load(open(f"{a.model}/config.json"))["text_config"]["num_hidden_layers"]
+    if a.experts_kq:
+        err = kq_check(a)
+        if err:
+            ap.error(err)
     a.gguf_t = {}
     if a.experts_gguf:
         sys.path.insert(0, os.path.join(WS, "llama.cpp/gguf-py"))
@@ -408,7 +482,7 @@ def main():
                 w = load(ck, dict(e, how="rows1"))
                 ref = (SP.dec_iq if iq else SP.dec_kq)({pn: v for pn, v in p.items()}, e["enc"], e["shape"][-1])
                 e["rel_err"] = round(float(((torch.from_numpy(ref) - w.float().reshape(-1, w.shape[-1])) ** 2).sum()
-                                           / (w.float() ** 2).sum()) ** 0.5, 6)
+                                           / (w.float() ** 2).sum().clamp_min(1e-30)) ** 0.5, 6)
             elif e["how"] == "gguf":
                 gt = a.gguf_t[e["src"][0]]
                 raw = np.asarray(gt.data).reshape(-1, gt.data.shape[-1])
@@ -434,7 +508,7 @@ def main():
                 if r is not None:
                     e["rel_err"] = round(r, 6)
             dt = time.time() - t1
-            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q6g32", "q8_0", "q4k", "q5k", "q6k") or i % 50 == 0:
+            if dt > 1 or e["enc"] in ("q4g32", "q5g64", "q6g32", "q8_0", "q4k", "q5k", "q6k", "iq5k", "iq5ks") or i % 50 == 0:
                 print(f"[{i + 1}/{len(entries)}] {e['name']} {e['enc']} {e['shape']} "
                       f"err={e.get('rel_err')} {dt:.1f}s (t={time.time() - t0:.0f}s)", flush=True)
         hb = header_bytes(entries)

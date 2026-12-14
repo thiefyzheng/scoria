@@ -2,13 +2,13 @@
 
 Want your coding agent (**Claude Code, Pi, Codex, Cursor, Aider, Antigravity**) to install, build, download weights, and smoke-test `scoria` for you? Paste this prompt into your agent inside the cloned `scoria` directory:
 
-> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading the ~44 GB weight pack.
+> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading the ~48 GB weight pack.
 
 ---
 
 ## Runbook for AI Agents
 
-Follow these steps in order. Do **not** run `sudo` or download the ~44 GB `.scoria` pack without asking the user to confirm first.
+Follow these steps in order. Do **not** run `sudo` or download the ~48 GB `.scoria` pack without asking the user to confirm first.
 
 ### Step 1: Hardware & Linux Preflight
 Run the built-in hardware scanner in dry-run mode:

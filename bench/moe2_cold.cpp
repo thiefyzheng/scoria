@@ -46,7 +46,7 @@ static double bytes_per_expert(const Tensor& t) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: moe2_cold PACK [reps]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: moe2_cold PACK [reps] [layers]\n"); return 2; }
     const int reps = argc > 2 ? atoi(argv[2]) : 3;
     const int L = argc > 3 ? atoi(argv[3]) : 40;
     Pack pk(argv[1]);
@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
                 const int* id = idm + (it * L + l) * 64;
                 if (gu) moe2::gu_fmt(w.gf, w.uf, [&](auto G, auto U) {
                     moe2::gateup_m<M, decltype(U)::value, R, false, W, decltype(G)::value>
-                        <<<8 * M * (moe::F / (W * R)), 32 * W>>>(w.g, w.u, id, xm, 2048, ehm, shc, shs, tmpm, TS);
+                        <<<8 * M * (moe::F / (W * R)) + moe2::GUM_SH_BLOCKS<W>, 32 * W>>>(w.g, w.u, id, xm, 2048, ehm, shc, shs, tmpm, TS);
                 });
                 else moe2::dn_fmt(w.df, [&](auto D) {
                     moe2::down_m<M, decltype(D)::value><<<moe::H / 8, 256>>>(w.d, id, wm, ehm, shc, shs, tmpm, TS, sgm, outm, 2048);

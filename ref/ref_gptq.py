@@ -371,11 +371,14 @@ def quantize_kq(W0, H, n, prior, damp, eb, dev, parts):
     nn_ = n.to(H.device).clamp_min(1)[:, None].float()
     out = {p[0]: [] for p in parts}
     objs = {p[0]: ([], []) for p in parts}
+    seen_all = (n > 0).to(H.device)   # unseen experts: mean importance of the seen experts of the whole layer
+    imp_fb = ((torch.diagonal(H[seen_all], dim1=1, dim2=2) / nn_[seen_all]).mean(0, keepdim=True)
+              if seen_all.any() else torch.ones(1, K, device=H.device))
     for e0 in range(0, E, eb):
         Hb = H[e0:e0 + eb]
         imp = torch.diagonal(Hb, dim1=1, dim2=2) / nn_[e0:e0 + eb]
         seen = (n[e0:e0 + eb] > 0).to(H.device)[:, None]
-        imp = torch.where(seen, imp, imp.mean(0, keepdim=True)).clamp_min(1e-12)
+        imp = torch.where(seen, imp, imp_fb).clamp_min(1e-12)
         Hi = hinv_upper(Hs[e0:e0 + eb], damp)
         Wb = W0[e0:e0 + eb].to(dev).float()
         for name, r0, r1, fmt in parts:
@@ -416,6 +419,8 @@ def main():
     ap.add_argument("--hessian-only", action="store_true",
                     help="no GPTQ: save each layer's Hessians to OUT/H{layer}.pt (Hg, Hd: r^2-weighted; Hg1, Hd1: r-weighted)")
     a = ap.parse_args()
+    if a.fmt == "kq" and (a.only or a.rotate):
+        ap.error("--fmt kq quantizes gate_up and down unrotated: --only / --rotate do not apply")
     global WEIGHT1, SCALE_CANDS
     WEIGHT1 = a.hessian_only
     if a.scale_search:

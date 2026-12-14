@@ -108,7 +108,7 @@ def _worker(name, d, threads, mode="fq"):
     lib()
     def one(e):
         xe = np.ascontiguousarray(x[e])
-        im = None if imp is None else np.ascontiguousarray(imp[e])
+        im = None if imp is None else np.ascontiguousarray(imp[e if imp.shape[0] > 1 else 0])   # [E, K] or shared [1, K]
         q = quant(name, xe, im)
         return q if mode == "raw" else deq(name, q, xe.shape[1])
     if threads > 1:

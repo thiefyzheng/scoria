@@ -43,7 +43,10 @@ def main():
     a = ap.parse_args()
     prompts = PROMPTS
     if a.prompts:
-        prompts = {f"p{i:02d}": l.strip() for i, l in enumerate(open(a.prompts)) if l.strip()}
+        with open(a.prompts) as f:
+            prompts = {f"p{i:02d}": l.strip() for i, l in enumerate(f) if l.strip()}
+        if not prompts:
+            ap.error(f"--prompts {a.prompts}: no prompts in the file")
     run(a.url, "Say hi.", 16)  # warmup
     allv = []
     tot_n = tot_s = 0.0

@@ -29,6 +29,13 @@ from ref_forward import Ckpt, LM
 WS = os.environ.get("SCORIA_WORKSPACE", os.path.join(HERE, "..", ".."))
 
 
+
+def fill_unseen(imp, n):
+    """experts that saw no calibration token: the mean importance of the experts that did (1.0 if none did)"""
+    seen = (n > 0).to(imp.device)
+    fb = imp[seen].mean(0, keepdim=True) if seen.any() else torch.ones_like(imp[:1])
+    return torch.where(seen[:, None], imp, fb)
+
 def hadamard(K, seed, dev):
     """orthonormal random-sign Hadamard R = H_K diag(s) / sqrt(K) (Sylvester; K a power of 2)"""
     H = torch.ones(1, 1, dtype=torch.float64)
@@ -52,7 +59,7 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
     if name == "rtnw":
         import scoria_pack as SP
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
-        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        imp = fill_unseen(imp, n)
         return SP.fq_qbits_w(W.cpu(), 5, 64, imp.cpu()).to(dev)
     if name == "gptq":
         prior = float(opts.get("prior", 256)); damp = float(opts.get("damp", 0.01))
@@ -67,13 +74,13 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
     if name in ("gptqkao", "gptqk4ao"):   # act-order, static scales
         prior = float(opts.get("prior", 2048)); damp = float(opts.get("damp", 0.1))
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
-        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        imp = fill_unseen(imp, n)
         fmt = "Q4_K" if name == "gptqk4ao" else "Q5_K"
         return G.deq_kq(G.gptq_kq_actorder(W.clone(), Hc + prior * POOLED, imp, fmt, damp)).to(dev)
     if name in ("gptqk", "gptqk4"):   # GPTQ in llama.cpp's Q5_K grid (cal-Hessian diagonal as the imatrix for its scale search)
         prior = float(opts.get("prior", 2048)); damp = float(opts.get("damp", 0.1))
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
-        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        imp = fill_unseen(imp, n)
         out = []
         for e0 in range(0, W.shape[0], 32):
             Hi = G.hinv_upper(Hc[e0:e0 + 32] + prior * POOLED, damp)
@@ -83,12 +90,12 @@ def quant(W, Hc, n, name, opts, dev, layer, which):
     if name.startswith("ik."):   # ik_llama.cpp IQK types, cal-Hessian diagonal as the imatrix
         import ik_q
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
-        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        imp = fill_unseen(imp, n)
         return ik_q.fq(W.cpu(), name[3:], imp.cpu()).to(dev)
     if name[0] in "QI":   # llama.cpp types, cal-Hessian diagonal as the imatrix
         import ggml_q
         imp = torch.diagonal(Hc, dim1=1, dim2=2) / n.clamp_min(1)[:, None].to(Hc.device)
-        imp = torch.where(n[:, None].to(dev) > 0, imp, imp.mean(0, keepdim=True))
+        imp = fill_unseen(imp, n)
         return ggml_q.fq_ggml(W.cpu(), name, imp.cpu()).to(dev)
     raise ValueError(name)
 

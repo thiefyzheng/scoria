@@ -558,9 +558,9 @@ def _fix_name(name, tools):
     """Maps a near-miss tool name onto the request's tools when that is unambiguous: the model sometimes writes
     `Bash`/`Write` (other agents' spelling) for `bash`/`write`, which the client then rejects as an unknown tool."""
     names = _tool_names(tools)
-    if not names or name in names:
+    if not isinstance(name, str) or not names or name in names:
         return name
-    hits = [n for n in names if n.lower() == name.lower()]
+    hits = list(dict.fromkeys(n for n in names if n.lower() == name.lower()))
     return hits[0] if len(hits) == 1 else name
 
 
@@ -583,7 +583,8 @@ def parse_tool_block(inner, tools=None):
             return {"name": _fix_name(obj["name"], tools),
                     "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}
         return None
-    m = _FN_RE.search(s) or _BARE_FN_RE.match(s)
+    # `=NAME>` first: a `<function=...>` inside its parameter values must not be taken for the call itself
+    m = _BARE_FN_RE.match(s) if s.startswith("=") else _FN_RE.search(s)
     if not m or not m.group(1).strip():
         return None
     name = _fix_name(m.group(1).strip(), tools)

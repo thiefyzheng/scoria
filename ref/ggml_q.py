@@ -76,7 +76,7 @@ def fq_ggml(w, name, imp=None, threads=None, cache=None):
                 qs = np.stack(list(ex.map(lambda e: _quant(name, np.ascontiguousarray(x[e]),
                                                            None if imv is None else np.ascontiguousarray(imv[e if imv.shape[0] > 1 else 0])),
                                           range(x.shape[0]))))
-            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            os.makedirs(os.path.dirname(cache) or ".", exist_ok=True)
             np.save(cache + ".tmp.npy", qs)
             os.replace(cache + ".tmp.npy", cache)
         with ThreadPoolExecutor(threads or os.cpu_count()) as ex:

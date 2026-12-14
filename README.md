@@ -34,7 +34,7 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 ## What's in the box
 
 - **Quantization & memory layout:** `i8g64` dense layers; MoE experts in ik_llama.cpp's non-linear `IQ5_KS`/`IQ5_K` grids (the default pack, 5.31 bpw, lower KLD than Unsloth's UD-Q4_K_XL at the same size), `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`) or repacked llama.cpp K-quants (`Q4_K`/`Q5_K`/`Q6_K`), and the 20.3 GiB PLE n-gram table kept in host RAM.
-- **Up to 1M context on 24 GiB:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile q5-stream`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md)).
+- **Up to 1M context on 24 GiB:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile iq5` / `--profile q5-stream`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md)).
 - **OpenAI-compatible server & SSD prefix cache:** `scoria-serve` + `tools/serve.py` support streaming chat completions, thinking tags, `stop` sequences, Qwen4 `tool_calls` (JSON and XML), instant cancel on disconnect, on-demand VRAM unload/reload (`/unload`, `/load`, `--idle-unload`), and a content-addressed 512-token SSD prefix cache (`--cache-dir`) with LRU/TTL and automatic pinning for repeated system/tool prefixes.
 - **Multimodal & optional second-GPU offload:** 3D mRoPE + OpenAI `image_url` support. Vision (ViT) runs lazily on **CPU by default** (zero XTX VRAM, pure ROCm build with no CUDA dependency), with an optional GPU vision mode (`--vision-device cuda` when built with `-DSCORIA_CUDA=ON`). Second-card prefill offload (`SCORIA_5060M_LAYERS`) is strictly **opt-in** and has only been tested on a secondary NVIDIA GPU (RTX 5060M) so far ([docs/EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md)).
 - **Dashboard & chat UI:** `tools/dashboard.py` tracks live prefill/decode activity, prefix-cache hit rates, SSD block usage, and VRAM load/unload controls; `tools/chat_ui.py` is a lightweight browser UI with reasoning and tool-call rendering.
@@ -57,7 +57,8 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
 
 # 2. Download the default pack (or convert the BF16 checkpoint yourself:
-#    python convert/convert.py --model Qwen4-35B-A3B --out model-iq5.scoria --profile iq5 --imatrix imatrix-mix-v2.pt)
+#    python convert/convert.py --model Qwen4-35B-A3B --out model-iq5.scoria --profile iq5 --imatrix imatrix-mix-v2.pt
+#    -- needs SCORIA_IK_LIB / SCORIA_GGML_LIB and imatrix-mix-v2.pt; see "Converting your own checkpoint" below)
 python tools/serve.py --setup --yes --dir ./Qwen4-35B-A3B-scoria
 
 # 3. Serve OpenAI-compatible API (CPU vision + 24h SSD prefix cache)
@@ -127,7 +128,9 @@ Per-tensor encodings and RAM/VRAM placement: [docs/FORMAT.md](docs/FORMAT.md). C
 Any Hugging Face BF16 `Qwen4-35B-A3B` derivative works with `convert/convert.py`:
 
 ```bash
-# 5.31 bpw default (iq5): IQ5_KS/IQ5_K experts; imatrix/imatrix-mix-v2.pt is in the HF repo
+# 5.31 bpw default (iq5): IQ5_KS/IQ5_K experts. Needs: imatrix/imatrix-mix-v2.pt from the HF repo (setup.py does not
+# fetch it), ik_llama.cpp and llama.cpp built as shared libraries, pointed to by SCORIA_IK_LIB / SCORIA_GGML_LIB
+# (their quantizers write the IQ5_KS/IQ5_K and Q4_K blocks)
 python convert/convert.py --model /path/to/custom-Qwen4-35B-A3B --out custom-iq5.scoria --profile iq5 \
     --imatrix imatrix-mix-v2.pt
 

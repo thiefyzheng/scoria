@@ -145,7 +145,7 @@ def main():
                 layer.ple.ple_embedding.ngram_embedding = LazyNgram(ck, f"{prefix}ple.ple_embedding.ngram_embedding.")
             load_module(layer, ck, prefix, skip=("ngram_embedding.shard_",))
             if spec:
-                RK.fake_quant_layer(layer, spec)
+                RK.fake_quant_layer(layer, spec, i)
                 if layer.ple is not None:
                     layer.ple.ple_embedding.ngram_embedding = RK.FQNgram(layer.ple.ple_embedding.ngram_embedding, spec["ple"])
             h = layer(h, position_embeddings=pos_emb, attention_mask=masks["indexed_attention"],

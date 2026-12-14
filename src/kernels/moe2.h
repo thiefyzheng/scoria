@@ -195,7 +195,7 @@ __device__ __forceinline__ void iq5_fill() {
             const int e2 = 2 * (i >> 10);
             iq5_tab[i] = {(_Float16)(float)(g[i & 31] + e2), (_Float16)(float)(g[(i >> 5) & 31] + e2)};
         }
-    } else if (t < 64) {
+    } else if (t < 64) {   // one pass: blocks have >= 64 threads (a strided loop here cost 1.4% decode on IQ5 packs)
         iq5_t16[t] = (_Float16)(float)(g[t & 31] + 2 * (t >> 5));
     }
 }
@@ -513,24 +513,25 @@ __global__ void __launch_bounds__(32 * WPB) down(EW dw, const int* __restrict__ 
 // [0, 8M) of the block take part; call from every thread (contains __syncthreads).
 template <int M>
 __device__ __forceinline__ void expert_union(const int* __restrict__ ids, int* uq, int* nu, int* flag, int* sid) {
-    // ids staged in LDS first (sid[8M]): the first-appearance scan then reads LDS, not global memory
-    const int i = threadIdx.x;
-    if (i < 8 * M) sid[i] = ids[i];
+    // ids staged in LDS first (sid[8M]): the first-appearance scan then reads LDS, not global memory. Strided over
+    // the block, so any block size works (one pass when blockDim.x >= 8M, as every launch has today)
+    const int t = threadIdx.x, nt = blockDim.x;
+    for (int i = t; i < 8 * M; i += nt) sid[i] = ids[i];
     __syncthreads();
-    int e = -1;
-    if (i < 8 * M) {
-        e = sid[i];
+    for (int i = t; i < 8 * M; i += nt) {
+        const int e = sid[i];
         int first = 1;
         for (int j = 0; j < i; ++j) if (sid[j] == e) { first = 0; break; }
         flag[i] = first;
     }
     __syncthreads();
-    if (i < 8 * M && flag[i]) {
+    for (int i = t; i < 8 * M; i += nt) {
+        if (!flag[i]) continue;
         int r = 0;
         for (int j = 0; j < i; ++j) r += flag[j];
-        uq[r] = e;
+        uq[r] = sid[i];
     }
-    if (i == 0) { int n = 0; for (int j = 0; j < 8 * M; ++j) n += flag[j]; *nu = n; }
+    if (t == 0) { int n = 0; for (int j = 0; j < 8 * M; ++j) n += flag[j]; *nu = n; }
     __syncthreads();
 }
 
@@ -543,6 +544,8 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
                                                 int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
                                                 const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
     // R rows per wave (the per-row arithmetic does not depend on R: bit-identical to gateup for every R)
+    static_assert(WPB >= 2 && (WPB & (WPB - 1)) == 0, "gateup_m: WPB must be a power of 2 >= 2 (iq5_fill needs 64 threads)");
+    static_assert(F % (WPB * R) == 0, "gateup_m: F must be a multiple of WPB * R");
     constexpr int RB = F / (WPB * R), GB = 8 * M * RB;
     if constexpr (SPLIT_SH) {
         (void)shc; (void)shs; (void)sgu; (void)ss;

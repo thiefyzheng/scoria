@@ -185,9 +185,9 @@ static void free_ew(const moe2::EW& w) {
 
 // Decode kernels (moe2::gateup + moe2::down, and the M-token gateup_m + down_m) on the same synthetic weights,
 // shared expert zeroed, vs the f64 reference.
-template <int FG, int FU, int FD>
+template <int FG, int FU, int FD, int M = 2>
 static void test_decode(const char* name) {
-    constexpr int E = 8, M = 2;
+    constexpr int E = 8;
     HostEW hg = make_ew(FG, E, moe::F, moe::H, 1001 + FG);
     HostEW hu = make_ew(FU, E, moe::F, moe::H, 2002 + FU);
     HostEW hd = make_ew(FD, E, moe::H, moe::F, 3003 + FD);
@@ -246,7 +246,7 @@ static void test_decode(const char* name) {
     HC(hipMemset(dOut, 0, hOut.size() * 4));
     moe2::gateup_m<M, FU, 1, true, 4, FG><<<8 * M * (moe::F / 4), 128>>>(dg, du, dIds, dX, moe::H, dEh, dShc, dShs, dSgu, 2 * moe::F);
     moe2::down_m<M, FD><<<moe::H / 8, 256>>>(dd, dIds, dW, dEh, dShc, dShs, dSgu, 2 * moe::F, dSg, dOut, moe::H);
-    check("M-token", M);
+    check(M == 2 ? "M-token" : M == 3 ? "M=3" : "M=8", M);
     {   // gateup_m with the shared expert inside (no split): 2 waves per block must match 4 bit for bit (eh and sgu)
         std::vector<int8_t> sc((size_t)2 * moe::F * moe::H);
         std::vector<__half> ss((size_t)2 * moe::F * (moe::H / 64));
@@ -257,10 +257,11 @@ static void test_decode(const char* name) {
         __half* gShs = dalloc<__half>(ss.size());
         HC(hipMemcpy(gShc, sc.data(), sc.size(), hipMemcpyHostToDevice));
         HC(hipMemcpy(gShs, ss.data(), ss.size() * 2, hipMemcpyHostToDevice));
-        auto run = [&](auto WC) {
-            constexpr int W = decltype(WC)::value;
+        auto run = [&](auto WC, auto RC) {
+            constexpr int W = decltype(WC)::value, R = decltype(RC)::value;
             HC(hipMemset(dSgu, 0, (size_t)M * 2 * moe::F * 4));
-            moe2::gateup_m<M, FU, 1, false, W, FG><<<8 * M * (moe::F / W) + moe2::GUM_SH_BLOCKS<W>, 32 * W>>>(
+            HC(hipMemset(dEh, 0, (size_t)M * 8 * moe::F * 2));
+            moe2::gateup_m<M, FU, R, false, W, FG><<<8 * M * (moe::F / (W * R)) + moe2::GUM_SH_BLOCKS<W>, 32 * W>>>(
                 dg, du, dIds, dX, moe::H, dEh, gShc, gShs, dSgu, 2 * moe::F);
             HC(hipDeviceSynchronize());
             std::vector<uint16_t> eh((size_t)M * 8 * moe::F);
@@ -269,16 +270,23 @@ static void test_decode(const char* name) {
             HC(hipMemcpy(sg.data(), dSgu, sg.size() * 4, hipMemcpyDeviceToHost));
             return std::make_pair(eh, sg);
         };
-        const auto a4 = run(std::integral_constant<int, 4>{}), a2 = run(std::integral_constant<int, 2>{});
+        using I1 = std::integral_constant<int, 1>;
+        using I2 = std::integral_constant<int, 2>;
+        using I4 = std::integral_constant<int, 4>;
+        const auto a4 = run(I4{}, I1{});
         double nz = 0;
         for (float v : a4.second) nz += v != 0.f;
-        const bool same = a4.first == a2.first && a4.second == a2.second && nz > a4.second.size() / 2;
-        size_t deh = 0, dsg = 0;
-        for (size_t i = 0; i < a4.first.size(); ++i) deh += a4.first[i] != a2.first[i];
-        for (size_t i = 0; i < a4.second.size(); ++i) dsg += a4.second[i] != a2.second[i];
-        printf("moe2 %-8s %-18s: 2 vs 4 waves (shared expert in): %s (eh diff %zu, sgu diff %zu, sgu nonzero %.0f/%zu)\n",
-               "M-token", name, same ? "PASS" : "FAIL", deh, dsg, nz, a4.second.size());
-        if (!same) exit(1);
+        // 2 waves = 64 threads: at M = 8 exactly 8M (expert_union's limit before its strided loop); R = 2 rows per wave
+        const std::pair<const char*, decltype(a4)> vs[] = {{"2 waves", run(I2{}, I1{})}, {"4 waves R=2", run(I4{}, I2{})}};
+        for (const auto& [what, b] : vs) {
+            const bool same = a4.first == b.first && a4.second == b.second && nz > a4.second.size() / 2;
+            size_t deh = 0, dsg = 0;
+            for (size_t i = 0; i < a4.first.size(); ++i) deh += a4.first[i] != b.first[i];
+            for (size_t i = 0; i < a4.second.size(); ++i) dsg += a4.second[i] != b.second[i];
+            printf("moe2 M=%d    %-18s: %s vs 4 waves (shared expert in): %s (eh diff %zu, sgu diff %zu, sgu nonzero %.0f/%zu)\n",
+                   M, name, what, same ? "PASS" : "FAIL", deh, dsg, nz, a4.second.size());
+            if (!same) exit(1);
+        }
         HC(hipFree(gShc)); HC(hipFree(gShs));
     }
     free_ew(dg); free_ew(du); free_ew(dd);
@@ -437,6 +445,10 @@ int main() {
     test_decode<moe2::FI5S, moe2::FI5S, moe2::FI5S>("IQ5_KS");
     test_decode<moe2::FI5K, moe2::FI5K, moe2::FI5K>("IQ5_K");
     test_decode<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5_KS/IQ5_K dn");
+    test_decode<moe2::FI5K, moe2::FI5S, moe2::FI5K>("IQ5_K g/IQ5_KS u");
+    test_decode<moe2::FI5S, moe2::FI5S, moe2::FI5K, 3>("IQ5_KS/IQ5_K dn");
+    test_decode<moe2::FI5S, moe2::FI5S, moe2::FI5K, 8>("IQ5_KS/IQ5_K dn");
+    test_decode<moe2::FK5, moe2::FK5, moe2::FK5, 8>("Q5_K");
     bench_moe<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 32, 128);
     bench_moe<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5", 32, 128);
     bench_moe<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K",   32, 128);

@@ -1,6 +1,5 @@
-import os
 """Reader/writer helpers and encodings for the .scoria pack (see FORMAT.md)."""
-import json, mmap, re, struct
+import json, mmap, os, re, struct
 import numpy as np
 import torch
 
@@ -773,4 +772,6 @@ class Pack:
         p = self.parts(name)
         if is_quant(t["enc"]):
             return decode(p, t["enc"], t["shape"])
+        if "data" not in p:   # block formats decoded by llama.cpp / ik_llama.cpp only (q4k..q6k, iq5ks, iq5k)
+            raise NotImplementedError(f"{name}: no Python decoder for {t['enc']}")
         return p["data"].reshape(t["shape"])

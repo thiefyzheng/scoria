@@ -194,10 +194,14 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     };
     const int T = opt_.max_ctx;
     if (const char* e = getenv("SCORIA_KV")) opt_.kv_bits = atoi(e);
-    if (opt_.kv_cache_g >= 512 && (opt_.kv_cache_g & (opt_.kv_cache_g - 1)) == 0) kv_cache_g_ = opt_.kv_cache_g;
+    auto cache_g_ok = [](int g) { return g >= 512 && (g & (g - 1)) == 0; };
+    if (cache_g_ok(opt_.kv_cache_g)) kv_cache_g_ = opt_.kv_cache_g;
+    else if (opt_.kv_cache_g > 0)
+        fprintf(stderr, "warning: --kv-cache-g %d is not a power of 2 >= 512; using %d\n", opt_.kv_cache_g, kv_cache_g_);
     if (const char* ec = getenv("SCORIA_KV_CACHE_G")) {
         int cg = atoi(ec);
-        if (cg >= 512 && (cg & (cg - 1)) == 0) kv_cache_g_ = cg;
+        if (cache_g_ok(cg)) kv_cache_g_ = cg;
+        else fprintf(stderr, "warning: SCORIA_KV_CACHE_G=%s is not a power of 2 >= 512; using %d\n", ec, kv_cache_g_);
     }
     if (const char* es = getenv("SCORIA_KV_STREAM")) kv_stream_ = atoi(es) != 0;
     else if (opt_.kv_stream >= 0) kv_stream_ = opt_.kv_stream != 0;
@@ -215,7 +219,14 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         // Allocated after this decision, so budget them here: one recurrent-state copy for the server's prompt
         // snapshot (allocated lazily on the first request) and one per verify position for rollback.
         const size_t state = ((size_t)n_gdn * (gdn::NV * gdn::D * gdn::D + gdn::CONV * 3) + (size_t)hc::HD * ple::ST) * 4;
-        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX)) + (144ull << 20);
+        // Also allocated after it: the live recurrent state (make_layer) and f16 hc down weights (hc_f16_t, from host)
+        size_t hc16 = 0;
+        for (int l = 0; l < (int)layer_types_.size(); ++l)
+            for (const char* h : {"attn", "mlp"})
+                if (pack_.t("layers." + std::to_string(l) + "." + h + "_hyper_connection.down_inject").enc == "f16")
+                    hc16 += (size_t)hc::HD * hc::NOP * 2;
+        const size_t live = (size_t)n_gdn * (gdn::NV * gdn::D * gdn::D + 2 * gdn::CONV * 3) * 4;
+        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX)) + live + hc16 + (144ull << 20);
         kv8_ = kv16 + later + (600ull << 20) > vfree;
     } else {
         kv8_ = opt_.kv_bits == 8;
@@ -1845,7 +1856,7 @@ int Model::prefill_max() {
 
 void Model::alloc_prefill() {
     if (pf_) return;
-    if (const char* b = getenv("SCORIA_VRAM_BALLAST_MB")) {   // experiment: hold N MiB to mimic a bigger pack
+    if (const char* b = getenv("SCORIA_VRAM_BALLAST_MB"); b && atoi(b) > 0) {   // experiment: hold N MiB to mimic a bigger pack
         void* p = nullptr;
         HIPCHECK(hipMalloc(&p, (size_t)atoi(b) << 20));
         HIPCHECK(hipMemset(p, 0, (size_t)atoi(b) << 20));
@@ -1856,12 +1867,20 @@ void Model::alloc_prefill() {
     const size_t per_tok = 4ull * (2 * hc::HD + 2 * hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 4 + 2 * hc::NE
                            + 2 * gdn::NV + 256 + 8 + 1 + 8 + 1 + 8 * 3 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1 + 3)
                            + 2ull * hc::NE + 2ull * 8 * moe::F + (cuda_ ? 2ull * hc::HD : 0);
-    const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + (64ull << 20);
+    // kept free: the server's prompt snapshot of the recurrent state (allocated on the first request, if not yet)
+    // plus slack, at least 64 MiB
+    size_t snap = 0;
+    if (snaps_.empty()) for (auto& [ptr, n] : state_bufs()) snap += n * 4;
+    const size_t reserve = std::max<size_t>(64ull << 20, snap + (8ull << 20));
+    const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + reserve;
     int cap = (vfree > (400ull << 20)) ? 1024 : 512;
-    while (cap > 128 && fixed + per_tok * cap > vfree) cap /= 2;
+    while (cap > 64 && fixed + per_tok * cap > vfree) cap /= 2;
+    if (fixed + per_tok * cap > vfree)   // fail before allocating anything (no half-built PrefillBuf)
+        throw std::runtime_error("not enough VRAM for the prefill buffers: " + std::to_string(vfree >> 20) +
+                                 " MiB free, " + std::to_string((fixed + per_tok * cap) >> 20) + " MiB needed");
     if (getenv("SCORIA_VERBOSE") || cap < 512)
         fprintf(stderr, "prefill buffers: %d tokens/chunk (%.0f MiB; %.0f MiB VRAM free)\n", cap,
-                (fixed - (64ull << 20) + per_tok * cap) / 1048576.0, vfree / 1048576.0);
+                (fixed - reserve + per_tok * cap) / 1048576.0, vfree / 1048576.0);
     const int max_tiles = (cap * 8 + 63) / 64 + 256;
     auto* p = new PrefillBuf{};
     p->cap     = cap;

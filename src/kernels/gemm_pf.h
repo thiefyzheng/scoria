@@ -261,6 +261,8 @@ __global__ void __launch_bounds__(128) hc_down_pf(
             }
         } else if (gn0 + 15 < Np) {
             wv[0] = *reinterpret_cast<const uint4*>(Wt + (size_t)(k0 + b_k) * Np + gn0);
+        } else {
+            wv[0] = uint4{0u, 0u, 0u, 0u};   // tail columns: not used by store_tile, but never read uninitialized
         }
     };
 
