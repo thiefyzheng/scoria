@@ -408,8 +408,9 @@ decode: all 154-157. VRAM free at the first request (4096): production 214 MiB, 
 ## Goal status (2026-12-14)
 
 - **Quality: met.** Pack G vs UD-Q4_K_XL: code -13.0%, wiki -9.3% (24x512, paired), at 5.28-5.39 bpw experts vs 5.32.
-- **Speed: met at stock clocks.** The ~231 tok/s in the brief was measured with VRAM at 1350 MHz; at the stock 1250 MHz
-  production does ~208 tok/s MTP / ~155 plain. Pack G: same per-step time; -1.4% on 24 prompts (within run noise).
+- **Speed: about the same as production.** The ~231 tok/s in the brief came from an earlier measurement under conditions not
+  recorded here; today, at the stock 1250 MHz VRAM clock (the user's chosen baseline), production does ~208 tok/s MTP /
+  ~155 plain. Pack G: same per-step time; -1.4% on 24 prompts (within run noise).
 - **GPTQ prototype (q5g64g, layers 0-7):** done (see Measurements): code -0.0%, wiki -4.6% (z -1.5). Full-depth GPTQ in
   the Q5_K grid: -6.1% code (z -1.2), +2.5% wiki: noise-level; the IQ5 grids beat it. Outputs deleted on 2026-12-13 at
   the user's request (rebuildable from refout/hess-*).
