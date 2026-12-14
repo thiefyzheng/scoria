@@ -1109,12 +1109,12 @@ void Model::enqueue(int parity) {
     auto hc_mix = [&](const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
         hc::Acc* a = acc_of(mix_i);
         if (hc_old()) {
-            hc::down_partial<<<NB, 272, 0, st_>>>(dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
+            hc::down_partial(NB, 272, st_, dc, ds, res_, g, a, pending ? blk_ : nullptr, inject_);
             mark("hc down_partial");
-            hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1), NB);
+            hc::up_mix(NBU, 256, st_, up.codes, up.scales, a, res_, g, mixed_, inject_, acc_of(mix_i + 1), NB);
             mark("hc up_mix");
         } else {
-            hc::mix<<<NB + hc_nu(NBU), 272, 0, st_>>>(dc, ds, up.codes, up.scales, res_, g, a, pending ? blk_ : nullptr, inject_,
+            hc::mix(NB + hc_nu(NBU), 272, st_, dc, ds, up.codes, up.scales, res_, g, a, pending ? blk_ : nullptr, inject_,
                                                mixed_, inject_, acc_of(mix_i + 1), NB);
             mark("hc mix");
         }
@@ -1182,7 +1182,7 @@ void Model::enqueue(int parity) {
         const bool fuse_route = !hc_old() && !moe_old_ && !skip("route");
         if (fuse_route) {   // MLP-side hc mix + router in one launch (kernels/mixroute.h)
             hc::Acc* a = acc_of(mix_i);
-            mixroute::mix_route<<<NB + hc_nu(NBU) + moe2::ROUTE_BLOCKS, 272, 0, st_>>>(
+            mixroute::mix_route(NB + hc_nu(NBU) + moe2::ROUTE_BLOCKS, 272, st_, 
                 w->md_c, w->md_s, w->m_up.codes, w->m_up.scales, res_, w->m_gam, a, pending ? blk_ : nullptr, inject_,
                 mixed_, inject_, acc_of(mix_i + 1), NB, hc_nu(NBU), (const __hip_bfloat16*)w->router,
                 (const __hip_bfloat16*)w->sgate, rlogits_, route_cnt_, ids_, w_, sgate_);
@@ -1241,14 +1241,14 @@ void Model::enqueue(int parity) {
         if (mix_i != n_mix) throw std::runtime_error("hc mix count");
         const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
         if (hc_old()) {
-            hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
+            hc::down_partial(NB, 272, st_, fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
                                                    pending ? blk_ : nullptr, inject_);
             mark("final hc down");
-            hc::up_mix<<<NBU, 256, 0, st_>>>(up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
+            hc::up_mix(NBU, 256, st_, up.codes, up.scales, acc_of(n_mix), res_, gam_all_, mixed_, inject_,
                                             acc_of(n_mix + 1), NB);
             mark("final hc up");
         } else {
-            hc::mix<<<NB + NBU, 272, 0, st_>>>(fin_codes_, fin_scales_, up.codes, up.scales, res_, gam_all_, acc_of(n_mix),
+            hc::mix(NB + NBU, 272, st_, fin_codes_, fin_scales_, up.codes, up.scales, res_, gam_all_, acc_of(n_mix),
                                                pending ? blk_ : nullptr, inject_, mixed_, inject_, acc_of(n_mix + 1), NB);
             mark("final hc mix");
         }
@@ -1445,12 +1445,12 @@ void Model::hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, cons
     // up_mix blocks per token: any count gives the same result; 384 blocks in all runs ~2.5x slow on gfx1100
     const int NBU = M <= 3 ? 64 : M <= 7 ? 48 : 40;
     if (hc_old() || M > 1) {   // fused mix measured no faster at M = 4 (blocks waiting crowd the down phase)
-        if (!skip("hcdown")) hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(dc, ds, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr, B.inject);
+        if (!skip("hcdown")) hc::down_partial(dim3(NB, M), 272, st_, dc, ds, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr, B.inject);
         mark("hc down");
-        if (!skip("hcup")) hc::up_mix<<<dim3(NBU, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(mix_i), B.res, g, B.mixed, B.inject,
+        if (!skip("hcup")) hc::up_mix(dim3(NBU, M), 256, st_, up.codes, up.scales, acc_of(mix_i), B.res, g, B.mixed, B.inject,
                                                  acc_of(mix_i + 1), NB);
     } else {
-        hc::mix<<<dim3(NB + NBU, M), 272, 0, st_>>>(dc, ds, up.codes, up.scales, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr,
+        hc::mix(dim3(NB + NBU, M), 272, st_, dc, ds, up.codes, up.scales, B.res, g, acc_of(mix_i), pending ? B.blk : nullptr,
                                                     B.inject, B.mixed, B.inject, acc_of(mix_i + 1), NB);
         mark("hc mix");
     }
@@ -1613,12 +1613,12 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     if (mix_i != n_mix) throw std::runtime_error("hc mix count");
     const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
     if (hc_old() || M > 1) {
-        hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
+        hc::down_partial(dim3(NB, M), 272, st_, fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
                                                         pending ? B.blk : nullptr, B.inject);
-        hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(up.codes, up.scales, acc_of(0, n_mix), B.res, gam_all_, B.mixed, B.inject,
+        hc::up_mix(dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, st_, up.codes, up.scales, acc_of(0, n_mix), B.res, gam_all_, B.mixed, B.inject,
                                                  acc_of(0, n_mix + 1), NB);
     } else {
-        hc::mix<<<dim3(NB + (M <= 3 ? 64 : M <= 7 ? 48 : 40), M), 272, 0, st_>>>(fin_codes_, fin_scales_, up.codes, up.scales, B.res,
+        hc::mix(dim3(NB + (M <= 3 ? 64 : M <= 7 ? 48 : 40), M), 272, st_, fin_codes_, fin_scales_, up.codes, up.scales, B.res,
             gam_all_, acc_of(0, n_mix), pending ? B.blk : nullptr, B.inject, B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
     }
     mark("final hc");
@@ -1734,12 +1734,12 @@ void Model::enqueue_mtp(int M, bool topk, bool staged) {
     mtp_join<<<M * hc::HD / 256, 256, 0, st_>>>(mtp_ye_, mtp_yh_, B.res);
     layer_b(mtp_, B, M, 0, n_mix, mix_i, pending, false, -1);
     if (hc_old() || M > 1) {
-        hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(mtp_hc_codes_, mtp_hc_scales_, B.res, mtp_hc_gam_, acc_of(0, n_mix),
+        hc::down_partial(dim3(NB, M), 272, st_, mtp_hc_codes_, mtp_hc_scales_, B.res, mtp_hc_gam_, acc_of(0, n_mix),
                                                         pending ? B.blk : nullptr, B.inject);
-        hc::up_mix<<<dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, 0, st_>>>(mtp_hc_up_.codes, mtp_hc_up_.scales, acc_of(0, n_mix), B.res, mtp_hc_gam_,
+        hc::up_mix(dim3(M <= 3 ? 64 : M <= 7 ? 48 : 40, M), 256, st_, mtp_hc_up_.codes, mtp_hc_up_.scales, acc_of(0, n_mix), B.res, mtp_hc_gam_,
                                                  B.mixed, B.inject, acc_of(0, n_mix + 1), NB);
     } else {
-        hc::mix<<<dim3(NB + (M <= 3 ? 64 : M <= 7 ? 48 : 40), M), 272, 0, st_>>>(mtp_hc_codes_, mtp_hc_scales_, mtp_hc_up_.codes,
+        hc::mix(dim3(NB + (M <= 3 ? 64 : M <= 7 ? 48 : 40), M), 272, st_, mtp_hc_codes_, mtp_hc_scales_, mtp_hc_up_.codes,
             mtp_hc_up_.scales, B.res, mtp_hc_gam_, acc_of(0, n_mix), pending ? B.blk : nullptr, B.inject, B.mixed, B.inject,
             acc_of(0, n_mix + 1), NB);
     }

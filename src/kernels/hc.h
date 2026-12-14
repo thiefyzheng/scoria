@@ -34,6 +34,9 @@ __device__ __forceinline__ void fx_add(long long* p, float v, float sc) {
 // blk/inject (optional): first apply the pending residual combine res_s[i] += blk[i] * inject_s on this block's rows
 // (rows are partitioned by block, so no other block touches them in this kernel).
 // The down phase for block b of nb (blockDim 272; res/acc/blk/inject already offset to the token).
+// DF: f16 down weights (St == nullptr). Compile-time, not a runtime test of St: a branch in this loop cost 5% of
+// decode (registers / unrolling) even for int8 packs. The host launchers below pick the instance from St / Su.
+template <bool DF = false>
 __device__ __forceinline__ void down_body(int b, int nb, const int8_t* __restrict__ Wt, const __half* __restrict__ St,
                                           float* __restrict__ res, const float* __restrict__ gam, Acc* acc,
                                           const float* __restrict__ blk, const float* __restrict__ inject) {
@@ -57,7 +60,7 @@ __device__ __forceinline__ void down_body(int b, int nb, const int8_t* __restric
             const float r = res[k];
             ss[s] += r * r;
             const float x = r * gam[k];
-            if (St == nullptr) {   // f16 weights
+            if constexpr (DF) {   // f16 weights
                 const uint2 wv = *reinterpret_cast<const uint2*>(reinterpret_cast<const _Float16*>(Wt) + (size_t)k * NOP + 4 * t);
                 const _Float16* wh = reinterpret_cast<const _Float16*>(&wv);
 #pragma unroll
@@ -106,7 +109,8 @@ __device__ __forceinline__ void down_body(int b, int nb, const int8_t* __restric
     }
 }
 
-__global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+template <bool DF>
+__global__ void __launch_bounds__(272) down_partial_k(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
                                                     float* __restrict__ res, const float* __restrict__ gam,
                                                     Acc* acc, const float* __restrict__ blk = nullptr,
                                                     const float* __restrict__ inject = nullptr, int accs = 4) {
@@ -114,7 +118,7 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
     const int y = blockIdx.y;
     res += (size_t)y * HD; acc += (size_t)y * accs;
     if (blk) { blk += (size_t)y * NE; inject += 8 * y; }
-    down_body(blockIdx.x, gridDim.x, Wt, St, res, gam, acc, blk, inject);
+    down_body<DF>(blockIdx.x, gridDim.x, Wt, St, res, gam, acc, blk, inject);
 }
 
 // The up phase for block ub of nu (uses threads 0..255; every thread of the block must call it). Prologue: finish lo
@@ -123,7 +127,7 @@ __global__ void __launch_bounds__(272) down_partial(const int8_t* __restrict__ W
 // WAIT: before the prologue, load this wave's first PF rows of weights, then call wait() (fused kernel: until every
 // down block is done). The arithmetic is the same with and without the prefetch.
 constexpr int PF = 3;
-template <bool WAIT, class Wait>
+template <bool WAIT, bool UF, class Wait>   // UF: f16 up weights (Su == nullptr), compile-time like DF
 __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                         const Acc* __restrict__ acc, const float* __restrict__ res,
                                         const float* __restrict__ gam, float* __restrict__ mixed,
@@ -183,7 +187,7 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
         for (int q = 0; q < 2; ++q) {
             const int s = h + 2 * q, row = s * NE + i;
             float d = 0.f;
-            if (Su == nullptr) {   // f16 weights (no prefetch: the prefetched rows are int8)
+            if constexpr (UF) {   // f16 weights (no prefetch: the prefetched rows are int8)
                 const int4* wp = reinterpret_cast<const int4*>(reinterpret_cast<const _Float16*>(Wu) + (size_t)row * LR + 16 * g);
                 const int4 w0 = wp[0], w1 = wp[1];
                 const _Float16* wh0 = reinterpret_cast<const _Float16*>(&w0);
@@ -222,7 +226,8 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
 
 struct NoWait { __device__ void operator()() const {} };
 
-__global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
+template <bool UF>
+__global__ void __launch_bounds__(256) up_mix_k(const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                               const Acc* __restrict__ acc, const float* __restrict__ res,
                                               const float* __restrict__ gam, float* __restrict__ mixed,
                                               float* __restrict__ inject, Acc* zero_next = nullptr, int nbd = 96,
@@ -231,14 +236,15 @@ __global__ void __launch_bounds__(256) up_mix(const int8_t* __restrict__ Wu, con
     const int y = blockIdx.y;
     acc += (size_t)y * accs; res += (size_t)y * HD; mixed += (size_t)y * NE; inject += 8 * y;
     if (zero_next) zero_next += (size_t)y * accs;
-    up_body<false>(blockIdx.x, gridDim.x, Wu, Su, acc, res, gam, mixed, inject, zero_next, nbd, NoWait{});
+    up_body<false, UF>(blockIdx.x, gridDim.x, Wu, Su, acc, res, gam, mixed, inject, zero_next, nbd, NoWait{});
 }
 
 // Both phases in one launch: blocks [0, nd) are the down phase, [nd, nd + nu) the up phase. A down block counts
 // itself into acc->done when its partials are in; an up block loads its first weight rows, then waits until done
 // reaches nd. An up block waits only on blocks with lower ids, which the hardware dispatches first, so the wait
 // cannot keep a down block from running. Same arithmetic as down_partial + up_mix: bit-identical.
-__global__ void __launch_bounds__(272) mix(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+template <bool DF, bool UF>
+__global__ void __launch_bounds__(272) mix_k(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
                                            const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                            float* __restrict__ res, const float* __restrict__ gam, Acc* acc,
                                            const float* __restrict__ blk, const float* __restrict__ inject_in,
@@ -250,7 +256,7 @@ __global__ void __launch_bounds__(272) mix(const int8_t* __restrict__ Wt, const 
     inject_out += 8 * y;
     if (zero_next) zero_next += (size_t)y * accs;
     if ((int)blockIdx.x < nd) {
-        down_body(blockIdx.x, nd, Wt, St, res, gam, acc, blk, inject_in);
+        down_body<DF>(blockIdx.x, nd, Wt, St, res, gam, acc, blk, inject_in);
         __threadfence();   // every thread's partials and ssp visible device-wide before the count
         __syncthreads();
         if (threadIdx.x == 0)
@@ -265,7 +271,31 @@ __global__ void __launch_bounds__(272) mix(const int8_t* __restrict__ Wt, const 
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");   // drop stale cached lines of acc / res in this CU
     };
-    up_body<true>(blockIdx.x - nd, gridDim.x - nd, Wu, Su, acc, res, gam, mixed, inject_out, zero_next, nd, wait);
+    up_body<true, UF>(blockIdx.x - nd, gridDim.x - nd, Wu, Su, acc, res, gam, mixed, inject_out, zero_next, nd, wait);
+}
+
+// Host launchers: hc::mix(grid, block, stream, Wt, St, Wu, Su, ...) runs the instance for the weights' layout
+// (St / Su == nullptr: f16). Remaining arguments as the kernels'.
+template <class... A>
+inline void down_partial(dim3 g, dim3 b, hipStream_t s, const int8_t* Wt, const __half* St, A... a) {
+    if (St) down_partial_k<false><<<g, b, 0, s>>>(Wt, St, a...);
+    else down_partial_k<true><<<g, b, 0, s>>>(Wt, St, a...);
+}
+template <class... A>
+inline void up_mix(dim3 g, dim3 b, hipStream_t s, const int8_t* Wu, const __half* Su, A... a) {
+    if (Su) up_mix_k<false><<<g, b, 0, s>>>(Wu, Su, a...);
+    else up_mix_k<true><<<g, b, 0, s>>>(Wu, Su, a...);
+}
+template <class... A>
+inline void mix(dim3 g, dim3 b, hipStream_t s, const int8_t* Wt, const __half* St, const int8_t* Wu, const __half* Su,
+                A... a) {
+    if (St) {
+        if (Su) mix_k<false, false><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+        else mix_k<false, true><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+    } else {
+        if (Su) mix_k<true, false><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+        else mix_k<true, true><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+    }
 }
 
 // res_s[i] += block_out[i] * inject_s   (the residual combine after attention / MoE). grid HD/256, block 256.

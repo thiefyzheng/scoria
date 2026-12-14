@@ -59,10 +59,10 @@ int main() {
         const int8_t* wt = df16 ? (const int8_t*)dWtf : dWt;
         const __half* st = df16 ? nullptr : dSt;
         if (fused) {
-            mix<<<NB + NBU, 272>>>(wt, st, (const int8_t*)wu, su, dres, dgam, dacc, nullptr, nullptr, dmixed, dinj, nullptr, NB);
+            mix(NB + NBU, 272, 0, wt, st, (const int8_t*)wu, su, dres, dgam, dacc, nullptr, nullptr, dmixed, dinj, nullptr, NB);
         } else {
-            down_partial<<<NB, 272>>>(wt, st, dres, dgam, dacc);
-            up_mix<<<NBU, 256>>>((const int8_t*)wu, su, dacc, dres, dgam, dmixed, dinj, nullptr, NB);
+            down_partial(NB, 272, 0, wt, st, dres, dgam, dacc);
+            up_mix(NBU, 256, 0, (const int8_t*)wu, su, dacc, dres, dgam, dmixed, dinj, nullptr, NB);
         }
         CK(hipDeviceSynchronize());
         return down(dmixed, NE);
