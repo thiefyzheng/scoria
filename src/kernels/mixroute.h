@@ -23,7 +23,8 @@ __device__ __forceinline__ void signal(unsigned int* c) {
     if (threadIdx.x == 0) __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
-__global__ void __launch_bounds__(272) mix_route(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
+template <bool DF, bool UF>
+__global__ void __launch_bounds__(272) mix_route_k(const int8_t* __restrict__ Wt, const __half* __restrict__ St,
                                                  const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                                  float* __restrict__ res, const float* __restrict__ gam, hc::Acc* acc,
                                                  const float* __restrict__ blk, const float* __restrict__ inject_in,
@@ -35,13 +36,13 @@ __global__ void __launch_bounds__(272) mix_route(const int8_t* __restrict__ Wt, 
                                                  float* __restrict__ sgate) {
     const int b = blockIdx.x;
     if (b < nd) {
-        hc::down_body(b, nd, Wt, St, res, gam, acc, blk, inject_in);
+        hc::down_body<DF>(b, nd, Wt, St, res, gam, acc, blk, inject_in);
         signal(&acc->done);
         return;
     }
     if (b < nd + nu) {
         unsigned int* done = &acc->done;
-        hc::up_body<true>(b - nd, nu, Wu, Su, acc, res, gam, mixed, inject_out, zero_next, nd,
+        hc::up_body<true, UF>(b - nd, nu, Wu, Su, acc, res, gam, mixed, inject_out, zero_next, nd,
                           [done, nd]() { wait_count(done, nd); });
         signal(&acc->done_up);
         return;
@@ -49,6 +50,19 @@ __global__ void __launch_bounds__(272) mix_route(const int8_t* __restrict__ Wt, 
     unsigned int* done_up = &acc->done_up;
     moe2::route_body<true>(b - nd - nu, moe2::ROUTE_BLOCKS, Wr, Wsg, mixed, logits, cnt, ids, w, sgate,
                            [done_up, nu]() { wait_count(done_up, nu); });
+}
+
+// Host launcher: the instance for the hc weights' layout (St / Su == nullptr: f16; see hc.h)
+template <class... A>
+inline void mix_route(dim3 g, dim3 b, hipStream_t s, const int8_t* Wt, const __half* St, const int8_t* Wu,
+                      const __half* Su, A... a) {
+    if (St) {
+        if (Su) mix_route_k<false, false><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+        else mix_route_k<false, true><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+    } else {
+        if (Su) mix_route_k<true, false><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+        else mix_route_k<true, true><<<g, b, 0, s>>>(Wt, St, Wu, Su, a...);
+    }
 }
 
 }  // namespace scoria::mixroute

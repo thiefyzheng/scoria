@@ -53,8 +53,8 @@ int main(int argc, char** argv) {
     const int NB = 96;
     auto run = [&] {
         CK(hipMemsetAsync(dacc, 0, sizeof(Acc)));
-        down_partial<<<NB, 272>>>((const int8_t*)td.part("codes").dev, (const __half*)td.part("scales").dev, dres, dgam, dacc);
-        up_mix<<<NB, 256>>>((const int8_t*)tu.part("codes").dev, (const __half*)tu.part("scales").dev, dacc, dres, dgam,
+        down_partial(NB, 272, 0, (const int8_t*)td.part("codes").dev, (const __half*)td.part("scales").dev, dres, dgam, dacc);
+        up_mix(NB, 256, 0, (const int8_t*)tu.part("codes").dev, (const __half*)tu.part("scales").dev, dacc, dres, dgam,
                             dmixed, dinj);
     };
     run();
