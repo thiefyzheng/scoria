@@ -100,6 +100,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     <nav class="links">
       <a href="#bench">benchmarks</a>
       <a href="#setup">setup</a>
+      <a href="#quality">quality</a>
       <a href="#notes">notes</a>
       <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">weights (hf)</a>
       <a href="https://github.com/thiefyzheng/scoria">github</a>
@@ -169,7 +170,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
       <div><span>prefill (8K fp16 / 32K int8)</span><span>4,817 / 5,050 tok/s</span></div>
       <div><span>1M context decode</span><span>74.8 tok/s (22.3 GiB VRAM)</span></div>
       <div><span>lm_head gemv (q6g32)</span><span>967 GB/s (427 &mu;s, -106 MiB)</span></div>
-      <div><span>prebuilt weights</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">44 GB / 43 GB on HF</a></span></div>
+      <div><span>prebuilt weights</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">48 / 44 / 43 GB on HF</a></span></div>
     </div>
 
     <h2 id="bench">Benchmarks (single RX 7900 XTX, 24 GiB)</h2>
@@ -204,6 +205,21 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     <p class="note"><strong>Quantization quality (whole pack vs BF16, 6 &times; 512 wiki tokens):</strong> <code>q5-stream</code> (<code>g5u5d5</code>, 5.25 bpw experts) KLD 0.0460, top-1 92.0%; <code>g4u5d5</code> (5.00 bpw experts) KLD 0.0610, top-1 90.4%. <code>q5k-max</code> is built from a Q5_K GGUF (not a published pack).</p>
 
     <p class="note"><strong>Pack names:</strong> <code>qwen4-35b-a3b-g5u5d5-i8g64.scoria</code> spells out the quantization. <code>g5u5d5</code> gives the bits of the routed experts' <strong>g</strong>ate, <strong>u</strong>p and <strong>d</strong>own projections: <code>4</code> = <code>q4g32</code> (4-bit, one scale per 32 weights, 4.5 bpw), <code>5</code> = <code>q5g64</code> (5-bit, one scale per 64, 5.25 bpw). <code>i8g64</code> covers every other GPU matrix (attention, GDN, shared expert, lm_head): int8 with one scale per 64. Experts are about 90% of the GPU weights, so the digits set size and quality: <code>g5u5d5</code> (<code>q5-stream</code>) is 5.25 bpw, <code>g4u5d5</code> averages 5.0 bpw with gate at 4 bits, since up is the more sensitive half. Details: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/FORMAT.md">docs/FORMAT.md</a>.</p>
+
+    <h2 id="quality">New: best-quality pack (5.31 bpw, beats UD-Q4_K_XL)</h2>
+    <p class="note"><code>qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria</code> (48 GB, <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">on HF</a>) moves the routed experts to ik_llama.cpp's non-linear 5-bit grids (IQ5_KS / IQ5_K) with a new importance matrix, and spends a few extra MiB where per-layer sweeps showed they pay. Same size as Unsloth's UD-Q4_K_XL experts, closer to BF16, same decode speed as <code>g5u5d5</code>. It needs the engine from the <a href="https://github.com/thiefyzheng/scoria/tree/exp-quant-quality"><code>exp-quant-quality</code></a> branch for now.</p>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>experts (24 &times; 512 tokens vs BF16)</th><th class="num">bpw</th><th class="num">code KLD</th><th class="num">code top-1</th><th class="num">wiki KLD</th><th class="num">wiki top-1</th></tr></thead>
+        <tbody>
+          <tr><td><code>q5g64</code> (<code>g5u5d5</code>)</td><td class="num">5.25</td><td class="num">0.01689</td><td class="num">95.96%</td><td class="num">0.04173</td><td class="num">92.39%</td></tr>
+          <tr><td>Unsloth UD-Q4_K_XL experts</td><td class="num">5.32</td><td class="num">0.01619</td><td class="num">95.83%</td><td class="num">0.03575</td><td class="num">92.86%</td></tr>
+          <tr class="me"><td><code>iqks3-dk20-hcu10-h6-mq4</code></td><td class="num">5.31</td><td class="num ok">0.01408</td><td class="num ok">96.24%</td><td class="num ok">0.03244</td><td class="num ok">93.07%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note"><strong>The name, piece by piece:</strong> <code>iqks3</code> = experts in <strong>IQ5_KS</strong> for all <strong>3</strong> projections (gate, up, down) as the base; <code>dk20</code> = <strong>d</strong>own upgraded to IQ5_<strong>K</strong> (5.5 bpw) in the first <strong>20</strong> layers; <code>hcu10</code> = the <strong>h</strong>yper-<strong>c</strong>onnection <code>input_mix_weight_<strong>u</strong>p</code> tensors kept in f16 in the first <strong>10</strong> layers; <code>h6</code> = lm_<strong>h</strong>ead in 6-bit <code>q6g32</code>; <code>mq4</code> = the <strong>M</strong>TP draft layer's experts in <strong>Q4</strong>_K (they only draft, so 4 bits frees 75 MiB of VRAM); <code>i8g64</code> = everything else int8, as in the other packs.</p>
+    <p class="note">Code KLD is 13% lower than UD-Q4_K_XL and 17% lower than <code>g5u5d5</code>; wiki KLD 9% and 22% lower (paired per-chunk comparison). Plain decode and MTP verify time match <code>g5u5d5</code> (same card, stock VRAM clock); it runs <code>--profile q5-stream --kv 8 --kv-cache-g 4096</code> at 262K. Full recipe, converter command and imatrix: <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">model card</a>. The research behind it (GPTQ, Hadamard rotation, calibration, IQK and trellis types, per-layer sweeps): <a href="https://github.com/thiefyzheng/scoria/blob/exp-quant-quality/docs/notes/QUANT-RESEARCH.md">QUANT-RESEARCH.md</a>.</p>
 
     <h2 id="setup">Setup (Linux + ROCm)</h2>
     <p class="note">One-liner (<a href="https://scoria.wzh.ng/install.sh">inspect script</a> &mdash; zero <code>sudo</code>, builds cleanly in <code>./scoria</code>, prompts before downloading):</p>
