@@ -404,3 +404,20 @@ decode: all 154-157. VRAM free at the first request (4096): production 214 MiB, 
 - Speed: plain decode 152-156 (production 153); MTP specbench 4 rounds 203.0 vs 210.8; 24 prompts (tools/specbench.py
   --prompts tools/specprompts.txt, 2 rounds) 192.5 vs 195.2 (-1.4%). Per-step time equals production's (10.0-10.2
   ms); acceptance on 3 prompts is content noise (0.638 G vs 0.540 production over 24 prompts).
+
+## Goal status (2026-12-14)
+
+- **Quality: met.** Pack G vs UD-Q4_K_XL: code -13.0%, wiki -9.3% (24x512, paired), at 5.28-5.39 bpw experts vs 5.32.
+- **Speed: met at stock clocks.** The ~231 tok/s in the brief was measured with VRAM at 1350 MHz; at the stock 1250 MHz
+  production does ~208 tok/s MTP / ~155 plain. Pack G: same per-step time; -1.4% on 24 prompts (within run noise).
+- **GPTQ prototype (q5g64g, layers 0-7):** done (see Measurements): code -0.0%, wiki -4.6% (z -1.5). Full-depth GPTQ in
+  the Q5_K grid: -6.1% code (z -1.2), +2.5% wiki: noise-level; the IQ5 grids beat it. Outputs deleted on 2026-12-13 at
+  the user's request (rebuildable from refout/hess-*).
+- **Leads:** r vs r^2 weighting: identical. Hadamard rotation: helps the absmax q5g64 grid, not K/IQ grids. Balanced
+  calibration: mixed calibration (codechat + datav3 + C4) and per-expert imatrix shrinkage: noise-level. Bit
+  allocation: done by measured band/layer sweeps (Q5_K/Q6_K bands, IQ5_K vs IQ5_KS by layer, hc up by layer) rather
+  than an automatic allocator; the sweeps show early-layer down and hc are where bits pay.
+- **Other families:** IQK (ik_llama.cpp IQ5_KS/IQ5_K) won and is in the engine; IQ4/trellis (IQ4_KT, IQ3_KT), IQ4_XS
+  lose on the held-out proxy at these sizes (see the IQK section); published EXL3/QTIP/AQLM numbers are in the
+  "Other quant families" section.
+- **Open:** switching production to pack G (user's decision; needs the build-exp engine).
