@@ -484,3 +484,17 @@ Conclusion: long drifting thinks are a model trait on both packs; pack G may do 
 requests (not significant), not in multi-turn Pi sessions. Not MTP, not the KV cache size, not the head.
 Fix shipped for both packs (844a575): serve.py maps case-variant tool names onto the request's tools and
 recovers `<tool_call>=NAME>` markup. Production stays on g5u5d5 until a pack G re-trial.
+
+### Code review fixes (2026-12-14, branch review-fixes-2026-12-14)
+
+Fixes for scoria/code-review-2026-12-14.md. Two of them change reference numbers:
+- `ref_kld` `q6g32` (the `lm_head` of `--profile iq5`) went through a research fake-quant (scale m/-32, q in
+  [-32, 31]) rather than the packer's format (max|x|/31, [-31, 31]). It now round-trips through the packer. On a test
+  matrix: relative MSE was 4.5e-4 with the research path, against 4.8e-4 for the real format. Earlier lm_head-q6g32
+  ref KLDs were slightly optimistic; the engine numbers (packs) were always the real format.
+- `ref_kld` HQQ: constant or zero groups gave a scale of 0 in fp16, so NaN. Those groups are now stored exactly, and
+  the final fp16 zero is scored too. HQQ rows above may move slightly.
+Speed check (scoria-run, code1024, 8K, 5 interleaved rounds): pack G 163.8 tok/s (review) vs 162.5 (main),
+g5u5d5 level. Logit dumps are bit-identical to main. A strided `iq5_fill` loop cost 1.4% decode on IQ5 packs and
+was reverted (gateup_m now needs at least 2 waves per block). Prefill cap is still 1024 at the production profile.
+Pre-existing, not fixed: `test_moe` hits a GPU memory access fault on main as well.

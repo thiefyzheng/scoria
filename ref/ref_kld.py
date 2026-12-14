@@ -88,12 +88,9 @@ def fq(w, enc):
     if enc == "q4g32s":
         return SP.dec_q4g32(SP.enc_q4g32s(w), list(w.shape))
     m = re.fullmatch(r"q(\d)g(\d+)(a?)", enc)
-    if m and enc != "q4g32":
+    if m and not SP.is_quant(enc):   # research-only layouts; real .scoria encodings round-trip through the packer
         return SP.fq_qbits(w, int(m.group(1)), int(m.group(2)), asym=bool(m.group(3)))
-    shape = list(w.shape)
-    if enc == "q4g32" and len(shape) == 3:
-        return SP.decode(SP.encode(w, enc), enc, shape)
-    return SP.decode(SP.encode(w, enc), enc, shape)
+    return SP.decode(SP.encode(w, enc), enc, list(w.shape))
 
 
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
@@ -126,22 +123,27 @@ def _hqq_rows(x, b, iters=20, lp=0.7, beta=10.0, kappa=1.01):
     half-quadratic solve with an lp<1 shrinkage of the error; keeps the best zero seen. Scale and zero stored in fp16."""
     qmax = 2 ** b - 1
     mn, mx = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
-    s = ((mx - mn) / qmax).clamp_min(1e-8).half().float()
+    const = mx == mn   # constant (e.g. all-zero) groups: stored exactly as their fp16 value
+    # fp16 scale; 2^-24 (the smallest fp16 subnormal) keeps tiny ranges from rounding to 0 (1e-8 did: NaN zeros)
+    s = torch.where(const, torch.ones_like(mn), (mx - mn) / qmax).half().float().clamp_min(2.0 ** -24)
+    fz = lambda z: z.clamp(-65504, 65504).half().float()   # the zero as stored (fp16)
     z = (-mn / s)
-    best_e = torch.full_like(mn, float("inf")); best_z = z.clone()
-    for _ in range(iters):
-        q = (x / s + z).round().clamp(0, qmax)
-        r = (q - z) * s
-        err = (x - r).abs().mean(-1, keepdim=True)
+    best_e = torch.full_like(mn, float("inf")); best_z = fz(z)
+    for it in range(iters + 1):
+        zh = fz(z)   # score the stored zero, including the last update
+        err = (x - ((x / s + zh).round().clamp(0, qmax) - zh) * s).abs().mean(-1, keepdim=True)
         upd = err < best_e
-        best_e = torch.where(upd, err, best_e); best_z = torch.where(upd, z, best_z)
-        e = x - r
+        best_e = torch.where(upd, err, best_e); best_z = torch.where(upd, zh, best_z)
+        if it == iters:
+            break
+        q = (x / s + z).round().clamp(0, qmax)
+        e = x - (q - z) * s
         ae = e.abs()
         e = torch.sign(e) * torch.relu(ae - (1.0 / beta) * ae.clamp_min(1e-12).pow(lp - 1))
         z = (q - (x - e) / s).mean(-1, keepdim=True)
         beta *= kappa
-    z = best_z.half().float()
-    return ((x / s + z).round().clamp(0, qmax) - z) * s
+    out = ((x / s + best_z).round().clamp(0, qmax) - best_z) * s
+    return torch.where(const, mn.half().float().expand_as(x), out)
 
 
 def fq_hqq(w, b, G):
@@ -428,6 +430,11 @@ def main():
     ckpt = a.ckpt or (a.out + ".ckpt" if a.out else None)
     key = dict(spec=a.spec, chunks=a.chunks, ctx=a.ctx, text=os.path.abspath(a.text), imatrix=IMATRIX,
                gptq=os.environ.get("SCORIA_GPTQ"))
+    # inputs added to the key later: only when set, so checkpoints written before still resume
+    for k, v in (("imatrix2", IMATRIX2), ("gptq2", os.environ.get("SCORIA_GPTQ2")),
+                 ("model", os.path.abspath(a.model) if os.path.abspath(a.model) != os.path.abspath(ap.get_default("model")) else None)):
+        if v:
+            key[k] = v
     start = 0
     if ckpt and os.path.exists(ckpt):
         c = torch.load(ckpt)
@@ -484,7 +491,7 @@ def main():
             d = [((h - hs[0]).norm() / hs[0].norm()).item() for h in hs[1:]]
             print(f"layer {i:2d} rel-diff {' '.join(f'{x:.4f}' for x in d)}  t={time.time() - t0:.0f}s", flush=True)
             # GBs per write: every SCORIA_CKPT_EVERY layers (default 10), so small dirty-page limits don't stall the run
-            if ckpt and ((i + 1) % int(os.environ.get("SCORIA_CKPT_EVERY", "10")) == 0):
+            if ckpt and ((i + 1) % max(1, int(os.environ.get("SCORIA_CKPT_EVERY", "10"))) == 0):
                 torch.save({"key": key, "layer": i, "hs": [h.cpu() for h in hs]}, ckpt + ".tmp")
                 os.replace(ckpt + ".tmp", ckpt)
 

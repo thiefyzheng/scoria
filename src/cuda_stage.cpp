@@ -173,8 +173,23 @@ FP8Mat convert_i8g64_list_to_fp8(const Pack& pack, const std::vector<std::string
 }
 
 FP8Mat convert_i8g64_t_to_fp8(const Tensor& t) {
-    // Stored as codes [K=8192][Np=272], scales [K/64][272] -> transpose to [272, 8192] FP8
     const int K = (int)t.shape[1], Np = 272, ng = K / 64;
+    if (t.enc == "f16") {   // convert --hc-down f16: host f16 [n <= 272][K], row-major (not transposed)
+        const int n = (int)t.shape[0];
+        if (n > Np) throw std::runtime_error(t.name + ": f16 hc down tensor has more than 272 rows");
+        const uint16_t* h = (const uint16_t*)t.part("data").host;
+        std::vector<uint8_t> w((size_t)Np * K, 0);
+        std::vector<float> rs(Np, 1.f);
+        for (int r = 0; r < n; ++r) {
+            float am = 0.f;
+            for (int k = 0; k < K; ++k) am = std::max(am, fabsf(f16_bits_to_f32(h[(size_t)r * K + k])));
+            const float inv = am > 0.f ? 448.f / am : 1.f;
+            rs[r] = am > 0.f ? am : 1.f;
+            for (int k = 0; k < K; ++k) w[(size_t)r * K + k] = host_f2e4m3(f16_bits_to_f32(h[(size_t)r * K + k]) * inv);
+        }
+        return FP8Mat{cdupload(w.data(), w.size()), cdupload(rs.data(), rs.size()), Np, K};
+    }
+    // Stored as codes [K=8192][Np=272], scales [K/64][272] -> transpose to [272, 8192] FP8
     const int8_t* c = (const int8_t*)t.part("codes").host;
     const uint16_t* sc = (const uint16_t*)t.part("scales").host;
     std::vector<uint8_t> w((size_t)Np * K, 0);
@@ -275,7 +290,9 @@ NVFP4Mat convert_expert_to_nvfp4(const Tensor& t, size_t row_off, int rows_per_e
     const bool is_q5 = (t.enc == "q5g64");
     const bool is_iq = (t.enc == "iq5ks" || t.enc == "iq5k");
     if (t.enc != "q4g32" && t.enc != "q5g64" && !is_iq)
-        throw std::runtime_error("CudaStage NVFP4: unsupported expert enc " + t.enc);
+        throw std::runtime_error("CudaStage NVFP4: unsupported expert enc " + t.enc +
+                                 " (offloaded layers take q4g32 / q5g64 / iq5ks / iq5k experts; K-quant decoder "
+                                 "layers are not supported: set SCORIA_5060M_LAYERS=0)");
     const IQ5Parts iqp = is_iq ? iq5_parts(t) : IQ5Parts{};
     const uint8_t* codes = t.part("codes").host;
     const uint8_t* hbits = is_q5 ? t.part("hbits").host : nullptr;

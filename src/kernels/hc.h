@@ -139,20 +139,22 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
     const int nw = nu * 8, i0 = ub * 8 + (threadIdx.x >> 5);
     int4 pw[PF][2];
     float psc[PF][2];
-    if (WAIT && act && Su) {
+    if constexpr (WAIT) {
+        if constexpr (!UF) {   // int8 weights only: f16 rows are not prefetched (UF is compile-time, no Su check)
+            if (act) {
 #pragma unroll
-        for (int it = 0; it < PF; ++it) {
-            const int i = i0 + it * nw;
-            if (i < NE)
+                for (int it = 0; it < PF; ++it) {
+                    const int i = i0 + it * nw;
+                    if (i < NE)
 #pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    const int row = (h + 2 * q) * NE + i;
-                    pw[it][q] = *reinterpret_cast<const int4*>(Wu + (size_t)row * LR + 16 * g);
-                    psc[it][q] = __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
+                        for (int q = 0; q < 2; ++q) {
+                            const int row = (h + 2 * q) * NE + i;
+                            pw[it][q] = *reinterpret_cast<const int4*>(Wu + (size_t)row * LR + 16 * g);
+                            psc[it][q] = __half2float(Su[(size_t)row * (LR / G) + (16 * g) / G]);
+                        }
                 }
+            }
         }
-        wait();
-    } else if (WAIT) {
         wait();
     }
     if (threadIdx.x < 32) {   // wave 0: lane-strided partial sums, then a fixed xor tree (deterministic)
@@ -199,7 +201,7 @@ __device__ __forceinline__ void up_body(int ub, int nu, const int8_t* __restrict
             } else {
             int4 w;
             float sc;
-            if (WAIT && it < PF) {
+            if (WAIT && it < PF) {   // WAIT is a template constant: folded away when false
                 // static indexing keeps the prefetch in registers
                 w = it == 0 ? pw[0][q] : it == 1 ? pw[1][q] : pw[2][q];
                 sc = it == 0 ? psc[0][q] : it == 1 ? psc[1][q] : psc[2][q];

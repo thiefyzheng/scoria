@@ -292,3 +292,46 @@ def test_q6g32_layout_size_and_accuracy():
     rel_q5 = float((w - SP.dec_q5g64(SP.enc_q5g64(w), (rows, k))).pow(2).mean().sqrt() / w.pow(2).mean().sqrt())
     assert rel_q6 < 0.03, f"q6g32 rel_err={rel_q6:.4f} >= 0.03"
     assert rel_q6 < rel_q5, f"q6g32 rel_err={rel_q6:.4f} not < q5g64 rel_err={rel_q5:.4f}"
+
+
+def _convert_mod():
+    pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    for d in (str(ROOT / "convert"),):
+        if d not in sys.path:
+            sys.path.insert(0, d)
+    import convert
+    return convert
+
+
+IQ5_RECIPE = "gate=IQ5_KSw+Q4_K@mtp,up=IQ5_KSw+Q4_K@mtp,down=IQ5_Kw@0-19+IQ5_KSw@20-39+Q4_K@mtp"
+
+
+@pytest.mark.parametrize("spec,imatrix,gptq,err", [
+    (IQ5_RECIPE, "im.pt", None, None),
+    (IQ5_RECIPE, None, None, "needs --imatrix"),
+    ("gate=Q5_K,up=Q5_K,down=Q6_K@5+Q5_K", None, None, None),             # single layer + fallback entry
+    ("gate=Q5_K,up=Q5_K,down=Q5_K@0-19+Q6_K@10-39", None, None, "covered by both"),
+    ("gate=Q5_K,up=Q5_K,down=Q5_K@19-0", None, None, "range must satisfy"),
+    ("gate=Q5_K,up=Q5_K,down=Q5_K@0-40", None, None, "range must satisfy"),
+    ("gate=Q5_K,up=Q5_K,down=Q5_K@0-19", None, None, "not covered"),
+    ("gate=Q5_K,up=Q5_K,down=Q4_Kg@mtp+Q5_K", None, "g", "no calibration data"),
+    ("gate=Q3_K,up=Q5_K,down=Q5_K", None, None, "bad expert recipe entry"),
+    ("gate=IQ5_KS,up=IQ5_K,down=Q5_K", None, None, "no engine kernel"),
+    ("gate=Q5_K,up=Q5_K", None, None, "exactly gate="),
+    ("gate=Q5_Kg,up=Q5_K,down=Q5_K", None, None, "needs --gptq-dir"),
+])
+def test_kq_check(spec, imatrix, gptq, err):
+    import types
+    C = _convert_mod()
+    a = types.SimpleNamespace(n_layers=40, imatrix=imatrix, gptq_dir=gptq,
+                              experts_kq=dict(kv.split("=") for kv in spec.split(",")))
+    got = C.kq_check(a)
+    assert (got is None) if err is None else (got is not None and err in got), got
+
+
+def test_kq_recipe_fallback_is_order_independent():
+    C = _convert_mod()
+    for spec in ("Q6_K@5+Q5_K", "Q5_K+Q6_K@5"):
+        assert C.kq_recipe(spec, 5) == "Q6_K" and C.kq_recipe(spec, 6) == "Q5_K"
+    assert C.kq_recipe("IQ5_KSw+Q4_K@mtp", None) == "Q4_K"

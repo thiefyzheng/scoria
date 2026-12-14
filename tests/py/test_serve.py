@@ -188,6 +188,21 @@ def test_bare_function_markup_recovered():
     assert json.loads(calls[0]["arguments"])["command"].strip() == "pwd; whoami"
 
 
+def test_bare_markup_with_nested_function_tag_in_value():
+    tc = serve.parse_tool_block("=Write> <parameter=path>a.md</parameter> <parameter=content>use <function=bar> "
+                                "markup</parameter>", PI_TOOLS)
+    assert tc["name"] == "write"
+    assert json.loads(tc["arguments"]) == {"path": "a.md", "content": "use <function=bar> markup"}
+
+
+def test_fix_name_none_and_duplicate_tools():
+    assert serve._fix_name(None, PI_TOOLS) is None
+    dup = PI_TOOLS + [PI_TOOLS[1]]   # the same tool listed twice by the client
+    assert serve._fix_name("Bash", dup) == "bash"
+    both = PI_TOOLS + [{"type": "function", "function": {"name": "BASH"}}]   # truly ambiguous: left alone
+    assert serve._fix_name("Bash", both) == "Bash"
+
+
 def test_split_tool_calls_nonstreaming():
     text = 'Let me check.\n<tool_call>\n{"name": "a", "arguments": {}}\n</tool_call>\n' \
            '<tool_call>\n{"name": "b", "arguments": {"x": 1}}\n</tool_call>'

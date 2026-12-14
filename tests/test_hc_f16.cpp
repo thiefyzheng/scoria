@@ -79,6 +79,10 @@ int main() {
         printf("%-9s f16 vs int8 down weights: mixed rel %.2e, inject rel %.2e %s\n", fused ? "hc::mix" : "down", r2, r3,
                r2 < 2e-3 && r3 < 2e-3 ? "PASS" : "FAIL");
         ok &= r2 < 2e-3 && r3 < 2e-3;
+        const auto d = run(fused, dWf, nullptr, true);   // f16 up and f16 down together (the DF && UF instance)
+        const double r4 = rel(d, a);
+        printf("%-9s f16 up + f16 down vs int8: mixed rel %.2e %s\n", fused ? "hc::mix" : "up+down", r4, r4 < 4e-3 ? "PASS" : "FAIL");
+        ok &= r4 < 4e-3;
     }
     {   // prefill
         const int M = 40;
