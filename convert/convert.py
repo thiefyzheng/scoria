@@ -168,11 +168,15 @@ def kq_split(rec):
 
 
 def kq_recipe(spec, li):
-    """"A@0-15+B@16-39" -> the entry for layer li (None, the MTP layer: the last entry's type, no imatrix)"""
+    """"A@0-15+B@16-39" -> the entry for layer li. The MTP layer (li None): an "X@mtp" entry if there is one, else the
+    last entry's type; no imatrix either way (it sees no calibration tokens)"""
     parts = spec.split("+")
     if li is None:
-        return kq_split(parts[-1].split("@")[0])[0]
+        mtp = [p.split("@")[0] for p in parts if p.endswith("@mtp")]
+        return kq_split(mtp[0] if mtp else parts[-1].split("@")[0])[0]
     for p in parts:
+        if p.endswith("@mtp"):
+            continue
         if "@" not in p:
             return p
         e, rng = p.split("@")
