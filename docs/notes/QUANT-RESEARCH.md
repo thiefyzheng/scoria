@@ -351,3 +351,19 @@ Pack C:
   --imatrix refout/imatrix-mix-v2.pt --head-enc q6g32 --hc-up f16@0-9 --threads 8 --out <pack>
 - 24x512 KLD: code 0.01464 (UD-Q4_K_XL 0.01619: -9.6%, production q5g64 0.01689: -13%), wiki 0.03542 (UD 0.03575:
   -0.9%, production 0.04173: -15%). Top-1 on the ruler: code 96.2%, wiki 92.9% (UD code 95.8%).
+
+### Where IQ5_K beats IQ5_KS, by layer (2026-12-14)
+
+Base: pack C (all IQ5_KSw2, hc up f16 in layers 0-9, head q6g32). IQ5_K costs +6.0 MiB per layer for down, +7.5 for gate.
+
+| IQ5_Kw2 for | VRAM | code | wiki |
+|---|---|---|---|
+| down, layers 0-9 | +60 MiB | -4.8% (z -1.5) | -3.6% (z -1.1) |
+| down, 10-19 | +60 MiB | -4.2% (z -2.3) | -5.9% (z -2.4) |
+| down, 20-29 | +60 MiB | -0.6% | -1.3% |
+| down, 30-39 | +60 MiB | -0.6% | -1.5% |
+| gate, 0-19 | +150 MiB | -5.5% (z -2.3) | -7.5% (z -2.1) |
+| gate, 20-39 | +150 MiB | -0.3% | -4.2% (z -2.2) |
+
+Down in layers 0-19 is the best gain per MiB. Next round (kld-e): down IQ5_K in layers 0-19 instead of hc up f16 (pack E,
++40 MiB over C), with it (+120 MiB), and with gate IQ5_K in layers 0-9 too.
