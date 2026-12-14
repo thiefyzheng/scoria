@@ -50,6 +50,9 @@ def build_parser():
     ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
     ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
     ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
+    ap.add_argument("--think-budget", type=int, default=0,
+                    help="max reasoning tokens per reply (0 = no limit): past it the server closes the think block "
+                         "(a short note + </think>) and the model goes on to its answer or tool call")
     ap.add_argument("--cache-mb", type=int, default=4096, help="prefix cache budget in MiB (0 disables)")
     ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
     ap.add_argument("--cache-dir", default=os.environ.get("SCORIA_CACHE_DIR", ""),
@@ -78,6 +81,10 @@ TOK = Q = None
 GEN = {}
 IM_END, EOT = 248046, 248044
 THINK_O = THINK_C = TOOL_O = None
+# closes a reasoning block that ran past --think-budget (the wording Qwen suggests for budget-forced answers)
+THINK_BUDGET_NOTE = ("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking "
+                     "directly now.\n")
+THINK_BUDGET_IDS = []
 STOPS = [IM_END, EOT]
 ENGINE = None
 VISION = None
@@ -328,12 +335,19 @@ class Engine:
                 self.p.stdin.flush()
             except OSError:
                 pass
+            drained = []
             while True:
                 line = self.p.stdout.readline()
                 if not line:
                     self.p = None
                     return
+                if line[:1] == "T":
+                    drained += [int(x) for x in line.split()[1:]]
                 if line[:1] in ("D", "E"):
+                    f = line.split()
+                    if f[0] == "D" and len(f) > 4:   # kept for callers that resume (think budget)
+                        self.last_drained = {"toks": drained, "n_gen": int(f[2]), "decode_ms": float(f[3]), "steps": int(f[4]),
+                                             **({"drafted": int(f[5]), "accepted": int(f[6])} if len(f) > 6 else {})}
                     return
         except Exception as e:
             print(f"engine drain failed ({e}); restarting on next request", file=sys.stderr, flush=True)
@@ -761,6 +775,8 @@ def init(argv=None):
     GEN = json.load(open(os.path.join(A.model_dir, "generation_config.json")))
     THINK_O = TOK.tokenize_segment(Q.THINK_O, allow_special=True)[0]
     THINK_C = TOK.tokenize_segment(Q.THINK_C, allow_special=True)[0]
+    global THINK_BUDGET_IDS
+    THINK_BUDGET_IDS = TOK.tokenize_segment(THINK_BUDGET_NOTE) + [THINK_C]   # the answer follows </think> directly
     TOOL_O = TOK.tokenize_segment(Q.TOOL_CALL_O, allow_special=True)[0]
     TOOL_CALL_O = getattr(Q, "TOOL_CALL_O", TOOL_CALL_O)
     TOOL_CALL_C = getattr(Q, "TOOL_CALL_C", TOOL_CALL_C)
@@ -984,18 +1000,59 @@ class H(BaseHTTPRequestHandler):
                 self._chunk(rid, created, {"role": "assistant", "content": ""})
             # closing() ends the generation inside ENGINE.lock even when we leave early (stop string, client gone),
             # so the engine drains its tail before the next request can talk to it.
-            with contextlib.closing(ENGINE.generate(prompt, max_new, temp, top_p, top_k, seed, prefix_hints,
-                                                    vision_arg)) as g:
-                for kind, val in g:
-                    if kind == "R":
-                        info = val
-                    elif kind == "T":
-                        gen += val
-                        emit(st.feed(val))
-                        if st.stopped:
-                            break
-                    else:
-                        done = val
+            try:   # per request: "think_budget" in the body (0 = no limit), else --think-budget
+                budget = int(body.get("think_budget", A.think_budget)) if thinking else 0
+            except (TypeError, ValueError):
+                budget = A.think_budget if thinking else 0
+            if vision_arg is not None:   # the engine consumes the image embeddings file: a resume could not resend it
+                budget = 0
+            ctx, left = prompt, max_new
+            while True:
+                over = False
+                with contextlib.closing(ENGINE.generate(ctx, left, temp, top_p, top_k, seed, prefix_hints,
+                                                        vision_arg)) as g:
+                    for kind, val in g:
+                        if kind == "R":
+                            if info:   # a resumed pass: how much of prompt + gen the engine still had
+                                done["resume_reused"], done["resume_prefill_ms"] = val["reused"], val["prefill_ms"]
+                            else:
+                                info = val
+                        elif kind == "T":
+                            gen += val
+                            emit(st.feed(val))
+                            if st.stopped:
+                                break
+                            if budget and st.phase == "think" and st.counts["think"] >= budget:
+                                over = True   # cancel (closing() drains the engine) and close the think ourselves
+                                break
+                        else:
+                            for k in ("n_gen", "decode_ms", "steps", "drafted", "accepted"):
+                                if k in val:
+                                    done[k] = done.get(k, 0) + val[k]
+                            done["reason"] = val["reason"]
+                if not over:
+                    break
+                dr = dict(getattr(ENGINE, "last_drained", None) or {})
+                ENGINE.last_drained = None
+                tail = dr.pop("toks", [])
+                for k, v in dr.items():   # the cancelled pass's stats
+                    done[k] = done.get(k, 0) + v
+                if tail:   # decoded before the cancel landed: more reasoning, and the engine's KV already holds it,
+                    gen += tail   # so prompt + gen matches its position exactly and only the note is prefilled
+                    emit(st.feed(tail))
+                if st.stopped or any(t in st.eos for t in tail):
+                    done["reason"] = "stop"
+                    break
+                inject = THINK_BUDGET_IDS if st.phase == "think" else []   # the tail may have closed it already
+                left = max_new - len(gen) - len(inject)
+                if left < 1:
+                    break
+                emit(st.feed(inject))   # the note shows at the end of the reasoning; </think> switches to content
+                gen += inject
+                if inject:
+                    done["think_capped"] = True
+                budget = 0
+                ctx, prefix_hints, vision_arg = prompt + gen, (), None   # the engine reuses prompt + gen from its KV
             emit(st.finish())
         except CLIENT_GONE:
             return self._client_gone(rid)
