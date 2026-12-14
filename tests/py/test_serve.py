@@ -163,6 +163,31 @@ def test_parse_malformed_tool_block(bad):
     assert serve.parse_tool_block(bad) is None
 
 
+PI_TOOLS = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {
+    "command": {"type": "string"}, "path": {"type": "string"}}}}} for n in ("read", "bash", "edit", "write")]
+
+
+def test_tool_name_case_mapped_to_request_tools():
+    tc = serve.parse_tool_block("<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>", PI_TOOLS)
+    assert tc["name"] == "bash" and json.loads(tc["arguments"]) == {"command": "ls"}
+    tc = serve.parse_tool_block('{"name": "Write", "arguments": {"path": "a"}}', PI_TOOLS)
+    assert tc["name"] == "write"
+
+
+def test_unknown_tool_name_left_alone():
+    tc = serve.parse_tool_block("<function=shell><parameter=command>ls</parameter></function>", PI_TOOLS)
+    assert tc["name"] == "shell"   # not a case variant: the client reports it, we don't guess
+    assert serve.parse_tool_block("<function=Bash><parameter=command>ls</parameter></function>")["name"] == "Bash"
+
+
+def test_bare_function_markup_recovered():
+    # seen from the model on Pi traffic: `<tool_call>=Bash> <parameter=...` with the `<function` lost
+    text = "Let me test:<tool_call>=Bash> <parameter=command> pwd; whoami </parameter> </function> </tool_call>"
+    content, calls = serve.split_tool_calls(text, PI_TOOLS)
+    assert content == "Let me test:" and calls[0]["name"] == "bash"
+    assert json.loads(calls[0]["arguments"])["command"].strip() == "pwd; whoami"
+
+
 def test_split_tool_calls_nonstreaming():
     text = 'Let me check.\n<tool_call>\n{"name": "a", "arguments": {}}\n</tool_call>\n' \
            '<tool_call>\n{"name": "b", "arguments": {"x": 1}}\n</tool_call>'

@@ -545,6 +545,28 @@ def _coerce_param(raw, typ):
         return v
 
 
+def _tool_names(tools):
+    out = []
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            out.append(fn["name"])
+    return out
+
+
+def _fix_name(name, tools):
+    """Maps a near-miss tool name onto the request's tools when that is unambiguous: the model sometimes writes
+    `Bash`/`Write` (other agents' spelling) for `bash`/`write`, which the client then rejects as an unknown tool."""
+    names = _tool_names(tools)
+    if not names or name in names:
+        return name
+    hits = [n for n in names if n.lower() == name.lower()]
+    return hits[0] if len(hits) == 1 else name
+
+
+_BARE_FN_RE = re.compile(r"^\s*=([A-Za-z_][\w.-]*)>(.*?)(?:</function>|$)", re.S)   # `<tool_call>=NAME>` (lost `<function`)
+
+
 def parse_tool_block(inner, tools=None):
     """One `<tool_call>` body -> {"name", "arguments" (JSON string)} or None if unparseable.
 
@@ -558,12 +580,13 @@ def parse_tool_block(inner, tools=None):
             obj = None
         if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"]:
             args = obj.get("arguments", obj.get("parameters", {}))
-            return {"name": obj["name"], "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}
+            return {"name": _fix_name(obj["name"], tools),
+                    "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}
         return None
-    m = _FN_RE.search(s)
+    m = _FN_RE.search(s) or _BARE_FN_RE.match(s)
     if not m or not m.group(1).strip():
         return None
-    name = m.group(1).strip()
+    name = _fix_name(m.group(1).strip(), tools)
     types = _param_types(tools, name)
     args = {pm.group(1).strip(): _coerce_param(pm.group(2), types.get(pm.group(1).strip()))
             for pm in _PARAM_RE.finditer(m.group(2))}
@@ -993,7 +1016,7 @@ class H(BaseHTTPRequestHandler):
                     fn = tc.get("function", tc)
                     args = fn.get("arguments", {})
                     emit([("tool_call", openai_tool_call(len(tool_calls), {
-                        "name": fn.get("name"), "arguments": args if isinstance(args, str) else json.dumps(args)}))])
+                        "name": _fix_name(fn.get("name"), st.tools), "arguments": args if isinstance(args, str) else json.dumps(args)}))])
             except CLIENT_GONE:
                 return self._client_gone(rid)
             except Exception as e:
