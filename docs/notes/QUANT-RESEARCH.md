@@ -464,3 +464,23 @@ It now dequantizes iq5ks/iq5k on the host before the NVFP4 conversion (and conve
 5.6K-token prefill: 2.45 s with the offload vs 2.93 s without, but 1.39 s for g5u5d5: with the 4096-group KV cache
 pack G leaves 130 MiB, so prefill chunks shrink to 128 tokens. `--profile iq5` therefore uses a 2048-group (8K-token)
 GPU cache: 512-token chunks, 224 MiB free, 1.40 s. Production runs pack G with `--profile iq5` and the offload.
+
+## Agent (Pi) tool-call regression report, 2026-12-14
+
+After production moved to pack G, one Pi session failed badly: a 19K-token think, an invented path
+(`/home/singh/...`, first appearing inside the think), then `Bash`/`Write`/`Read` tool names (Pi's are
+lowercase) and one `<tool_call>=Bash>` block with `<function` lost. Production was rolled back to g5u5d5.
+
+Checks (harnesses in refout/toolt and refout/pitest; Pi runs in bwrap with only the test dir writable):
+- 5060M offload IQ5 -> NVFP4 dequant: bit-exact vs scoria_pack's decoder (not the cause).
+- Single-request bench (21K repo context, 4 Pi tools, temp 1.0, 6000-token cap), runaways = hit the cap:
+  old 3/36; pack G 8/36; pack G no-MTP 4/12; pack G 16K GPU cache 2/12; pack G + i8g64 head 4/24.
+  One-sided Fisher old vs pack G p = 0.09 (0.05 pooling all pack G setups). Valid tool calls equal (25 vs 26/36).
+- Pi sessions (6 multi-turn tasks, 2 passes each): bad tool names 0 and leaked markup 0 on every pack;
+  thinks > 20K chars: old 2, pack G 3, pack G + i8 head 1. The old pack produced the longest think (40K chars).
+- lm_head: q6g32 has 3.7x the row error of i8g64 (median 2.3% vs 0.6%; `</think>` row at the 99th pct),
+  but swapping in the i8g64 head did not change the runaway rate and leaves 100 MiB VRAM (128-token prefill chunks).
+Conclusion: long drifting thinks are a model trait on both packs; pack G may do it somewhat more on single
+requests (not significant), not in multi-turn Pi sessions. Not MTP, not the KV cache size, not the head.
+Fix shipped for both packs (844a575): serve.py maps case-variant tool names onto the request's tools and
+recovers `<tool_call>=NAME>` markup. Production stays on g5u5d5 until a pack G re-trial.
