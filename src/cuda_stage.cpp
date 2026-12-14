@@ -101,7 +101,23 @@ struct NVFP4Mat {
     uint8_t* s = nullptr;  // [rows, K/16] ue4m3 scales
 };
 
+FP8Mat convert_f16_to_fp8(const Tensor& t) {   // e.g. hc input_mix_weight_up stored f16 (convert --hc-up f16)
+    const int N = (int)t.shape[0], K = (int)t.shape[1];
+    const uint16_t* h = (const uint16_t*)t.part("data").host;
+    std::vector<uint8_t> w((size_t)N * K);
+    std::vector<float> rs(N);
+    for (int n = 0; n < N; ++n) {
+        float am = 0.f;
+        for (int k = 0; k < K; ++k) am = std::max(am, fabsf(f16_bits_to_f32(h[(size_t)n * K + k])));
+        const float inv = am > 0.f ? 448.f / am : 1.f;
+        rs[n] = am > 0.f ? am : 1.f;
+        for (int k = 0; k < K; ++k) w[(size_t)n * K + k] = host_f2e4m3(f16_bits_to_f32(h[(size_t)n * K + k]) * inv);
+    }
+    return FP8Mat{cdupload(w.data(), w.size()), cdupload(rs.data(), rs.size()), N, K};
+}
+
 FP8Mat convert_i8g64_to_fp8(const Tensor& t) {
+    if (t.enc == "f16") return convert_f16_to_fp8(t);
     const int N = (int)t.shape[0], K = (int)t.shape[1], ng = K / 64;
     const int8_t* c = (const int8_t*)t.part("codes").host;
     const uint16_t* sc = (const uint16_t*)t.part("scales").host;
@@ -204,15 +220,66 @@ FP8Mat convert_bf16_list_to_fp8(const Pack& pack, const std::vector<std::string>
     return FP8Mat{cdupload(w.data(), w.size()), cdupload(rs.data(), rs.size()), Ntot, K};
 }
 
-// Convert routed expert tensor (q4g32 or q5g64, shape [256, N, K]) to NVFP4 (e2m1 + ue4m3/16) in parallel on CPU.
+// ik_llama.cpp IQ5_K / IQ5_KS non-linear grid (scoria_pack.IQ5NL; +2 when the extra bit is set)
+const int IQ5NL[64] = {-126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36, -30, -24, -18, -12, -6,
+                       -1, 5, 11, 17, 23, 29, 36, 43, 51, 59, 68, 77, 87, 97, 109, 121,
+                       -124, -112, -101, -90, -81, -72, -63, -55, -48, -41, -34, -28, -22, -16, -10, -4,
+                       1, 7, 13, 19, 25, 31, 38, 45, 53, 61, 70, 79, 89, 99, 111, 123};
+
+// 16 weights [16*g16, 16*g16 + 16) of one row of an iq5ks / iq5k expert tensor (layout: docs/FORMAT.md)
+struct IQ5Parts {
+    const uint8_t *codes = nullptr, *hbits = nullptr, *hdr = nullptr;
+    const float* rd = nullptr;   // iq5ks only
+    bool ks = false;
+};
+IQ5Parts iq5_parts(const Tensor& t) {
+    IQ5Parts p;
+    p.ks = t.enc == "iq5ks";
+    p.codes = t.part("codes").host;
+    p.hbits = t.part("hbits").host;
+    p.hdr = t.part("hdr").host;
+    if (p.ks) p.rd = (const float*)t.part("rd").host;
+    return p;
+}
+void deq_iq5_16(const IQ5Parts& t, size_t row, int K, int g16, float* out) {
+    const uint8_t* cp = t.codes + row * (K / 2);
+    const uint8_t* hp = t.hbits + row * (K / 8);
+    float dl;
+    int ex;
+    if (t.ks) {   // per 32-weight chunk: scale byte b, dl = rd * ((b & 254) - 127), extra = b & 1
+        const uint8_t b = t.hdr[row * (K / 32) + g16 / 2];
+        const float rd = t.rd[row];
+        dl = rd * (float)((int)(b & 254) - 127);
+        ex = b & 1;
+    } else {    // per 256-weight block: f16 d, u16 extra, 6-bit scales per 16 (hi 2 bits in bytes 4-7, lo 4 in 8-15)
+        const uint8_t* h = t.hdr + (row * (K / 256) + g16 / 16) * 16;
+        const int s = g16 % 16;
+        uint16_t db, extra;
+        std::memcpy(&db, h, 2);
+        std::memcpy(&extra, h + 2, 2);
+        const int sl = (h[8 + (s >> 1)] >> (4 * (s & 1))) & 15, shi = (h[4 + (s >> 2)] >> (2 * (s & 3))) & 3;
+        dl = f16_bits_to_f32(db) * (float)((sl | (shi << 4)) - 32);
+        ex = (extra >> s) & 1;
+    }
+    for (int j = 0; j < 16; ++j) {
+        const int i = 16 * g16 + j;
+        const int u = ((cp[i >> 1] >> (4 * (i & 1))) & 15) | (((hp[i >> 3] >> (i & 7)) & 1) << 4);
+        out[j] = dl * (float)IQ5NL[u + 32 * ex];
+    }
+}
+
+// Convert routed expert tensor (q4g32, q5g64, iq5ks or iq5k, shape [256, N, K]) to NVFP4 (e2m1 + ue4m3/16) in
+// parallel on CPU.
 NVFP4Mat convert_expert_to_nvfp4(const Tensor& t, size_t row_off, int rows_per_exp, int stride_rows) {
     const int K = (int)t.shape.back();
     const bool is_q5 = (t.enc == "q5g64");
-    if (t.enc != "q4g32" && t.enc != "q5g64")
+    const bool is_iq = (t.enc == "iq5ks" || t.enc == "iq5k");
+    if (t.enc != "q4g32" && t.enc != "q5g64" && !is_iq)
         throw std::runtime_error("CudaStage NVFP4: unsupported expert enc " + t.enc);
+    const IQ5Parts iqp = is_iq ? iq5_parts(t) : IQ5Parts{};
     const uint8_t* codes = t.part("codes").host;
     const uint8_t* hbits = is_q5 ? t.part("hbits").host : nullptr;
-    const uint16_t* scales = (const uint16_t*)t.part("scales").host;
+    const uint16_t* scales = is_iq ? nullptr : (const uint16_t*)t.part("scales").host;
 
     const size_t tot_rows = (size_t)256 * rows_per_exp;
     std::vector<uint8_t> out_w(tot_rows * (K / 2));
@@ -230,13 +297,15 @@ NVFP4Mat convert_expert_to_nvfp4(const Tensor& t, size_t row_off, int rows_per_e
                     const size_t dst_row = (size_t)e * rows_per_exp + r;
                     const uint8_t* cp = codes + src_row * (K / 2);
                     const uint8_t* hp = is_q5 ? (hbits + src_row * (K / 8)) : nullptr;
-                    const uint16_t* sp = scales + src_row * (K / (is_q5 ? 64 : 32));
+                    const uint16_t* sp = is_iq ? nullptr : scales + src_row * (K / (is_q5 ? 64 : 32));
                     uint8_t* dw = out_w.data() + dst_row * (K / 2);
                     uint8_t* ds = out_s.data() + dst_row * (K / 16);
                     for (int g16 = 0; g16 < K / 16; ++g16) {
-                        const float sc = f16_bits_to_f32(sp[is_q5 ? (g16 >> 2) : (g16 >> 1)]);
                         float am = 0.f;
-                        if (!is_q5) {
+                        if (is_iq) {
+                            deq_iq5_16(iqp, src_row, K, g16, buf);
+                            for (int j = 0; j < 16; ++j) am = std::max(am, fabsf(buf[j]));
+                        } else if (const float sc = f16_bits_to_f32(sp[is_q5 ? (g16 >> 2) : (g16 >> 1)]); !is_q5) {
                             for (int j = 0; j < 8; ++j) {
                                 uint8_t b = cp[g16 * 8 + j];
                                 buf[2 * j]     = ((int)(b & 15) - 8) * sc;

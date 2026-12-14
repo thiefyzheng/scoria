@@ -219,7 +219,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
       </table>
     </div>
     <p class="note"><strong>The name, piece by piece:</strong> <code>iqks3</code> = experts in <strong>IQ5_KS</strong> for all <strong>3</strong> projections (gate, up, down) as the base; <code>dk20</code> = <strong>d</strong>own upgraded to IQ5_<strong>K</strong> (5.5 bpw) in the first <strong>20</strong> layers; <code>hcu10</code> = the <strong>h</strong>yper-<strong>c</strong>onnection <code>input_mix_weight_<strong>u</strong>p</code> tensors kept in f16 in the first <strong>10</strong> layers; <code>h6</code> = lm_<strong>h</strong>ead in 6-bit <code>q6g32</code>; <code>mq4</code> = the <strong>M</strong>TP draft layer's experts in <strong>Q4</strong>_K (they only draft, so 4 bits frees 75 MiB of VRAM); <code>i8g64</code> = everything else int8, as in the other packs.</p>
-    <p class="note">Code KLD is 13% lower than UD-Q4_K_XL and 17% lower than <code>g5u5d5</code>; wiki KLD 9% and 22% lower (paired per-chunk comparison). Plain decode and MTP verify time match <code>g5u5d5</code> (same card, stock VRAM clock); it runs <code>--profile q5-stream --kv 8 --kv-cache-g 4096</code> at 262K. Full recipe, converter command and imatrix: <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">model card</a>. The research behind it (GPTQ, Hadamard rotation, calibration, IQK and trellis types, per-layer sweeps): <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/notes/QUANT-RESEARCH.md">QUANT-RESEARCH.md</a>.</p>
+    <p class="note">Code KLD is 13% lower than UD-Q4_K_XL and 17% lower than <code>g5u5d5</code>; wiki KLD 9% and 22% lower (paired per-chunk comparison). Plain decode and MTP verify time match <code>g5u5d5</code> (same card, stock VRAM clock); it runs <code>--profile iq5</code> at 262K. Full recipe, converter command and imatrix: <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">model card</a>. The research behind it (GPTQ, Hadamard rotation, calibration, IQK and trellis types, per-layer sweeps): <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/notes/QUANT-RESEARCH.md">QUANT-RESEARCH.md</a>.</p>
 
     <h2 id="setup">Setup (Linux + ROCm)</h2>
     <p class="note">One-liner (<a href="https://scoria.wzh.ng/install.sh">inspect script</a> &mdash; zero <code>sudo</code>, builds cleanly in <code>./scoria</code>, prompts before downloading):</p>
@@ -282,7 +282,7 @@ function update() {
     why = "no-iGPU desktop: keeps full FP16 KV in host RAM with 2048-group GPU cache (~21.5 GiB total VRAM, zero KV-quant loss).";
   } else {
     pack = "qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria"; prof = "iq5";
-    why = "default: 5.31 bpw IQ5_KS/IQ5_K experts + 262K INT8 Host-RAM KV streaming (4096-group GPU cache).";
+    why = "default: 5.31 bpw IQ5_KS/IQ5_K experts + 262K INT8 Host-RAM KV streaming (2048-group GPU cache).";
   }
   document.getElementById("why").textContent = "-> " + prof + " (" + pack + "): " + why;
   document.getElementById("c2").textContent =

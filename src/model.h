@@ -34,7 +34,8 @@ struct ModelOptions {
 // Apply a named quality/VRAM profile to ModelOptions. Returns false if the profile name is unknown.
 // Profiles set defaults only for fields not explicitly overridden by the caller:
 //   "iq5"       : default. IQ5_KS/IQ5_K experts (5.31 bpw, pack ...-iqks3-dk20-hcu10-h6-mq4-i8g64) + INT8 KV streaming
-//                 + 4096-group (16K) GPU cache; default 256K ctx
+//                 + 2048-group (8K) GPU cache (4096 leaves room for only 128-token prefill chunks: 5.6K-token prefill
+//                 2.45 s vs 1.40 s); default 256K ctx
 //   "q5-stream" : (deprecated pack) all-q5g64 (5.25 bpw) + FP16 KV streaming (<=512K, int8 above) + 8192-group (32K) GPU cache; default 256K ctx
 //   "q5k-max"   : Q5_K experts (5.50 bpw) + INT8 KV streaming + 4096-group (16K) GPU cache; default 256K ctx
 inline bool apply_profile(const std::string& name, ModelOptions& opt,
@@ -43,7 +44,7 @@ inline bool apply_profile(const std::string& name, ModelOptions& opt,
         if (!ctx_set) opt.max_ctx = 262144;
         opt.kv_stream = 1;
         if (!kv_set) opt.kv_bits = 8;
-        if (!cache_g_set) opt.kv_cache_g = 4096;
+        if (!cache_g_set) opt.kv_cache_g = 2048;
         return true;
     }
     if (name == "q5-stream") {

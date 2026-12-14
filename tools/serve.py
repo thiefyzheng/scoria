@@ -28,7 +28,7 @@ def build_parser():
     ap.add_argument("--port", type=int, default=8090, help="HTTP listen port")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     ap.add_argument("--profile", default=None, choices=["iq5", "q5-stream", "q5k-max", "desktop", "ram32"],
-                    help="VRAM/quality preset: iq5 (default pack: 5.31 bpw IQ5_KS/IQ5_K + INT8 KV stream, 4096-group "
+                    help="VRAM/quality preset: iq5 (default pack: 5.31 bpw IQ5_KS/IQ5_K + INT8 KV stream, 2048-group "
                          "cache), q5-stream (5.25 bpw q5g64 + FP16 KV stream, 8192-group cache), "
                          "q5k-max (5.5 bpw Q5_K + INT8 KV stream, 4096-group cache), "
                          "desktop (no-iGPU single-XTX: FP16 KV stream + 2048-group cache, -510 MiB VRAM), or "

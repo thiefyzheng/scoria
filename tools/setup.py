@@ -211,7 +211,7 @@ def recommend(hw):
         "profile": "iq5",
         "reason": (
             "Sufficient host RAM and free VRAM for the default 5.31 bpw IQ5_KS/IQ5_K pack "
-            "with 262K INT8 KV streaming (4096-group GPU cache)."
+            "with 262K INT8 KV streaming (2048-group GPU cache)."
         ),
     }
 
