@@ -93,6 +93,7 @@ struct Model::LayerW {
     Mat q, k, v, o, idx, qkvi;
     qsa::Params qp;
     qsa::Cache qc;
+    void *hK = nullptr, *hV = nullptr, *hKs = nullptr, *hVs = nullptr;   // host addresses of qc.H_* (KV streaming)
     // moe
     const uint16_t *router, *sgate;
     const uint8_t *gu_c, *dn_c;     // legacy merged q4 pointers (SCORIA_MOE_OLD path only)
@@ -283,11 +284,12 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
                 w->qc.tag = dalloc<int>(kv_cache_g_);
                 HIPCHECK(hipMemset(w->qc.tag, -1, (size_t)kv_cache_g_ * 4));
                 w->qc.cache_mask = kv_cache_g_ - 1;
-                auto halloc_mapped = [](auto*& dev_ptr, size_t count) {
+                auto halloc_mapped = [](auto*& dev_ptr, size_t count, void*& host) {
                     void* h = nullptr;
                     HIPCHECK(hipHostMalloc(&h, count * sizeof(*dev_ptr), hipHostMallocMapped));
                     std::memset(h, 0, count * sizeof(*dev_ptr));
                     HIPCHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_ptr), h, 0));
+                    host = h;   // prefill staging copies from here (SDMA), not through the mapped device pointer
                 };
                 if (kv8_) {
                     w->qc.K = w->qc.V = nullptr;
@@ -295,15 +297,15 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
                     w->qc.V8 = dalloc<int8_t>((size_t)CT * qsa::NKV * qsa::HD);
                     w->qc.Ks = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
                     w->qc.Vs = dalloc<__half>((size_t)CT * qsa::NKV * qsa::KVNG);
-                    halloc_mapped(w->qc.H_K8, (size_t)T * qsa::NKV * qsa::HD);
-                    halloc_mapped(w->qc.H_V8, (size_t)T * qsa::NKV * qsa::HD);
-                    halloc_mapped(w->qc.H_Ks, (size_t)T * qsa::NKV * qsa::KVNG);
-                    halloc_mapped(w->qc.H_Vs, (size_t)T * qsa::NKV * qsa::KVNG);
+                    halloc_mapped(w->qc.H_K8, (size_t)T * qsa::NKV * qsa::HD, w->hK);
+                    halloc_mapped(w->qc.H_V8, (size_t)T * qsa::NKV * qsa::HD, w->hV);
+                    halloc_mapped(w->qc.H_Ks, (size_t)T * qsa::NKV * qsa::KVNG, w->hKs);
+                    halloc_mapped(w->qc.H_Vs, (size_t)T * qsa::NKV * qsa::KVNG, w->hVs);
                 } else {
                     w->qc.K = dalloc<__half>((size_t)CT * qsa::NKV * qsa::HD);
                     w->qc.V = dalloc<__half>((size_t)CT * qsa::NKV * qsa::HD);
-                    halloc_mapped(w->qc.H_K, (size_t)T * qsa::NKV * qsa::HD);
-                    halloc_mapped(w->qc.H_V, (size_t)T * qsa::NKV * qsa::HD);
+                    halloc_mapped(w->qc.H_K, (size_t)T * qsa::NKV * qsa::HD, w->hK);
+                    halloc_mapped(w->qc.H_V, (size_t)T * qsa::NKV * qsa::HD, w->hV);
                 }
             } else if (kv8_) {
                 w->qc.K = w->qc.V = nullptr;
@@ -1843,6 +1845,9 @@ struct Model::PrefillBuf {
     int *pos_pin;
     int *pos3 = nullptr, *pos3_pin = nullptr;
     uint16_t* pipe_d = nullptr;
+    // KV streaming: VRAM copy of one QSA layer's whole K/V (rows [0, pos)), so long-context prefill attention reads
+    // VRAM instead of mapped host RAM (null when it did not fit or SCORIA_PF_STAGE=0)
+    void *stK = nullptr, *stV = nullptr, *stKs = nullptr, *stVs = nullptr;
     uint16_t* pipe_h[2] = {nullptr, nullptr};
     int pipe_seq = 0;
     hipEvent_t ev_io = nullptr;
@@ -1923,6 +1928,22 @@ void Model::alloc_prefill() {
         HIPCHECK(hipHostMalloc(&p->pipe_h[1], (size_t)cap * hc::HD * 2));
     }
     HIPCHECK(hipEventCreateWithFlags(&p->ev_io, hipEventDisableTiming));
+    if (kv_stream_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0)) {
+        const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
+        const size_t kv_b = rows * qsa::HD * eb, sc_b = kv8_ ? rows * qsa::KVNG * 2 : 0;
+        size_t vf = 0, vt = 0;
+        HIPCHECK(hipMemGetInfo(&vf, &vt));
+        if (2 * (kv_b + sc_b) + reserve <= vf) {
+            HIPCHECK(hipMalloc(&p->stK, kv_b));
+            HIPCHECK(hipMalloc(&p->stV, kv_b));
+            if (sc_b) { HIPCHECK(hipMalloc(&p->stKs, sc_b)); HIPCHECK(hipMalloc(&p->stVs, sc_b)); }
+            if (getenv("SCORIA_VERBOSE"))
+                fprintf(stderr, "prefill KV staging: %.0f MiB VRAM\n", 2.0 * (kv_b + sc_b) / 1048576.0);
+        } else {
+            fprintf(stderr, "prefill KV staging off: needs %.0f MiB, %.0f MiB VRAM free (long-context prefill reads "
+                            "host RAM directly)\n", 2.0 * (kv_b + sc_b) / 1048576.0, vf / 1048576.0);
+        }
+    }
     pf_ = p;
 }
 
@@ -2131,8 +2152,31 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             }
             mark("pf qsa select");
 
-            if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
-            else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, w->qc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
+            // Long context in streaming mode: tokens outside the GPU hot-group cache are read from mapped host RAM,
+            // once per (query token, selected token): ~20 MiB over PCIe per prompt token at 100K+. When that is more
+            // than the layer's whole K/V, copy the K/V (rows [0, pos0 + n), incl. this chunk's, written by prep_all
+            // above) to VRAM with one SDMA copy and point the attention's host pointers at the copy.
+            qsa::Cache aqc = w->qc;
+            {
+                const int tot = pos0 + n;
+                if (kv_stream_ && p->stK && tot > kv_cache_g_ * qsa::GS &&
+                    (int64_t)n * std::min(tot, qsa::BUDGET_G * qsa::GS) > (int64_t)tot) {
+                    const size_t rows = (size_t)tot * qsa::NKV, eb = kv8_ ? 1 : 2;
+                    HIPCHECK(hipMemcpyAsync(p->stK, w->hK, rows * qsa::HD * eb, hipMemcpyHostToDevice, st_));
+                    HIPCHECK(hipMemcpyAsync(p->stV, w->hV, rows * qsa::HD * eb, hipMemcpyHostToDevice, st_));
+                    if (kv8_) {
+                        HIPCHECK(hipMemcpyAsync(p->stKs, w->hKs, rows * qsa::KVNG * 2, hipMemcpyHostToDevice, st_));
+                        HIPCHECK(hipMemcpyAsync(p->stVs, w->hVs, rows * qsa::KVNG * 2, hipMemcpyHostToDevice, st_));
+                        aqc.H_K8 = (int8_t*)p->stK; aqc.H_V8 = (int8_t*)p->stV;
+                        aqc.H_Ks = (__half*)p->stKs; aqc.H_Vs = (__half*)p->stVs;
+                    } else {
+                        aqc.H_K = (__half*)p->stK; aqc.H_V = (__half*)p->stV;
+                    }
+                    mark("pf qsa stage");
+                }
+            }
+            if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
+            else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
             mark("pf qsa attn");
 
             gemm_pf(w->o, att, qsa::NH * qsa::HD, p->blk, hc::NE, n);
