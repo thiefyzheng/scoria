@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Time decode speed against a running llama-server (handles speculative decoding).
 
-usage: specbench.py [--url http://127.0.0.1:8080] [--n 512] [--reps 2]
+usage: specbench.py [--url http://127.0.0.1:8080] [--n 512] [--reps 2] [--prompts FILE]
+--prompts: one prompt per line instead of the three built in; prints totals (tokens / decode time) at the end.
 Prints per-prompt decode tok/s (from server timings) and draft acceptance.
 """
 import argparse, json, statistics, urllib.request
@@ -38,16 +39,26 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--n", type=int, default=512)
     ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--prompts", default=None, help="file with one prompt per line")
     a = ap.parse_args()
+    prompts = PROMPTS
+    if a.prompts:
+        prompts = {f"p{i:02d}": l.strip() for i, l in enumerate(open(a.prompts)) if l.strip()}
     run(a.url, "Say hi.", 16)  # warmup
     allv = []
-    for name, p in PROMPTS.items():
+    tot_n = tot_s = 0.0
+    for name, p in prompts.items():
         res = [run(a.url, p, a.n) for _ in range(a.reps)]
+        for r in res:
+            if r[0]:
+                tot_n += r[1]; tot_s += r[1] / r[0]
         tps = statistics.median(r[0] for r in res)
         allv.append(tps)
         acc = res[-1][2]
         print(f"{name:6s} {tps:8.1f} tok/s  n={res[-1][1]}  accept={'-' if acc is None else f'{acc:.2f}'}")
     print(f"mean   {statistics.mean(allv):8.1f} tok/s")
+    if tot_s:
+        print(f"total  {tot_n / tot_s:8.1f} tok/s  ({int(tot_n)} tokens)")
 
 
 if __name__ == "__main__":

@@ -68,6 +68,10 @@ set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)
 target_compile_options(test_hc PRIVATE -munsafe-fp-atomics)
 target_link_libraries(test_hc PRIVATE scoria_core)
 
+add_executable(test_hc_f16 tests/test_hc_f16.cpp)
+set_source_files_properties(tests/test_hc_f16.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_hc_f16 PRIVATE scoria_core)
+
 add_executable(test_gemm_pf tests/test_gemm_pf.cpp)
 set_source_files_properties(tests/test_gemm_pf.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_gemm_pf PRIVATE hip::host)
@@ -104,6 +108,16 @@ target_link_libraries(graph_overhead PRIVATE hip::host)
 add_executable(moe_cold bench/moe_cold.cpp)
 set_source_files_properties(bench/moe_cold.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(moe_cold PRIVATE scoria_core)
+
+add_executable(moe2_cold bench/moe2_cold.cpp)
+set_source_files_properties(bench/moe2_cold.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(moe2_cold PRIVATE scoria_core)
+add_executable(moe2_cold_pair bench/moe2_cold.cpp)   # the IQ5 pair-table variant, for A/B
+target_compile_definitions(moe2_cold_pair PRIVATE SCORIA_IQ5_T16=0)
+target_link_libraries(moe2_cold_pair PRIVATE scoria_core)
+add_executable(moe2_cold_t16 bench/moe2_cold.cpp)   # the IQ5 64-entry table for gate/up only, for A/B
+target_compile_definitions(moe2_cold_t16 PRIVATE SCORIA_IQ5_T16=1)
+target_link_libraries(moe2_cold_t16 PRIVATE scoria_core)
 
 add_executable(dense_cold bench/dense_cold.cpp)
 set_source_files_properties(bench/dense_cold.cpp PROPERTIES LANGUAGE HIP)

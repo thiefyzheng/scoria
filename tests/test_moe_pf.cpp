@@ -21,6 +21,7 @@ struct HostEW {
     int fmt, E, N, K;
     std::vector<uint8_t> c, hb, hd;
     std::vector<__half> s, d;
+    std::vector<float> rd;
     std::vector<float> ref;  // [E * N * K] exact dequantized f32 weights
 };
 
@@ -98,6 +99,41 @@ static HostEW make_ew(int fmt, int E, int N, int K, uint32_t seed) {
                     }
                 }
             }
+    } else if (fmt == moe2::FI5S || fmt == moe2::FI5K) {
+        static const int g5[32] = {-126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36, -30, -24, -18, -12, -6,
+                                   -1, 5, 11, 17, 23, 29, 36, 43, 51, 59, 68, 77, 87, 97, 109, 121};
+        w.hb.resize(rows * (K / 8));
+        for (auto& b : w.hb) b = (uint8_t)byte_dist(rng);
+        if (fmt == moe2::FI5S) {
+            w.hd.resize(rows * (K / 32));
+            w.rd.resize(rows);
+            for (auto& b : w.hd) b = (uint8_t)byte_dist(rng);
+            for (auto& x : w.rd) x = sc_dist(rng) * 4e-4f;
+        } else {
+            w.hd.resize(rows * (K / 256) * 16);
+            for (auto& b : w.hd) b = (uint8_t)byte_dist(rng);
+            for (size_t i = 0; i < rows * (K / 256); ++i) {
+                const __half d = __float2half(sc_dist(rng) * 2e-3f);
+                std::memcpy(&w.hd[i * 16], &d, 2);
+            }
+        }
+        for (size_t r = 0; r < rows; ++r)
+            for (int i = 0; i < K; ++i) {
+                const int u = ((w.c[r * (K / 2) + i / 2] >> (4 * (i & 1))) & 15) | ((w.hb[r * (K / 8) + i / 8] >> (i & 7)) & 1) << 4;
+                float a; int e;
+                if (fmt == moe2::FI5S) {
+                    const int b = w.hd[r * (K / 32) + i / 32];
+                    a = w.rd[r] * (float)((b & 254) - 127); e = b & 1;
+                } else {
+                    const uint8_t* h = &w.hd[(r * (K / 256) + i / 256) * 16];
+                    const int sb = (i % 256) / 16;
+                    __half dh; std::memcpy(&dh, h, 2);
+                    const int extra = h[2] | h[3] << 8;
+                    const int sc = ((h[8 + sb / 2] >> (4 * (sb & 1))) & 15) | ((h[4 + sb / 4] >> (2 * (sb & 3))) & 3) << 4;
+                    a = __half2float(dh) * (float)(sc - 32); e = (extra >> sb) & 1;
+                }
+                w.ref[r * K + i] = a * (float)(g5[u] + 2 * e);
+            }
     } else { // FK6
         w.hb.resize(rows * (K / 4));
         w.hd.resize(rows * (K / 256) * 16);
@@ -138,12 +174,116 @@ static moe2::EW upload_ew(const HostEW& h) {
     if (!h.hb.empty()) { w.hb = dalloc<uint8_t>(h.hb.size()); HC(hipMemcpy((void*)w.hb, h.hb.data(), h.hb.size(), hipMemcpyHostToDevice)); }
     if (!h.hd.empty()) { w.hd = dalloc<uint8_t>(h.hd.size()); HC(hipMemcpy((void*)w.hd, h.hd.data(), h.hd.size(), hipMemcpyHostToDevice)); }
     if (!h.d.empty())  { w.d  = dalloc<__half>(h.d.size());   HC(hipMemcpy((void*)w.d,  h.d.data(),  h.d.size() * 2, hipMemcpyHostToDevice)); }
+    if (!h.rd.empty()) { w.rd = dalloc<float>(h.rd.size());   HC(hipMemcpy((void*)w.rd, h.rd.data(), h.rd.size() * 4, hipMemcpyHostToDevice)); }
     return w;
 }
 static void free_ew(const moe2::EW& w) {
     if (w.c) HC(hipFree((void*)w.c)); if (w.s) HC(hipFree((void*)w.s));
     if (w.hb) HC(hipFree((void*)w.hb)); if (w.hd) HC(hipFree((void*)w.hd));
-    if (w.d) HC(hipFree((void*)w.d));
+    if (w.d) HC(hipFree((void*)w.d)); if (w.rd) HC(hipFree((void*)w.rd));
+}
+
+// Decode kernels (moe2::gateup + moe2::down, and the M-token gateup_m + down_m) on the same synthetic weights,
+// shared expert zeroed, vs the f64 reference.
+template <int FG, int FU, int FD>
+static void test_decode(const char* name) {
+    constexpr int E = 8, M = 2;
+    HostEW hg = make_ew(FG, E, moe::F, moe::H, 1001 + FG);
+    HostEW hu = make_ew(FU, E, moe::F, moe::H, 2002 + FU);
+    HostEW hd = make_ew(FD, E, moe::H, moe::F, 3003 + FD);
+    moe2::EW dg = upload_ew(hg), du = upload_ew(hu), dd = upload_ew(hd);
+    std::mt19937 rng(7 + FG);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::vector<float> hX((size_t)M * moe::H), hW(M * 8);
+    std::vector<int> hIds(M * 8);
+    for (auto& v : hX) v = (float)(_Float16)xdist(rng);
+    for (int m = 0; m < M; ++m)
+        for (int s = 0; s < 8; ++s) { hIds[m * 8 + s] = (s + 3 * m) % E; hW[m * 8 + s] = 0.05f + 0.03f * s; }
+    std::vector<double> ref((size_t)M * moe::H, 0.0);
+    for (int m = 0; m < M; ++m)
+        for (int s = 0; s < 8; ++s) {
+            const int e = hIds[m * 8 + s];
+            std::vector<double> eh(moe::F);
+            for (int f = 0; f < moe::F; ++f) {
+                double g = 0, u = 0;
+                for (int k = 0; k < moe::H; ++k) {
+                    g += (double)hg.ref[((size_t)e * moe::F + f) * moe::H + k] * hX[(size_t)m * moe::H + k];
+                    u += (double)hu.ref[((size_t)e * moe::F + f) * moe::H + k] * hX[(size_t)m * moe::H + k];
+                }
+                eh[f] = (g / (1.0 + exp(-g))) * u;
+            }
+            for (int c = 0; c < moe::H; ++c) {
+                double a = 0;
+                for (int f = 0; f < moe::F; ++f) a += (double)hd.ref[((size_t)e * moe::H + c) * moe::F + f] * eh[f];
+                ref[(size_t)m * moe::H + c] += a * hW[m * 8 + s];
+            }
+        }
+    float *dX = dalloc<float>((size_t)M * moe::H), *dW = dalloc<float>(M * 8), *dOut = dalloc<float>((size_t)M * moe::H);
+    float *dSgu = dalloc<float>((size_t)M * 2 * moe::F), *dSg = dalloc<float>(M);
+    int* dIds = dalloc<int>(M * 8);
+    int8_t* dShc = dalloc<int8_t>((size_t)moe::H * moe::F);
+    __half *dShs = dalloc<__half>((size_t)moe::H * (moe::F / 64)), *dEh = dalloc<__half>((size_t)M * 8 * moe::F);
+    HC(hipMemset(dShc, 0, (size_t)moe::H * moe::F)); HC(hipMemset(dShs, 0, (size_t)moe::H * (moe::F / 64) * 2));
+    HC(hipMemset(dSgu, 0, (size_t)M * 2 * moe::F * 4)); HC(hipMemset(dSg, 0, M * 4));
+    HC(hipMemcpy(dX, hX.data(), hX.size() * 4, hipMemcpyHostToDevice));
+    HC(hipMemcpy(dW, hW.data(), hW.size() * 4, hipMemcpyHostToDevice));
+    HC(hipMemcpy(dIds, hIds.data(), hIds.size() * 4, hipMemcpyHostToDevice));
+    std::vector<float> hOut((size_t)M * moe::H);
+    auto check = [&](const char* what, int nt) {
+        HC(hipDeviceSynchronize());
+        HC(hipMemcpy(hOut.data(), dOut, hOut.size() * 4, hipMemcpyDeviceToHost));
+        double num = 0, den = 0;
+        for (size_t i = 0; i < (size_t)nt * moe::H; ++i) { const double d = hOut[i] - ref[i]; num += d * d; den += ref[i] * ref[i]; }
+        const double rel = sqrt(num / (den + 1e-18));
+        printf("moe2 %-8s %-18s: rel_err=%.2e %s\n", what, name, rel, rel < 5e-3 ? "PASS" : "FAIL");
+        if (rel >= 5e-3) exit(1);
+    };
+    // one token
+    moe2::gateup<moe2::GU_RPW, FU, FG><<<moe2::GU_BLOCKS, 128>>>(dg, du, dIds, dX, dEh, dShc, dShs, dSgu);
+    moe2::down<1, 8, FD><<<moe::H / 8, 256>>>(dd, dIds, dW, dEh, dShc, dShs, dSgu, dSg, dOut);
+    check("1-token", 1);
+    // M tokens
+    HC(hipMemset(dOut, 0, hOut.size() * 4));
+    moe2::gateup_m<M, FU, 1, true, 4, FG><<<8 * M * (moe::F / 4), 128>>>(dg, du, dIds, dX, moe::H, dEh, dShc, dShs, dSgu, 2 * moe::F);
+    moe2::down_m<M, FD><<<moe::H / 8, 256>>>(dd, dIds, dW, dEh, dShc, dShs, dSgu, 2 * moe::F, dSg, dOut, moe::H);
+    check("M-token", M);
+    {   // gateup_m with the shared expert inside (no split): 2 waves per block must match 4 bit for bit (eh and sgu)
+        std::vector<int8_t> sc((size_t)2 * moe::F * moe::H);
+        std::vector<__half> ss((size_t)2 * moe::F * (moe::H / 64));
+        std::mt19937 r2(7);
+        for (auto& v : sc) v = (int8_t)((int)(r2() % 255) - 127);
+        for (auto& v : ss) v = __float2half(1e-3f * (1 + r2() % 8));
+        int8_t* gShc = dalloc<int8_t>(sc.size());
+        __half* gShs = dalloc<__half>(ss.size());
+        HC(hipMemcpy(gShc, sc.data(), sc.size(), hipMemcpyHostToDevice));
+        HC(hipMemcpy(gShs, ss.data(), ss.size() * 2, hipMemcpyHostToDevice));
+        auto run = [&](auto WC) {
+            constexpr int W = decltype(WC)::value;
+            HC(hipMemset(dSgu, 0, (size_t)M * 2 * moe::F * 4));
+            moe2::gateup_m<M, FU, 1, false, W, FG><<<8 * M * (moe::F / W) + moe2::GUM_SH_BLOCKS<W>, 32 * W>>>(
+                dg, du, dIds, dX, moe::H, dEh, gShc, gShs, dSgu, 2 * moe::F);
+            HC(hipDeviceSynchronize());
+            std::vector<uint16_t> eh((size_t)M * 8 * moe::F);
+            std::vector<float> sg((size_t)M * 2 * moe::F);
+            HC(hipMemcpy(eh.data(), dEh, eh.size() * 2, hipMemcpyDeviceToHost));
+            HC(hipMemcpy(sg.data(), dSgu, sg.size() * 4, hipMemcpyDeviceToHost));
+            return std::make_pair(eh, sg);
+        };
+        const auto a4 = run(std::integral_constant<int, 4>{}), a2 = run(std::integral_constant<int, 2>{});
+        double nz = 0;
+        for (float v : a4.second) nz += v != 0.f;
+        const bool same = a4.first == a2.first && a4.second == a2.second && nz > a4.second.size() / 2;
+        size_t deh = 0, dsg = 0;
+        for (size_t i = 0; i < a4.first.size(); ++i) deh += a4.first[i] != a2.first[i];
+        for (size_t i = 0; i < a4.second.size(); ++i) dsg += a4.second[i] != a2.second[i];
+        printf("moe2 %-8s %-18s: 2 vs 4 waves (shared expert in): %s (eh diff %zu, sgu diff %zu, sgu nonzero %.0f/%zu)\n",
+               "M-token", name, same ? "PASS" : "FAIL", deh, dsg, nz, a4.second.size());
+        if (!same) exit(1);
+        HC(hipFree(gShc)); HC(hipFree(gShs));
+    }
+    free_ew(dg); free_ew(du); free_ew(dd);
+    HC(hipFree(dX)); HC(hipFree(dW)); HC(hipFree(dOut)); HC(hipFree(dSgu)); HC(hipFree(dSg)); HC(hipFree(dIds));
+    HC(hipFree(dShc)); HC(hipFree(dShs)); HC(hipFree(dEh));
 }
 
 template <int FG, int FU, int FD>
@@ -289,9 +429,19 @@ int main() {
     test_format<moe2::FK4, moe2::FK4, moe2::FK4>("Q4_K");
     test_format<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K");
     test_format<moe2::FK6, moe2::FK6, moe2::FK6>("Q6_K");
+    test_format<moe2::FI5S, moe2::FI5S, moe2::FI5S>("IQ5_KS");
+    test_format<moe2::FI5K, moe2::FI5K, moe2::FI5K>("IQ5_K");
+    test_format<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5_KS/IQ5_K dn");
+    test_decode<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K");
+    test_decode<moe2::FQ5, moe2::FQ5, moe2::FQ5>("q5g64");
+    test_decode<moe2::FI5S, moe2::FI5S, moe2::FI5S>("IQ5_KS");
+    test_decode<moe2::FI5K, moe2::FI5K, moe2::FI5K>("IQ5_K");
+    test_decode<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5_KS/IQ5_K dn");
     bench_moe<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 32, 128);
     bench_moe<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5", 32, 128);
     bench_moe<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K",   32, 128);
+    bench_moe<moe2::FI5S, moe2::FI5S, moe2::FI5S>("IQ5_KS", 32, 128);
+    bench_moe<moe2::FI5K, moe2::FI5K, moe2::FI5K>("IQ5_K", 32, 128);
     bench_moe<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 32, 512);
     return 0;
 }

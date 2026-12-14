@@ -68,7 +68,7 @@ class LazyNgram(nn.Module):
         for r in flat.tolist():
             s, o = divmod(r, self.rows_per_shard)
             out.append(self.ck.rows(f"{self.prefix}shard_{s}.weight", [o])[0])
-        return torch.stack(out).float().reshape(*ids.shape, -1)
+        return torch.stack(out).float().reshape(*ids.shape, -1).to(self.weight.device)
 
 
 def load_module(mod, ck, prefix, skip=()):

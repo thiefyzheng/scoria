@@ -110,6 +110,24 @@ Model::Mat Model::mat(const std::string& name) const {
     if (t.enc != "i8g64") throw std::runtime_error(name + ": expected i8g64, got " + t.enc);
     return Mat{(const int8_t*)t.part("codes").dev, (const __half*)t.part("scales").dev, (int)t.shape[0], (int)t.shape[1]};
 }
+// hc down weights stored f16 [rows <= 272][8192] (host part) -> device f16 [8192][272], zero-padded (see hc.h)
+_Float16* Model::hc_f16_t(const Tensor& t) const {
+    const int n = (int)t.shape[0], k = (int)t.shape[1];
+    if (k != hc::HD || n > hc::NOP) throw std::runtime_error(t.name + ": unexpected shape for an f16 hc down tensor");
+    const _Float16* src = (const _Float16*)t.part("data").host;
+    std::vector<_Float16> out((size_t)hc::HD * hc::NOP, (_Float16)0.f);
+    for (int r = 0; r < n; ++r)
+        for (int c = 0; c < k; ++c) out[(size_t)c * hc::NOP + r] = src[(size_t)r * k + c];
+    _Float16* d = dalloc<_Float16>(out.size());
+    HIPCHECK(hipMemcpy(d, out.data(), out.size() * 2, hipMemcpyHostToDevice));
+    return d;
+}
+// hc input_mix_weight_up: i8g64, or f16 (Mat with scales == nullptr, codes -> the f16 weights; see hc.h)
+Model::Mat Model::hcup(const std::string& name) const {
+    const Tensor& t = pack_.t(name);
+    if (t.enc == "f16") return Mat{(const int8_t*)t.part("data").dev, nullptr, (int)t.shape[0], (int)t.shape[1]};
+    return mat(name);
+}
 Model::Mat Model::fmat(const std::vector<std::string>& names) const {
     Mat m = mat(names.front());
     for (size_t i = 1; i < names.size(); ++i) {
@@ -212,10 +230,15 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         for (int h = 0; h < 2; ++h) {
             const std::string H = P + (h == 0 ? "attn" : "mlp") + "_hyper_connection.";
             const Tensor& d = pack_.t(H + "down_inject");
-            if (d.enc != "i8g64_t") throw std::runtime_error("down_inject enc");
-            (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)d.part("codes").dev;
-            (h == 0 ? w->ad_s : w->md_s) = (const __half*)d.part("scales").dev;
-            (h == 0 ? w->a_up : w->m_up) = mat(H + "input_mix_weight_up.weight");
+            if (d.enc == "f16") {   // f16 [260][8192] -> [8192][272] (hc.h); scales nullptr
+                (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)hc_f16_t(d);
+                (h == 0 ? w->ad_s : w->md_s) = nullptr;
+            } else {
+                if (d.enc != "i8g64_t") throw std::runtime_error("down_inject enc");
+                (h == 0 ? w->ad_c : w->md_c) = (const int8_t*)d.part("codes").dev;
+                (h == 0 ? w->ad_s : w->md_s) = (const __half*)d.part("scales").dev;
+            }
+            (h == 0 ? w->a_up : w->m_up) = hcup(H + "input_mix_weight_up.weight");
             (h == 0 ? w->a_gam : w->m_gam) = gam(H + "hc_norm.weight");
         }
         if (w->gdn) {
@@ -295,6 +318,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             if (t.enc == "q4k") return (int)moe2::FK4;
             if (t.enc == "q5k") return (int)moe2::FK5;
             if (t.enc == "q6k") return (int)moe2::FK6;
+            if (t.enc == "iq5k") return (int)moe2::FI5K;
+            if (t.enc == "iq5ks") return (int)moe2::FI5S;
             throw std::runtime_error(t.name + ": unsupported expert encoding " + t.enc);
         };
         auto ew = [&](const Tensor& t, int stride, size_t row_off) {
@@ -304,8 +329,12 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             if (f == moe2::FQ5) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
             if (f == moe2::FK5) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
             if (f == moe2::FK6) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 4);
+            if (f == moe2::FI5K || f == moe2::FI5S) v.hb = (const uint8_t*)t.part("hbits").dev + row_off * (K / 8);
             if (f == moe2::FQ4 || f == moe2::FQ5) v.s = (const __half*)t.part("scales").dev + row_off * (K / (f == moe2::FQ5 ? 64 : 32));
-            else v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 256) * 16;
+            else if (f == moe2::FI5S) {
+                v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 32);
+                v.rd = (const float*)t.part("rd").dev + row_off;
+            } else v.hd = (const uint8_t*)t.part("hdr").dev + row_off * (K / 256) * 16;
             if (f == moe2::FK6) v.d = (const __half*)t.part("d").dev + row_off * (K / 256);
             return v;
         };
@@ -360,6 +389,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     // final mixers: pad a [256, 8192] transposed down matrix to the 272-wide layout the hc kernel expects
     auto pad_mixer = [&](const std::string& name, int8_t** codes, __half** scales) {
         const Tensor& d = pack_.t(name);
+        if (d.enc == "f16") { *codes = (int8_t*)hc_f16_t(d); *scales = nullptr; return; }
         const int np_in = 256;
         std::vector<int8_t> c((size_t)hc::HD * hc::NOP, 0);
         std::vector<uint16_t> sc((size_t)(hc::HD / 64) * hc::NOP, 0);
@@ -396,7 +426,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         mtp_we_ = gam("mtp.pre_fc_norm_embedding.weight");
         mtp_wh_ = gam("mtp.pre_fc_norm_hidden.weight");
         pad_mixer("mtp.hyper_connection_mixer.input_mix_weight_down.weight", &mtp_hc_codes_, &mtp_hc_scales_);
-        mtp_hc_up_ = mat("mtp.hyper_connection_mixer.input_mix_weight_up.weight");
+        mtp_hc_up_ = hcup("mtp.hyper_connection_mixer.input_mix_weight_up.weight");
         mtp_hc_gam_ = gam("mtp.hyper_connection_mixer.hc_norm.weight");
         // draft head: lm_head rows of the draft vocabulary (base tier of a Basalt draft-vocab file), or all rows
         const Tensor& hd = pack_.t("lm_head.weight");
@@ -1209,7 +1239,7 @@ void Model::enqueue(int parity) {
     gate_close();
     {   // final hyper-connection mixer (no inject) + head
         if (mix_i != n_mix) throw std::runtime_error("hc mix count");
-        const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+        const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
         if (hc_old()) {
             hc::down_partial<<<NB, 272, 0, st_>>>(fin_codes_, fin_scales_, res_, gam_all_, acc_of(n_mix),
                                                    pending ? blk_ : nullptr, inject_);
@@ -1529,6 +1559,10 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
     } else {
 
 #define GUR(MM) ((MM) >= 3 ? 2 : 1)
+// IQ5 gate/up: 2 rows per wave is 3.5x slower (moe2_cold: 213 vs 62 us/layer at M=3), so they keep 1
+#define GURF(MM, G, U) (moe2::uses_iq5<G, U> ? 1 : GUR(MM))
+// and 2 waves per block from M = 3 (58.5 vs 62.2 us/layer at M = 3, 80.3 vs 85.9 at M = 4; Q5_K: no gain)
+#define GUWF(MM, G, U) (moe2::uses_iq5<G, U> && (MM) >= 3 ? 2 : GUW(MM))
 #ifndef GUW_SEL
 #define GUW_SEL 4
 #endif
@@ -1541,7 +1575,9 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             if (SPLIT(MM)) moe2::shared_gateup_m<MM><<<moe2::SH_BLOCKS, 128, 0, st_>>>(MX(0), hc::NE, w->sh_gu.codes, \
                 w->sh_gu.scales, TMP(0), TS); \
             if (!skip("moegu")) moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) { \
-                moe2::gateup_m<MM, decltype(U)::value, GUR(MM), SPLIT(MM), GUW(MM), decltype(G)::value><<<8 * MM * (moe::F / (GUW(MM) * GUR(MM))) + (SPLIT(MM) ? 0 : moe2::SH_BLOCKS), 32 * GUW(MM), 0, st_>>>( \
+                constexpr int R_ = GURF(MM, decltype(G)::value, decltype(U)::value); \
+                constexpr int W_ = GUWF(MM, decltype(G)::value, decltype(U)::value); \
+                moe2::gateup_m<MM, decltype(U)::value, R_, SPLIT(MM), W_, decltype(G)::value><<<8 * MM * (moe::F / (W_ * R_)) + (SPLIT(MM) ? 0 : moe2::GUM_SH_BLOCKS<W_>), 32 * W_, 0, st_>>>( \
                     w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }); \
             mark("moe gateup"); \
             if (!skip("moedn")) moe2::dn_fmt(w->df, [&](auto D) { \
@@ -1575,7 +1611,7 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     mark("io/embed");
     for (int l = 0; l < n_layers_; ++l) layer_b(L_[l], B, M, parity0, n_mix, mix_i, pending, keep, gdn_index_[l]);
     if (mix_i != n_mix) throw std::runtime_error("hc mix count");
-    const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+    const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
     if (hc_old() || M > 1) {
         hc::down_partial<<<dim3(NB, M), 272, 0, st_>>>(fin_codes_, fin_scales_, B.res, gam_all_, acc_of(0, n_mix),
                                                         pending ? B.blk : nullptr, B.inject);
@@ -1809,9 +1845,23 @@ int Model::prefill_max() {
 
 void Model::alloc_prefill() {
     if (pf_) return;
+    if (const char* b = getenv("SCORIA_VRAM_BALLAST_MB")) {   // experiment: hold N MiB to mimic a bigger pack
+        void* p = nullptr;
+        HIPCHECK(hipMalloc(&p, (size_t)atoi(b) << 20));
+        HIPCHECK(hipMemset(p, 0, (size_t)atoi(b) << 20));
+    }
     size_t vfree = 0, vtot = 0;
     HIPCHECK(hipMemGetInfo(&vfree, &vtot));
-    const int cap = (vfree > (400ull << 20)) ? 1024 : 512;
+    // per-token bytes of the buffers below (floats unless noted) + fixed scratch; pick the largest cap that leaves 64 MiB
+    const size_t per_tok = 4ull * (2 * hc::HD + 2 * hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 4 + 2 * hc::NE
+                           + 2 * gdn::NV + 256 + 8 + 1 + 8 + 1 + 8 * 3 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1 + 3)
+                           + 2ull * hc::NE + 2ull * 8 * moe::F + (cuda_ ? 2ull * hc::HD : 0);
+    const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + (64ull << 20);
+    int cap = (vfree > (400ull << 20)) ? 1024 : 512;
+    while (cap > 128 && fixed + per_tok * cap > vfree) cap /= 2;
+    if (getenv("SCORIA_VERBOSE") || cap < 512)
+        fprintf(stderr, "prefill buffers: %d tokens/chunk (%.0f MiB; %.0f MiB VRAM free)\n", cap,
+                (fixed - (64ull << 20) + per_tok * cap) / 1048576.0, vfree / 1048576.0);
     const int max_tiles = (cap * 8 + 63) / 64 + 256;
     auto* p = new PrefillBuf{};
     p->cap     = cap;
@@ -2201,7 +2251,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     int argmax = -1;
     if (want_logits) {
         // Run final hc mixer + lm_head on ONLY the last token (n - 1)
-        const Mat up = mat("hyper_connection_mixer.input_mix_weight_up.weight");
+        const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
         __half* xnh = reinterpret_cast<__half*>(p->xn);
         pf::hc_norm_combine_pf<<<dim3(hc::HC, 1), 256, 0, st_>>>(
             p->res + (size_t)(n - 1) * hc::HD, gam_all_, xnh, nullptr, nullptr);
