@@ -367,3 +367,22 @@ Base: pack C (all IQ5_KSw2, hc up f16 in layers 0-9, head q6g32). IQ5_K costs +6
 
 Down in layers 0-19 is the best gain per MiB. Next round (kld-e): down IQ5_K in layers 0-19 instead of hc up f16 (pack E,
 +40 MiB over C), with it (+120 MiB), and with gate IQ5_K in layers 0-9 too.
+
+### Round E: down IQ5_K in layers 0-19 (2026-12-14)
+
+24x512 KLD, vs pack C (all IQ5_KSw2 + hc up f16 in layers 0-9 + head q6g32):
+
+| recipe | code | vs UD | vs C | wiki | vs UD | vs C |
+|---|---|---|---|---|---|---|
+| UD-Q4_K_XL | 0.01619 | | +10.5% | 0.03575 | | +0.9% |
+| C | 0.01464 | -9.6% | | 0.03542 | -0.9% | |
+| E: down IQ5_K 0-19, hc up all i8g64 | 0.01515 | -6.4% | +3.5% | 0.03544 | -0.9% | +0.1% |
+| C + down IQ5_K 0-19 | 0.01408 | -13.0% | -3.9% | 0.03244 | -9.3% | -8.4% (z -2.9) |
+| E + gate IQ5_K 0-9 | 0.01563 | -3.5% | +6.8% | 0.03209 | -10.2% | -9.4% |
+
+C + down IQ5_K in layers 0-19 beats UD-Q4_K_XL on both texts by 9-13%. It needs 22.68 GiB GPU, which leaves ~80 MiB at
+262K / 4096-group cache (too tight). Next: same recipe with the MTP layer's experts in Q4_K (-75 MiB; drafts only).
+
+Speed, 4 rounds of MTP specbench, 262K / int8 KV (stock clocks):
+production 208.5, C 206.7, F (A + down IQ5_K 10-19) 205.2, E (4096-group cache) 205.4, E (2048) 206.3 tok/s. Plain
+decode: all 154-157. VRAM free at the first request (4096): production 214 MiB, C 176, F 154.
