@@ -810,7 +810,8 @@ def init(argv=None):
                     VISION = VisionEncoderCPU(A.model_dir)
             else:
                 VISION = VisionEncoderCPU(A.model_dir)
-            print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
+            if isinstance(VISION, VisionEncoderCPU):   # printed only when the CPU encoder is the one in use
+                print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
 
 
 def log(rec):
