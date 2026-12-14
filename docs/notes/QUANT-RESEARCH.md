@@ -435,3 +435,32 @@ the instance. Now, interleaved runs: `g5u5d5` 162.9 vs pre-merge main 164.5 (-1%
 pack G plain decode 159.1. MTP (24 prompts, `--profile iq5`): pack G 208.9 tok/s, `g5u5d5` 208.5-209.8, pre-merge
 main 206.1-209.9. One pack G round fell into a sustained 16 ms/step state after its first request (143 tok/s) and
 recovered in the next round; the same pack-independent slow states were seen on all packs before (system-side).
+
+### Other quant families on the ruler: HQQ, MXFP4, NVFP4 (2026-12-14)
+
+Expert format only (everything else i8g64 / PLE q8_0), 24x512, KLD / top-1 vs BF16. HQQ = asymmetric b-bit per
+group with fp16 scale + zero, zero refined by HQQ's half-quadratic solve (ref_kld `hqq<b>g<G>`); MXFP4 = E2M1 with a
+power-of-two scale per 32 (OCP spec, RTN); NVFP4 = E2M1, E4M3 scale per 16, fp32 per matrix (RTN).
+
+| experts | bpw | code KLD | code top-1 | wiki KLD | wiki top-1 |
+|---|---:|---:|---:|---:|---:|
+| IQ5_KS + imatrix (w2) | 5.27 | **0.01507** | 96.05% | **0.03386** | 92.97% |
+| UD-Q4_K_XL experts | 5.32 | 0.01619 | 95.83% | 0.03575 | 92.86% |
+| HQQ 5-bit g128 | 5.25 | 0.01779 | 95.44% | 0.03881 | 92.35% |
+| HQQ 5-bit g64 | 5.5 | 0.01578 | 95.75% | 0.03707 | 92.40% |
+| NVFP4 | 4.5 | 0.02986 | 94.41% | 0.07471 | 89.74% |
+| MXFP4 | 4.25 | 0.04115 | 93.68% | 0.10365 | 87.70% |
+| pack G (full recipe, for reference) | 5.31 | 0.01408 | 96.24% | 0.03244 | 93.07% |
+
+HQQ at the same size is 18% / 15% worse than IQ5_KS and worse than UD-Q4_K_XL; with 0.25 bpw more it still trails
+IQ5_KS. The FP4 formats are 2-3x worse on code and 2-3x on wiki (and gfx1100 has no FP4 hardware). Nothing measured
+beats the IQ5 grids at this size; EXL3/QTIP-style trellis was only covered by ik's IQ4_KT/IQ3_KT proxy (no 5-bit
+trellis exists).
+
+### Production switch, 5060M offload and prefill chunk size (2026-12-14)
+
+Switching production to pack G first crash-looped: the 5060M prefill stage converted only q4g32/q5g64 experts.
+It now dequantizes iq5ks/iq5k on the host before the NVFP4 conversion (and converts f16 hc up to FP8). Pack G's
+5.6K-token prefill: 2.45 s with the offload vs 2.93 s without, but 1.39 s for g5u5d5: with the 4096-group KV cache
+pack G leaves 130 MiB, so prefill chunks shrink to 128 tokens. `--profile iq5` therefore uses a 2048-group (8K-token)
+GPU cache: 512-token chunks, 224 MiB free, 1.40 s. Production runs pack G with `--profile iq5` and the offload.
