@@ -424,3 +424,14 @@ decode: all 154-157. VRAM free at the first request (4096): production 214 MiB, 
   lose on the held-out proxy at these sizes (see the IQK section); published EXL3/QTIP/AQLM numbers are in the
   "Other quant families" section.
 - **Open:** switching production to pack G (user's decision; needs the build-exp engine).
+
+### Decode regression found at the merge, and fixed (2026-12-14)
+
+Merging into main showed the research build 5.3% slower in plain decode on the int8 `g5u5d5` pack (scoria-run,
+code1024, 8K: 164.5 -> 155.8 tok/s), so every same-build "pack G = production" speed comparison above ran on the
+slow build. Bisected to the f16 hc commits (f751b7d -5.4 tok/s, 4dc92ba -1.6): a runtime `St/Su == nullptr` branch
+in the hc mix loops. Fixed (6521693) by making the weight layout a template parameter, with host launchers that pick
+the instance. Now, interleaved runs: `g5u5d5` 162.9 vs pre-merge main 164.5 (-1%, layout effects of the IQ5 kernels);
+pack G plain decode 159.1. MTP (24 prompts, `--profile iq5`): pack G 208.9 tok/s, `g5u5d5` 208.5-209.8, pre-merge
+main 206.1-209.9. One pack G round fell into a sustained 16 ms/step state after its first request (143 tok/s) and
+recovered in the next round; the same pack-independent slow states were seen on all packs before (system-side).
