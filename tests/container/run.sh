@@ -8,6 +8,7 @@
 #   MODEL_DIR  a directory with the tokenizer / config files (default: $SCORIA_TEST_MODEL_DIR, else ../Qwen4-35B-A3B)
 # env: SCORIA_TEST_KEEP_SERVICE=1  do not stop the user's scoria-serve.service (it holds the GPU; stopped by default
 #      and restarted at the end)
+#      SCORIA_TEST_CPUS=LIST  CPUs for the container (default 0-5,10-15: leaves the desktop cores free)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -43,7 +44,7 @@ done
 set +e
 podman run --rm --name scoria-fresh-test \
     --device /dev/kfd --device /dev/dri --group-add keep-groups --security-opt label=disable \
-    --ulimit memlock=-1:-1 --shm-size 1g \
+    --ulimit memlock=-1:-1 --shm-size 1g --cpuset-cpus "${SCORIA_TEST_CPUS:-0-5,10-15}" \
     -v "$OUT/src.bundle:/src.bundle:ro" -v "$PACK:/weights/$(basename "$PACK"):ro" "${supp[@]}" \
     -v "$HERE/in_container.sh:/test.sh:ro" -v "$OUT:/out" \
     -e PACK_NAME="$(basename "$PACK")" -e SRC_HEAD="$(git -C "$REPO" rev-parse HEAD)" \
