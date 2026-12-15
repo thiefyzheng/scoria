@@ -24,16 +24,6 @@ Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREF
 | Prefill chunked WY/UT GDN (`gdn_pf`) | `M=1024` | 852 µs/layer (25.6 ms for 30 layers) |
 | Prefill Flash-QSA WMMA (`qsa_attn_pf`) | `M=1024, sel=2048` (FP16 / INT8 KV) | 2.60 ms / 2.06 ms per layer |
 
-End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python SWE suite graded against hidden edge-case `pytest` suites on the same RX 7900 XTX):
-
-| Engine & Quant (24 GiB XTX) | Context | Hidden SWE Pass | Wall-Clock | Avg Decode | Prefix Reuse |
-|---|---:|---:|---:|---:|---:|
-| **scoria `q5-stream`** (`--kv 8 --mtp 3`) | **262K** | **5 / 5 (100%)** | **171.6 s** | **224.6 tok/s** | **95.9%** |
-| `llama.cpp` Vulkan `UD-Q4_K_XL` (`q8_0` KV) | 32K | 5 / 5 (100%) | 210.3 s | 87.2 tok/s | 92.0% |
-| `llama.cpp` Vulkan `UD-Q5_K_XL` (`--n-cpu-moe 10`) | 32K | 4 / 5 (80%) | 380.2 s | 34.3 tok/s | 92.0% |
-
-*(Measured on the previous `q5-stream` pack; the default `iq5` pack matches its per-step decode and MTP speed at 208.9 tok/s on the 24-prompt `specbench` while cutting KLD by 17–22%.)*
-
 ## What's in the box
 
 - **Tuned 5.31 bpw quantization (`--profile iq5`):** `i8g64` dense layers, `q6g32` `lm_head`, f16 hyper-connection `up` weights in layers 0–9, `Q4_K` MTP draft experts, and routed experts in ik_llama.cpp's non-linear `IQ5_KS`/`IQ5_K` grids (lower KLD than Unsloth's `UD-Q4_K_XL` at the same size). Also supports `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`) and repacked GGUF K-quants (`Q4_K`/`Q5_K`/`Q6_K`). The 20.3 GiB PLE n-gram table stays in host RAM.

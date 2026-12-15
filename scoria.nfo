@@ -44,8 +44,8 @@
     CUDA Needed  : NONE (pure ROCm/HIP; optional 2nd NVIDIA GPU offload opt-in)
 
   [ MEASURED NUMBERS (SINGLE RX 7900 XTX) ]
-    Plain Decode : ~174 tok/s  (lm_head q6g32: 967 GB/s, 427 us)
-    MTP Decode   : 190 - 290 tok/s  (224.6 tok/s avg in multi-turn Pi SWE)
+    Plain Decode : ~163 tok/s stock / ~174 OC  (lm_head q6g32: 967 GB/s, 427 us)
+    MTP Decode   : ~209 tok/s 24-prompt bench (190-290 range) vs ~114 llama.cpp draft-mtp
     Prefill      : 5,760 tok/s @ 8K // 5,542 tok/s @ 32K  (--profile iq5, 262K ctx, 8K-token batches)
     Long Prefill : 5,221 / 4,597 / 3,782 tok/s @ 61K / 131K / 250K // with MTP 3: 3,126 tok/s @ 250K
     1M Context   : 74.8 tok/s in 22.3 GiB VRAM (Host-RAM QSA KV, bit-exact)

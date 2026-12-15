@@ -191,19 +191,6 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
       </table>
     </div>
 
-    <p><strong>Agentic coding benchmark (<code>pi</code> harness, 5-task SWE suite):</strong> headless <code>pi</code> solving 5 multi-file Python tasks (LRU+TTL+pinned cache, streaming stop-sequence filter, parallel DAG scheduler, recursive-descent expression parser, thread-safe rate limiter), graded against hidden edge-case <code>pytest</code> suites.</p>
-
-    <div class="tbl">
-      <table>
-        <thead><tr><th>engine &amp; quant</th><th class="num">ctx</th><th class="num">pass</th><th class="num">wall</th><th class="num">avg decode</th><th class="num">prefix reuse</th><th class="num">gen tok</th></tr></thead>
-        <tbody>
-          <tr class="me"><td>scoria <code>q5-stream</code> (5.25 bpw, mtp 3)</td><td class="num ok">262K</td><td class="num ok">5/5</td><td class="num ok">171.6 s</td><td class="num ok">224.6 tok/s</td><td class="num ok">95.9%</td><td class="num">32,929</td></tr>
-          <tr><td>llama.cpp vk <code>UD-Q4_K_XL</code> (q8_0 kv)</td><td class="num">32K</td><td class="num">5/5</td><td class="num">210.3 s</td><td class="num">87.2 tok/s</td><td class="num">92.0%</td><td class="num">16,864</td></tr>
-          <tr><td>llama.cpp vk <code>UD-Q5_K_XL</code> (<code>--n-cpu-moe 10</code>)</td><td class="num">32K</td><td class="num">4/5</td><td class="num">380.2 s</td><td class="num">34.3 tok/s</td><td class="num">92.0%</td><td class="num">11,779</td></tr>
-        </tbody>
-      </table>
-    </div>
-
     <p class="note"><strong>Older packs (whole pack vs BF16, 6 &times; 512 wiki tokens):</strong> <code>q5-stream</code> (<code>g5u5d5</code>, 5.25 bpw experts, deprecated) KLD 0.0460, top-1 92.0%; <code>g4u5d5</code> (5.00 bpw experts) KLD 0.0610, top-1 90.4%. <code>q5k-max</code> is built from a Q5_K GGUF (not a published pack).</p>
 
     <p class="note"><strong>Older pack names:</strong> <code>qwen4-35b-a3b-g5u5d5-i8g64.scoria</code> spells out the quantization. <code>g5u5d5</code> gives the bits of the routed experts' <strong>g</strong>ate, <strong>u</strong>p and <strong>d</strong>own projections: <code>4</code> = <code>q4g32</code> (4-bit, one scale per 32 weights, 4.5 bpw), <code>5</code> = <code>q5g64</code> (5-bit, one scale per 64, 5.25 bpw). <code>i8g64</code> covers every other GPU matrix (attention, GDN, shared expert, lm_head): int8 with one scale per 64. Experts are about 90% of the GPU weights, so the digits set size and quality: <code>g5u5d5</code> (<code>q5-stream</code>) is 5.25 bpw, <code>g4u5d5</code> averages 5.0 bpw with gate at 4 bits, since up is the more sensitive half. Details: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/FORMAT.md">docs/FORMAT.md</a>.</p>
