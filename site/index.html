@@ -6,7 +6,7 @@
 <title>scoria — Qwen4-35B-A3B on a single RX 7900 XTX</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
 <link rel="canonical" href="https://scoria.wzh.ng/">
-<meta name="description" content="Single-model C++/HIP inference engine for Qwen4-35B-A3B on AMD RX 7900 XTX (24 GiB, gfx1100). 5.31 bpw IQ5 experts (lower KLD than UD-Q4_K_XL), 262K-1M context, 174-290 tok/s decode, 5,050 tok/s prefill.">
+<meta name="description" content="Single-model C++/HIP inference engine for Qwen4-35B-A3B on AMD RX 7900 XTX (24 GiB, gfx1100). 5.31 bpw IQ5 experts (lower KLD than UD-Q4_K_XL), 262K-1M context, ~163-290 tok/s decode, up to 5,760 tok/s prefill.">
 <style>
 :root{
   --bg:#0e1013;
@@ -96,7 +96,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
 <body>
 <div class="wrap">
   <header>
-    <div class="title"><img src="/favicon.svg?v=2" alt="" width="24" height="24">scoria<span class="ver">v0.1.0 &middot; gfx1100</span></div>
+    <div class="title"><img src="/favicon.svg?v=2" alt="" width="24" height="24">scoria<span class="ver">v0.2.2 &middot; gfx1100</span></div>
     <nav class="links">
       <a href="#bench">benchmarks</a>
       <a href="#setup">setup</a>
@@ -165,25 +165,27 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     </div>
 
     <div class="specs">
-      <div><span>plain decode</span><span>~174 tok/s</span></div>
-      <div><span>mtp speculative decode</span><span>190&ndash;290 tok/s</span></div>
-      <div><span>prefill (8K fp16 / 32K int8)</span><span>4,817 / 5,050 tok/s</span></div>
+      <div><span>plain decode (stock / oc)</span><span>~163 / 174 tok/s</span></div>
+      <div><span>mtp speculative decode</span><span>~209 bench &middot; 190&ndash;290 tok/s</span></div>
+      <div><span>prefill (8K / 32K, <code>iq5</code>)</span><span>5,760 / 5,542 tok/s</span></div>
+      <div><span>long-ctx prefill (61K / 250K)</span><span>5,221 / 3,782 tok/s</span></div>
       <div><span>1M context decode</span><span>74.8 tok/s (22.3 GiB VRAM)</span></div>
       <div><span>lm_head gemv (q6g32)</span><span>967 GB/s (427 &mu;s, -106 MiB)</span></div>
-      <div><span>prebuilt weights</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">48 / 44 / 43 GB on HF</a></span></div>
+      <div><span>prebuilt weights</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">48 / 47 GB packs on HF</a></span></div>
+      <div><span>quality vs UD-Q4_K_XL</span><span>-13% code KLD &middot; -9% wiki KLD</span></div>
     </div>
 
-    <h2 id="bench">Benchmarks (single RX 7900 XTX, 24 GiB)</h2>
+    <h2 id="bench">Benchmarks (single RX 7900 XTX, 24 GiB &mdash; no offload)</h2>
     <p class="note">Measured on the same RX 7900 XTX against <code>llama.cpp</code> Vulkan (<code>-dev Vulkan2 -fa on -ot ple_embedding=CPU</code>).</p>
 
     <div class="tbl">
       <table>
-        <thead><tr><th>workload</th><th class="num">scoria</th><th class="num">llama.cpp vk (UD-Q4_K_XL)</th><th class="num">ratio</th></tr></thead>
+        <thead><tr><th>workload</th><th class="num">scoria</th><th class="num">llama.cpp vk (UD-Q4_K_XL)</th><th class="num">ratio / note</th></tr></thead>
         <tbody>
-          <tr class="me"><td>plain decode</td><td class="num ok">~174 tok/s</td><td class="num">~94 tok/s</td><td class="num ok">1.85&times;</td></tr>
-          <tr class="me"><td>mtp decode (<code>--mtp 3..6</code>)</td><td class="num ok">190&ndash;290 tok/s</td><td class="num">&mdash;</td><td class="num ok">2.0&ndash;3.1&times;</td></tr>
-          <tr class="me"><td>prefill 512 / 2K / 8K</td><td class="num ok">3,079 / 4,492 / 4,817 tok/s</td><td class="num">2,791 / 3,514 / 3,455 tok/s</td><td class="num ok">+10%..+39%</td></tr>
-          <tr class="me"><td>prefill 32K (int8 kv)</td><td class="num ok">5,050 tok/s (6.49 s)</td><td class="num">&mdash;</td><td class="num">flat to 32K</td></tr>
+          <tr class="me"><td>plain decode (<code>iq5</code> stock / <code>g4u5d5</code> OC)</td><td class="num ok">~163 / ~174 tok/s</td><td class="num">~94 tok/s</td><td class="num ok">1.73&ndash;1.85&times;</td></tr>
+          <tr class="me"><td>mtp decode (<code>--mtp 3..6</code>)</td><td class="num ok">~209 bench &middot; 190&ndash;290 tok/s</td><td class="num">&mdash;</td><td class="num ok">2.0&ndash;3.1&times;</td></tr>
+          <tr class="me"><td>prefill 512 / 2K / 8K (<code>iq5</code>, 262K ctx)</td><td class="num ok">3,394 / 5,334 / 5,760 tok/s</td><td class="num">2,791 / 3,514 / 3,455 tok/s</td><td class="num ok">+22%..+67%</td></tr>
+          <tr class="me"><td>prefill 32K / 61K / 131K / 250K</td><td class="num ok">5,542 / 5,221 / 4,597 / 3,782 tok/s</td><td class="num">&mdash;</td><td class="num ok">MTP 3: 3,126 @ 250K</td></tr>
           <tr class="me"><td>1M ctx decode (kv stream)</td><td class="num ok">74.8 tok/s (22.3 GiB)</td><td class="num">&mdash;</td><td class="num">bit-exact</td></tr>
         </tbody>
       </table>
@@ -246,7 +248,8 @@ pip install -r requirements.txt huggingface_hub</pre></div>
 
     <h2 id="quant">Build Your Own .scoria Quant (Finetunes / Custom Models)</h2>
     <p class="note">Any Qwen4-35B-A3B HF BF16 checkpoint (finetuned, abliterated/uncensored, or custom) can be packed directly with <code>convert/convert.py</code>:</p>
-    <div class="code"><button class="cp" data-t="c3">copy</button><pre id="c3"># Default 5.31 bpw (IQ5_KS/IQ5_K experts; imatrix/imatrix-mix-v2.pt from the HF repo)
+    <div class="code"><button class="cp" data-t="c3">copy</button><pre id="c3"># Default 5.31 bpw (IQ5_KS/IQ5_K experts; needs imatrix/imatrix-mix-v2.pt from the HF repo,
+# plus ik_llama.cpp &amp; llama.cpp shared libs via SCORIA_IK_LIB / SCORIA_GGML_LIB)
 python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-iq5.scoria --profile iq5 --imatrix imatrix-mix-v2.pt
 
 # Smaller 5.00 bpw (g4u5d5, ~1 GiB less VRAM for desktop / 32 GiB RAM; add --head-enc q6g32 for -106 MiB more)
@@ -257,9 +260,9 @@ python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-q5k.
 
     <h2 id="notes">Implementation Notes</h2>
     <ul class="plain">
-      <li><strong>Host-RAM QSA KV streaming:</strong> Qwen4's 10 QSA layers attend to top-2048 tokens per step. Full FP16/INT8 KV sits in mapped pinned host RAM while indexer keys stay in VRAM, fronted by a direct-mapped GPU hot-group cache. Bit-for-bit identical (<code>0.000e+00</code> max diff) to VRAM-only KV up to 1M context.</li>
-      <li><strong>Serving &amp; prefix cache:</strong> <code>tools/serve.py</code> + <code>scoria-serve</code> implement OpenAI streaming chat completions, thinking tags, <code>stop</code> sequences, JSON/XML <code>tool_calls</code>, instant cancel on disconnect, <code>/unload</code> &amp; <code>/load</code>, and a 512-token content-addressed SSD prefix cache.</li>
-      <li><strong>Vision &amp; optional 2nd GPU:</strong> 3D mRoPE + <code>image_url</code> run lazily on CPU by default (zero XTX VRAM, zero CUDA). Opt-in <code>-DSCORIA_CUDA=ON</code> supports secondary NVIDIA GPU ViT and prefill offload (tested on RTX 5060M only).</li>
+      <li><strong>Host-RAM QSA KV streaming + 8K macro-batch prefill:</strong> Qwen4's 10 QSA layers attend to top-2048 tokens per step. Full FP16/INT8 KV sits in mapped pinned host RAM while indexer keys stay in VRAM, fronted by a direct-mapped GPU hot-group cache. Bit-for-bit identical (<code>0.000e+00</code> max diff) to VRAM-only KV up to 1M context. Prefill runs in 8,192-token macro batches (<code>BM=128</code> grouped MoE) with VRAM KV staging (borrowing MTP experts' VRAM when MTP is loaded and restoring them byte-exact afterward), reaching 5,760 tok/s at 8K and 3,782 tok/s at 250K.</li>
+      <li><strong>Serving, think budgets &amp; prefix cache:</strong> <code>tools/serve.py</code> + <code>scoria-serve</code> implement OpenAI streaming chat completions, thinking tags, <code>--think-budget</code> (closes runaway <code>&lt;think&gt;</code> blocks and resumes from KV without re-prefilling), <code>stop</code> sequences, JSON/XML <code>tool_calls</code> (with case-variant name mapping and markup recovery), built-in MTP draft vocab, instant cancel on disconnect, <code>/unload</code> &amp; <code>/load</code>, a 512-token content-addressed SSD prefix cache (saved asynchronously after replies), live pack/update notices, and <code>--update</code>.</li>
+      <li><strong>Vision &amp; optional 2nd GPU:</strong> 3D mRoPE + <code>image_url</code> run lazily on CPU directly from the <code>.scoria</code> pack by default (zero XTX VRAM, zero safetensors shards, zero CUDA). Opt-in <code>-DSCORIA_CUDA=ON</code> supports secondary NVIDIA GPU ViT and prefill offload for <code>iq5</code> and <code>g5u5d5</code>/<code>g4u5d5</code> packs (tested on RTX 5060M only).</li>
       <li><strong>Companion tools:</strong> zero-dependency live telemetry dashboard (<code>tools/dashboard.py</code> on <code>:8095</code>) and browser chat UI (<code>tools/chat_ui.py</code> on <code>:8096</code>).</li>
     </ul>
   </main>
