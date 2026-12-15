@@ -333,6 +333,7 @@ def fake_engine(lines):
     e.p, e.ctx, e.phase, e.phase_detail, e.phase_since, e.last_used = FakeProc(lines), 4096, "idle", {}, 0, 0
     import threading
     e.lock = threading.Lock()
+    e.last_drained = None
     return e
 
 
@@ -448,6 +449,121 @@ def test_run_client_disconnect_is_clean(served, capsys):
     assert "Traceback" not in err and "client disconnected" in err
     assert h.close_connection is True
     assert e.phase == "idle" and e.p.stdout.readline().startswith("S "), "engine must be drained after disconnect"
+
+
+# ----------------------------------------------------------------------------------------------- think budget
+NOTE_IDS = ids("|NOTE|") + [THINK_C]
+
+
+def tl(text):
+    """One engine T line per char of text."""
+    return [f"T {t}\n" for t in ids(text)]
+
+
+@pytest.fixture
+def budget_env(monkeypatch, tmp_path):
+    """Drives H._run against a fake engine whose stdout holds every pass's lines in order (incl. drained tails)."""
+    log = tmp_path / "log.jsonl"
+    monkeypatch.setattr(serve.A, "log", str(log))
+    monkeypatch.setattr(serve.A, "think_budget", 0)
+    monkeypatch.setattr(serve, "TOK", FakeTok())
+    monkeypatch.setattr(serve, "THINK_C", THINK_C)
+    monkeypatch.setattr(serve, "TOOL_O", TOOL_O)
+    monkeypatch.setattr(serve, "Q", None)
+    monkeypatch.setattr(serve, "THINK_BUDGET_IDS", NOTE_IDS)
+
+    def go(e, prompt, thinking, body, max_new=100, stop=None):
+        monkeypatch.setattr(serve, "ENGINE", e)
+        sock = FakeSock()
+        mk_handler(sock)._run(prompt, thinking, max_new, 0.0, 1.0, 0, 1, False, "rid", 0, body, stop=stop)
+        resp = json.loads(sock.getvalue().split(b"\r\n\r\n", 1)[1])
+        recs = [json.loads(x) for x in log.read_text().splitlines()]
+        return resp, recs[-1]
+
+    return go
+
+
+def g_lines(e):
+    """The token lists of every G command sent to the engine: [max_new, ..., n_prompt, *prompt] -> (max_new, prompt)."""
+    out = []
+    for line in e.p.stdin.getvalue().splitlines():
+        if line.startswith("G "):
+            f = [int(x) if x.lstrip("-").isdigit() else x for x in line.split()[1:]]
+            n_stops = f[5]
+            out.append((f[0], f[7 + n_stops:]))
+    return out
+
+
+def test_think_budget_caps_reasoning_and_resumes(budget_env):
+    # pass 1: budget 5 is hit after "abcde"; the cancel lands one token late ("f" is drained with the D line)
+    lines = ["R 0 3 1.0\n"] + tl("abcde") + tl("f") + ["D cancel 6 2.0 6\n"]
+    # pass 2 (resume): engine reuses prompt + "abcdef" from KV, prefills only the note, then answers
+    lines += ["R 9 7 0.5\n"] + tl("Answer") + [f"T {IM_END}\n", "D stop 7 1.0 7\n", "S 1 2 3 4 5 6\n"]
+    e = fake_engine(lines)
+    resp, rec = budget_env(e, [1, 2, 3], True, {"think_budget": 5}, max_new=100)
+    msg, ch = resp["choices"][0]["message"], resp["choices"][0]
+    assert msg["reasoning_content"] == "abcdef|NOTE|"
+    assert msg["content"] == "Answer" and ch["finish_reason"] == "stop"
+    gs = g_lines(e)
+    assert len(gs) == 2
+    assert gs[0] == (100, [1, 2, 3])
+    gen1 = ids("abcdef") + NOTE_IDS
+    assert gs[1] == (100 - len(gen1), [1, 2, 3] + gen1), "resume must send prompt + reasoning + note + </think>"
+    assert rec["think_capped"] is True and rec["resume_reused"] == 9
+    assert rec["n_gen"] == 6 + 7 and rec["steps"] == 6 + 7
+    assert resp["usage"]["completion_tokens"] == len(gen1) + len("Answer") + 1
+    assert e.last_drained is None and e.p.stdout.readline().startswith("S ")
+
+
+def test_think_budget_tail_already_closed_think_injects_nothing(budget_env):
+    # the drained tail contains </think> itself: no note is injected, the resume just continues the answer
+    lines = ["R 0 3 1.0\n"] + tl("abc") + [f"T {THINK_C}\n", "D cancel 4 2.0 4\n"]
+    lines += ["R 7 0 0.1\n"] + tl("ok") + ["D stop 2 1.0 2\n"]
+    e = fake_engine(lines)
+    resp, rec = budget_env(e, [1, 2, 3], True, {"think_budget": 3})
+    msg = resp["choices"][0]["message"]
+    assert msg["reasoning_content"] == "abc" and msg["content"] == "ok"
+    assert "think_capped" not in rec
+    assert g_lines(e)[1][1] == [1, 2, 3] + ids("abc") + [THINK_C]
+
+
+@pytest.mark.parametrize("cli,body", [(0, {"think_budget": -1}), (-3, {}), (-3, {"think_budget": "bogus"})])
+def test_negative_think_budget_is_disabled(budget_env, monkeypatch, cli, body):
+    monkeypatch.setattr(serve.A, "think_budget", cli)
+    lines = ["R 0 3 1.0\n"] + tl("long reasoning") + [f"T {THINK_C}\n"] + tl("Done") + ["D stop 19 2.0 19\n",
+                                                                                         "S 1 2 3 4 5 6\n"]
+    e = fake_engine(lines)
+    resp, rec = budget_env(e, [1, 2, 3], True, body)
+    msg = resp["choices"][0]["message"]
+    assert msg["reasoning_content"] == "long reasoning" and msg["content"] == "Done"
+    assert len(g_lines(e)) == 1 and "C\n" not in e.p.stdin.getvalue(), "a negative budget must not cancel/resume"
+    assert "think_capped" not in rec and e.p.stdout.readline().startswith("S ")
+
+
+@pytest.mark.parametrize("end", ["E cancelled\n", ""])
+def test_drain_clears_stale_last_drained(end):
+    e = fake_engine(["T 1065\n", end] if end else ["T 1065\n"])
+    e.last_drained = {"toks": [1, 2], "n_gen": 2, "decode_ms": 1.0, "steps": 2}
+    e._drain_locked()
+    assert e.last_drained is None, "a drain that ends on E / EOF must not leave an older request's tail behind"
+
+
+def test_stale_last_drained_does_not_leak_across_cancelled_request(budget_env):
+    # request A: plain reply cancelled by a stop string; its drain stores tail "QR" in last_drained
+    lines = ["R 0 2 1.0\n"] + tl("hiXY") + tl("QR") + ["D cancel 6 1.0 6\n"]
+    # request B: think budget 3 hit after "xyz"; this drain ends on E (no D), so it has no tail of its own
+    lines += ["R 0 3 1.0\n"] + tl("xyz") + ["E cancelled\n"]
+    lines += ["R 0 10 1.0\n"] + tl("Fine") + ["D stop 4 1.0 4\n", "S 1 2 3 4 5 6\n"]
+    e = fake_engine(lines)
+    resp_a, _ = budget_env(e, [7, 8], False, {}, stop=["XY"])
+    assert resp_a["choices"][0]["message"]["content"] == "hi"
+    resp_b, rec_b = budget_env(e, [1, 2, 3], True, {"think_budget": 3})
+    msg = resp_b["choices"][0]["message"]
+    assert msg["reasoning_content"] == "xyz|NOTE|", "request A's drained tail leaked into request B"
+    assert msg["content"] == "Fine"
+    assert g_lines(e)[2][1] == [1, 2, 3] + ids("xyz") + NOTE_IDS
+    assert rec_b["n_gen"] == 4, "request A's cancelled-pass stats must not be added to request B"
+    assert e.p.stdout.readline().startswith("S ")
 
 
 # ----------------------------------------------------------------------------------------------- regressions
