@@ -1143,6 +1143,8 @@ def main(argv=None):
         if rc:
             sys.exit(rc)
         return
+    import pack_check
+    hw = None if update_check.disabled() else pack_check.read_hardware()   # before the engine takes its VRAM
     init(argv)
     srv = ThreadingHTTPServer((A.host, A.port), H)
 
@@ -1152,6 +1154,7 @@ def main(argv=None):
     signal.signal(signal.SIGINT, _shutdown)
     print(f"scoria serve on http://{A.host}:{A.port}/v1 ({A.model_id}, idle_unload={A.idle_unload}s)", flush=True)
     update_check.notify_async()
+    pack_check.notify_async(A.pack, A.profile, hw)
     try:
         srv.serve_forever()
     finally:
