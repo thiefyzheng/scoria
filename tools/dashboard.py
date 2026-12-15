@@ -410,6 +410,7 @@ def server_info(force=False):
         if not force and _srv_cache["data"] is not None and now - _srv_cache["t"] < 0.5:
             return _srv_cache["data"]
         online, loaded, model, ctx, last_load_s, idle_s, idle_unload_s = False, None, None, None, None, None, 0
+        started = None
         phase, phase_s, phase_detail = "offline", None, {}
         try:
             h = _get_json(BE + "/health", timeout=2)
@@ -422,6 +423,7 @@ def server_info(force=False):
             last_load_s = h.get("last_load_s")
             idle_s = h.get("idle_s")
             idle_unload_s = h.get("idle_unload_s", 0)
+            started = h.get("started")
         except Exception:
             pass
         if online:
@@ -434,7 +436,8 @@ def server_info(force=False):
                     pass
         data = {"online": online, "loaded": loaded, "phase": phase, "phase_s": phase_s,
                 "phase_detail": phase_detail, "backend": BE, "model": model,
-                "ctx": ctx, "last_load_s": last_load_s, "idle_s": idle_s, "idle_unload_s": idle_unload_s}
+                "ctx": ctx, "last_load_s": last_load_s, "idle_s": idle_s, "idle_unload_s": idle_unload_s,
+                "started": started}
         _srv_cache["t"], _srv_cache["data"] = now, data
         return data
 
@@ -448,11 +451,24 @@ def _pct(vals, p):
     return v[max(0, min(len(v) - 1, i))]
 
 
-def filter_records(recs, window="all", now=None):
-    """Filter request records by stats window: '50', '200', '24h', or 'all'."""
+def decode_tps(r):
+    """A record's decode speed, or None when it has none to speak of: a request that generated a single token (or none)
+    logs decode_ms 0, and its tok_s (1 / 0 ms) is a placeholder, not a speed."""
+    v = r.get("tok_s")
+    if not isinstance(v, (int, float)) or (r.get("n_gen") or 0) < 2:
+        return None
+    if r.get("decode_ms") is not None and not r["decode_ms"] > 0:
+        return None
+    return v
+
+
+def filter_records(recs, window="all", now=None, started=None):
+    """Filter request records by stats window: '50', '200', '24h', 'restart' (since the server started), or 'all'."""
     if not recs or window in (None, "", "all"):
         return recs
     ordered = sorted(recs, key=lambda r: r.get("t") or 0)
+    if window == "restart":
+        return [r for r in ordered if (r.get("t") or 0) >= started] if started else ordered
     if window == "50":
         return ordered[-50:]
     if window == "200":
@@ -482,7 +498,7 @@ def aggregate(recs):
     steps = S("steps")
     agg["avg_gen_per_step"] = (agg["total_gen"] / steps) if steps else None
 
-    tok = [r["tok_s"] for r in recs if isinstance(r.get("tok_s"), (int, float))]
+    tok = [v for v in map(decode_tps, recs) if v is not None]
     agg["tok_s"] = {"avg": round(sum(tok) / len(tok), 1) if tok else None,
                     "med": _pct(tok, 50), "p90": _pct(tok, 90),
                     "best": round(max(tok), 1) if tok else None,
@@ -508,7 +524,7 @@ def aggregate(recs):
     agg["reasons"], agg["efforts"] = reasons, efforts
 
     last24 = [r for r in recs if (r.get("t") or 0) >= now - 86400]
-    lt = [r["tok_s"] for r in last24 if isinstance(r.get("tok_s"), (int, float))]
+    lt = [v for v in map(decode_tps, last24) if v is not None]
     agg["h24"] = {"n": len(last24), "gen": sum(r.get("n_gen") or 0 for r in last24),
                   "avg_tok_s": round(sum(lt) / len(lt), 1) if lt else None}
 
@@ -527,7 +543,7 @@ def aggregate(recs):
     timeline = []
     for r in tl:
         pr, dr = r.get("prompt") or 0, r.get("drafted") or 0
-        timeline.append({"t": r.get("t"), "tok_s": r.get("tok_s"), "gen": r.get("n_gen"),
+        timeline.append({"t": r.get("t"), "tok_s": decode_tps(r), "gen": r.get("n_gen"),
                          "reuse": round((r.get("reused") or 0) / pr, 4) if pr else 0,
                          "accept": round((r.get("accepted") or 0) / dr, 3) if dr else None})
 
@@ -536,7 +552,7 @@ def aggregate(recs):
         dr = r.get("drafted") or 0
         recent.append({"t": r.get("t"), "prompt": r.get("prompt"), "reused": r.get("reused"),
                        "prefilled": r.get("prefilled"), "prefill_ms": r.get("prefill_ms"),
-                       "n_gen": r.get("n_gen"), "tok_s": r.get("tok_s"), "steps": r.get("steps"),
+                       "n_gen": r.get("n_gen"), "tok_s": decode_tps(r), "steps": r.get("steps"),
                        "accept": round((r.get("accepted") or 0) / dr, 3) if dr else None,
                        "tool_calls": r.get("tool_calls"), "effort": r.get("effort"),
                        "reason": r.get("reason"), "wall_s": r.get("wall_s")})
@@ -638,6 +654,7 @@ tbody tr:last-child td{border-bottom:none}
   <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
   <div class="hdr-right">
     <select id="sel-win" class="sel" aria-label="Stats window" onchange="changePrefs()">
+      <option value="restart">Since restart</option>
       <option value="50">Last 50</option>
       <option value="200">Last 200</option>
       <option value="24h">Last 24h</option>
@@ -701,7 +718,7 @@ const AMBER='#f59e0b',BLUE='#58a6ff',GREEN='#63c78a',PURPLE='#b085f5',ORANGE='#f
 const ACTIVE_PHASES=new Set(['prefilling','decoding','vision']);
 
 let _busy=false,_switching=false,_paused=false,_lastSrv=null,_lastData=null;
-let _win=(()=>{try{return localStorage.getItem('scoria_dash_win')||'50';}catch{return '50';}})();
+let _win=(()=>{try{return localStorage.getItem('scoria_dash_win')||'restart';}catch{return 'restart';}})();
 let _pfMode=(()=>{try{return localStorage.getItem('scoria_dash_pf')||'large';}catch{return 'large';}})();
 
 function changePrefs(){
@@ -806,7 +823,7 @@ function render(d){
   const pfSub=_pfMode==='large'
     ?('best '+f0(a.prefill_tps.best)+' · all deltas '+f0(a.prefill_tps.overall)+' ('+fmt(a.prefill_tps.large_n)+' large)')
     :('best '+f0(a.prefill_tps.best)+' · &ge;256 tok '+f0(a.prefill_tps.large)+' tok/s');
-  const winTag=d.window&&d.window!=='all'?('window '+d.window+' of '+fmt(d.total_logged)):(fmt(a.h24.n)+' in last 24 h');
+  const winTag=d.window==='restart'?('since restart · '+fmt(d.total_logged)+' logged'):d.window&&d.window!=='all'?('window '+d.window+' of '+fmt(d.total_logged)):(fmt(a.h24.n)+' in last 24 h');
   $('#kpis').innerHTML=
     kpi(fmt(a.requests),'requests','<div class="s">'+winTag+'</div>')+
     kpi(fmt(a.total_gen),'tokens generated','<div class="s">'+fmt(a.total_prompt)+' prompt tokens</div>')+
@@ -1090,13 +1107,13 @@ class H(BaseHTTPRequestHandler):
             elif path == "/api/stats":
                 qs = urllib.parse.parse_qs(sp.query)
                 win = (qs.get("window") or ["all"])[0]
-                if win not in ("all", "50", "200", "24h"):
+                if win not in ("all", "50", "200", "24h", "restart"):
                     win = "all"
                 LOG.refresh()
                 all_recs = LOG.snapshot()
-                recs = filter_records(all_recs, win)
-                agg, hist, timeline, recent = aggregate(recs)
                 srv = server_info()
+                recs = filter_records(all_recs, win, started=srv.get("started"))
+                agg, hist, timeline, recent = aggregate(recs)
                 self._json(200, {"now": time.time(), "log": A.log, "window": win, "total_logged": len(all_recs),
                                  "server": srv, "cache": cache_stats(srv), "ssd": ssd_stats(),
                                  "prefix": prefix_metrics(recs), "gpu": gpu_stats(),

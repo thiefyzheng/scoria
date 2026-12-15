@@ -101,6 +101,8 @@ CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 VisionEncoder5060M = VisionEncoderCPU = compute_mrope_3d = None
 
 
+STARTED = time.time()   # wall clock at server start: the dashboard's "since restart" window
+
 class Engine:
     def __init__(self):
         cmd = [A.engine_bin, A.pack]
@@ -224,6 +226,7 @@ class Engine:
             "idle_s": round(now - self.last_used, 1) if loaded else None,
             "idle_unload_s": A.idle_unload,
             "last_load_s": self.last_load_s,
+            "started": STARTED,
         }
 
     def _watchdog(self):
