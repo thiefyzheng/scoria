@@ -1,11 +1,24 @@
+# scoria live stats & VRAM control dashboard as a systemd *user* unit (template).
+#
+# Pairs with tools/scoria-serve.service: same checkout (~/scoria, from site/install.sh),
+# same request log and SSD cache directory. Edit the paths if you installed elsewhere.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp tools/scoria-dashboard.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now scoria-dashboard   # then open http://127.0.0.1:8095
+# Listens on 127.0.0.1 only; use --host 0.0.0.0 to reach it from your LAN (there is no auth).
+
 [Unit]
 Description=scoria live stats & VRAM control dashboard
 After=network-online.target scoria-serve.service
 
 [Service]
 Type=simple
-WorkingDirectory=%h/qwen4/scoria
-ExecStart=/usr/bin/python3 tools/dashboard.py --host 0.0.0.0 --port 8095 --backend http://127.0.0.1:8090
+WorkingDirectory=%h/scoria
+ExecStart=%h/scoria/.venv/bin/python tools/dashboard.py --host 127.0.0.1 --port 8095 \
+    --backend http://127.0.0.1:8090 --log logs/serve-log.jsonl --cache-dir kvcache
 Restart=on-failure
 RestartSec=3
 
