@@ -3,7 +3,7 @@
   ██╔════╝██╔════╝██╔═══██╗██╔══██╗██║██╔══██╗
   ███████╗██║     ██║   ██║██████╔╝██║███████║   Qwen4-35B-A3B // gfx1100 // RDNA 3
   ╚════██║██║     ██║   ██║██╔══██╗██║██╔══██║   From-Scratch C++/HIP Inference Engine
-  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.1 :: Single AMD Radeon RX 7900 XTX (24 GiB)
+  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.2.0 :: Single AMD Radeon RX 7900 XTX (24 GiB)
   ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝
 
   ==========================================================================================================
@@ -47,12 +47,14 @@
     Plain Decode : ~174 tok/s  (lm_head q6g32: 967 GB/s, 427 us)
     MTP Decode   : 190 - 290 tok/s  (224.6 tok/s avg in multi-turn Pi SWE)
     Prefill      : 4,817 tok/s @ 8K (FP16 KV) // 5,050 tok/s @ 32K (INT8 KV)
+    Long Prefill : 3,672 / 2,284 / 1,364 / 1,193 tok/s @ 16K / 60K / 130K / 250K (staged QSA KV)
     1M Context   : 74.8 tok/s in 22.3 GiB VRAM (Host-RAM QSA KV, bit-exact)
 
   [ QUICK START ]
     $ git clone https://github.com/thiefyzheng/scoria.git && cd scoria
     $ cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
     $ python3 tools/serve.py --setup
+    $ python3 tools/serve.py --update      # pull + rebuild later; the server tells you when one is out
 
   [ WEIGHTS & LINKS ]
     Code         : https://github.com/thiefyzheng/scoria
