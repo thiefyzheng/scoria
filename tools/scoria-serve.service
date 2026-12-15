@@ -1,13 +1,38 @@
+# scoria OpenAI-compatible server as a systemd *user* unit (template).
+#
+# Assumes the layout site/install.sh creates when run from your home directory:
+#   ~/scoria                          checkout, built into ~/scoria/build
+#   ~/scoria/.venv                    Python virtualenv
+#   ~/scoria/Qwen4-35B-A3B-scoria     pack + tokenizer files from `serve.py --setup`
+# Installed elsewhere, or set up picked another pack/profile (desktop / ram32 with the
+# g4u5d5 pack)? Edit WorkingDirectory, the python path, the pack and --profile below.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp tools/scoria-serve.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now scoria-serve
+#   journalctl --user -u scoria-serve -f        # logs; GET http://127.0.0.1:8090/health
+# To keep it running while logged out: loginctl enable-linger "$USER"
+#
+# Vision runs on the CPU (zero XTX VRAM). It lazy-loads the BF16 ViT (model.visual.*) from
+# --model-dir's safetensors shards; pass --no-vision if that directory has none.
+# Listens on 127.0.0.1 only; use --host 0.0.0.0 to serve your LAN (there is no auth).
+
 [Unit]
 Description=scoria OpenAI-compatible inference server (Qwen4-35B-A3B)
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/qwen4/scoria
-Environment="SCORIA_5060M_LAYERS=10"
-Environment="SCORIA_5060M_MAX_CTX=32768"
-ExecStart=%h/qwen4/venv-conv/bin/python tools/serve.py %h/qwen4/packs/qwen4-35b-a3b-g5u5d5-i8g64.scoria --engine-bin build/scoria-serve --profile q5-stream --ctx 262144 --kv 8 --kv-cache-g 4096 --host 0.0.0.0 --port 8090 --vision --vision-device cuda --vision-mode bf16 --cache-dir %h/qwen4/kvcache --cache-mb 32768 --cache-ttl 86400 --engine-args="--mtp 3 --draft-vocab %h/qwen4/ref/basalt/data/draft-vocab/qwen4-mtp.txt"
+WorkingDirectory=%h/scoria
+ExecStart=%h/scoria/.venv/bin/python tools/serve.py \
+    Qwen4-35B-A3B-scoria/qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria \
+    --model-dir Qwen4-35B-A3B-scoria --profile iq5 --mtp 3 \
+    --engine-bin build/scoria-serve --host 127.0.0.1 --port 8090 \
+    --vision --vision-device cpu \
+    --cache-dir kvcache --cache-mb 32768 --cache-ttl 86400 \
+    --log logs/serve-log.jsonl
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

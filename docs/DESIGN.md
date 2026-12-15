@@ -25,9 +25,9 @@ what is actually built. Measured numbers come from [PREFILL-RESULTS.md](PREFILL-
 | Piece | What runs |
 |---|---|
 | Decode | Whole step in HIP graphs, MTP drafting. About 174 tok/s plain and 190–290 tok/s with MTP. |
-| Prefill | Chunked WMMA path (`Model::prefill_chunk`), 3.1K–4.6K tok/s for 512–32K tokens. |
+| Prefill | Chunked WMMA path (`Model::prefill_chunk`), 3.1K–5.05K tok/s for 512–32K tokens. With KV streaming, long prompts stage each QSA layer's streamed K/V in VRAM: 3,672 / 2,284 / 1,364 / 1,193 tok/s at 16K / 60K / 130K / 250K. |
 | Context | 64K–128K int8 KV in VRAM. Up to 1M with Host-RAM QSA KV streaming plus a GPU hot-group cache. |
-| Weights | `i8g64` dense. Experts are `g4u5d5`, `g5u5d5` (all-`q5g64`) or K-quant `q4k`/`q5k`/`q6k` repacked from a GGUF ([FORMAT.md](FORMAT.md)). |
+| Weights | `i8g64` dense, with `q6g32` `lm_head` and f16 hyper-connection weights as options (`--head-enc`, `--hc-up`, `--hc-down`). Experts are `iq5ks`/`iq5k` (the default `iq5` pack: 5.31 bpw, `q6g32` head, f16 hc up in layers 0–9, `q4k` MTP experts), `g4u5d5`, `g5u5d5` (all-`q5g64`) or K-quant `q4k`/`q5k`/`q6k` from a GGUF or the BF16 checkpoint ([FORMAT.md](FORMAT.md)). |
 | Host RAM | PLE n-gram table (Q8_0, mlocked, or `MADV_RANDOM` in `--no-lock` mode), token embedding, the int8/fp16 KV stream, and prefix-cache snapshots. |
 | Vision | CPU BF16 ViT by default (zero XTX VRAM). Opt-in RTX 5060M ViT with `-DSCORIA_CUDA=ON --vision-device cuda`. |
 | Serving | `scoria-serve` plus `tools/serve.py` (OpenAI API), a 512-token block SSD prefix cache, and `tools/dashboard.py`. |
@@ -44,6 +44,12 @@ VRAM is short. One shared ~132 MiB `PrefillBuf` aliases the MoE, GDN and QSA scr
 - **QSA:** batched attention reuses decode's `select_topk2`, so the attended set is identical.
 - **Staging:** CPU staging (embedding rows, 8-thread PLE gather) overlaps the previous chunk's GPU work.
 - **Last token only:** `lm_head` runs on just the last token.
+- **Long-context KV staging (b2e5054):** with KV streaming, prefill attention would read every selected token outside
+  the GPU hot-group cache from mapped host RAM, once per query token (~130 tok/s at 60K–250K). When that traffic
+  exceeds the layer's whole K/V, rows [0, pos) are copied to a VRAM buffer with one SDMA copy and the attention reads
+  it there (272 MiB at 262K int8, allocated after the prefill buffers if it fits; `SCORIA_PF_STAGE=0` disables it).
+  Logits are bit-identical. With 1024-token chunks: 16K 168 → 3,672 tok/s, 60K 137 → 2,284, 130K 131 → 1,364, 250K
+  125 → 1,193.
 
 **1M context: Host-RAM QSA KV streaming.** It is on automatically when `--ctx > 131072`, and you can force it with
 `--kv-stream` / `SCORIA_KV_STREAM=1` or a profile.
@@ -59,13 +65,20 @@ VRAM is short. One shared ~132 MiB `PrefillBuf` aliases the MoE, GDN and QSA scr
   Decode keeps 97–99% of its speed on real prompts (step-to-step group locality is about 98%), and runs at
   74.8 tok/s at 1M.
 
-**Quality profiles.** `--profile` picks a pack and runtime pair (`convert.py`, `serve.py`, `scoria-run` and
-`scoria-serve` all take the flag). With a profile, the context defaults to 256K.
+**Quality profiles.** `--profile` picks a runtime preset (`serve.py`, `scoria-run` and `scoria-serve` take all five;
+`convert.py` takes `iq5`, `q5-stream` and `q5k-max` to build the matching pack). The context defaults to 256K, except
+`ram32` (64K). `tools/setup.py` (`serve.py --setup`) recommends a pack and profile from the host's RAM and free VRAM.
 
 | Profile | Experts / dense | KV | Hot-group cache | VRAM |
 |---|---|---|---|---|
-| `q5-stream` (all-rounder) | `g5u5d5` (all `q5g64`, 5.25 bpw) / `i8g64` | streamed fp16 (int8 above 512K) | 8,192 groups | ~22.9–23.2 GiB |
+| `iq5` (default) | `iq5ks`/`iq5k` (5.31 bpw, `--imatrix`) / `i8g64`, `q6g32` head, f16 hc up in layers 0–9 | streamed int8 | 2,048 groups | ~22.6 GiB (setup asks for ≥ 22.8 GiB free) |
+| `desktop` (single XTX driving the display) | `g4u5d5` (5.0 bpw) / `i8g64` | streamed fp16 | 2,048 groups | ~21.5 GiB |
+| `ram32` (32 GiB host RAM) | `g4u5d5` (5.0 bpw) / `i8g64` | int8 in VRAM, no streaming; PLE table not mlocked | — | — |
 | `q5k-max` (max quality) | GGUF `Q5_K` (5.5 bpw, `--experts-gguf`) / `i8g64` | streamed int8 | 4,096 groups | ~23.5 GiB |
+| `q5-stream` (deprecated, archival) | `g5u5d5` (all `q5g64`, 5.25 bpw) / `i8g64` | streamed fp16 (int8 above 512K) | 8,192 groups | ~22.9–23.2 GiB |
+
+`desktop` and `ram32` set only runtime options; the experts column is the pack `tools/setup.py` pairs them with.
+`q5-stream`'s pack is superseded by `iq5` (lower KLD at the same speed) and kept for comparison.
 
 **Prefix cache (`scoria-serve`).** Requests reuse a prefix in three ways: by continuing the live GPU state, by
 rewinding to GPU slot 0, or from an LRU + TTL `PrefixCache` of host snapshots (`--cache-mb`, `--cache-ttl`).
