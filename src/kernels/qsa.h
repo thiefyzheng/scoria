@@ -326,6 +326,48 @@ __global__ void __launch_bounds__(256) prep_all(const float* __restrict__ qp, co
     }
 }
 
+// Parallel form of prep_all's indexer-key block (launch prep_all with grid.x = NH + 2 * NKV + IH to skip it) for M
+// contiguous positions pos_p[0] .. pos_p[0] + M - 1: one block per group touched, bit-identical to the serial loop.
+// A complete group takes its earlier members from C.tail (written by the previous call) and the rest from ip; the
+// trailing partial group's members are written to C.tail afterwards by prep_ik_tail (the first group may read the
+// slots it overwrites). grid ((pos_last >> 2) - (pos_first >> 2) + 1), block 256.
+__global__ void __launch_bounds__(256) prep_ik(const float* __restrict__ ip, Params P, Cache C,
+                                               const int* __restrict__ pos_p, int M, int xs,
+                                               const int* __restrict__ pos3_p = nullptr,
+                                               const int* __restrict__ rope_delta_p = nullptr) {
+    __shared__ float buf[HD], red[8];
+    const int t = threadIdx.x;
+    const int pos_first = pos_p[0], pos_last = pos_first + M - 1;
+    const int g = (pos_first >> 2) + blockIdx.x;
+    const int g0 = g * GS;
+    if (g0 + GS - 1 > pos_last) return;   // incomplete: prep_ik_tail
+    const int delta = rope_delta_p ? *rope_delta_p : 0;
+    float m = 0.f, raw = 0.f;
+    if (t < ID) {
+#pragma unroll
+        for (int i = 0; i < GS - 1; ++i) {
+            const int p = g0 + i;
+            m += (p < pos_first) ? C.tail[i * ID + t] : ip[(size_t)(p - pos_first) * xs + IH * ID + t];
+        }
+        raw = ip[(size_t)(g0 + GS - 1 - pos_first) * xs + IH * ID + t];
+        m = (m + raw) * (1.f / GS);
+    }
+    const int j0 = g0 - pos_first;
+    const int pt = (pos3_p && j0 >= 0) ? pos3_p[j0 * 3 + 0] : (g0 + delta);
+    const int ph = (pos3_p && j0 >= 0) ? pos3_p[j0 * 3 + 1] : (g0 + delta);
+    const int pw = (pos3_p && j0 >= 0) ? pos3_p[j0 * 3 + 2] : (g0 + delta);
+    const float yv = norm_rope3_128(m, P.ik_norm, pt, ph, pw, P.inv_freq, buf, red);
+    if (t < ID) C.Ik[(size_t)g * ID + t] = __float2half(yv);
+}
+// grid 1, block ID: the trailing partial group's raw indexer keys -> C.tail
+__global__ void __launch_bounds__(ID) prep_ik_tail(const float* __restrict__ ip, Cache C, const int* __restrict__ pos_p,
+                                                   int M, int xs) {
+    const int pos_first = pos_p[0], pos_last = pos_first + M - 1;
+    if ((pos_last & (GS - 1)) == GS - 1) return;
+    for (int p = max(pos_first, pos_last & ~(GS - 1)); p <= pos_last; ++p)
+        C.tail[(p & (GS - 1)) * ID + threadIdx.x] = ip[(size_t)(p - pos_first) * xs + IH * ID + threadIdx.x];
+}
+
 // score[g] = sum_h relu(iq_h . Ik[g]) / sqrt(128), g < ng. One wave per group, 8 waves per block.
 __global__ void __launch_bounds__(256) index_scores(const float* __restrict__ iq, const __half* __restrict__ Ik,
                                                     const int* __restrict__ pos_p, float* __restrict__ score, int ss = 0) {

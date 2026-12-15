@@ -692,6 +692,7 @@ int main(int argc, char** argv) {
     if (!cache_dir.empty()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
     scoria::Generator gen(m, kmax);
     m.warmup();
+    m.prefill_max();   // allocate the prefill buffers now, not on the first request
     fprintf(stderr, "scoria-serve: loaded, ctx %d, K/V %s, prefix cache %zu MiB (%s, ttl %d s)\n",
             opt.max_ctx, m.kv_int8() ? "int8" : "fp16", cache.budget_bytes >> 20,
             cache.disk_mode() ? cache.dir.c_str() : "RAM", cache.ttl_sec);

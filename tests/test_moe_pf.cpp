@@ -2,6 +2,8 @@
 //   - Tests correctness of bucket_experts_pf + moe_gateup_pf + moe_down_pf + moe_reduce_pf
 //     across FQ4/FQ5 (g4u5d5), FQ5/FQ5 (g5u5d5), FK4 (Q4_K), FK5 (Q5_K), and FK6 (Q6_K) vs f64 CPU reference.
 //   - Microbenchmarks realistic 32-tok/expert tiles (same tile shape as C=1024 prefill).
+//   - Checks the BM=128 kernels (moe_gateup_pf128 / moe_down_pf128) bit for bit against the BM=64 ones.
+//   - test_moe_pf E M [M ...]: benchmark only (BM128=1: BM=64 vs BM=128 at E experts, M tokens).
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdio>
@@ -353,7 +355,7 @@ static void test_format(const char* name) {
     HC(hipMemcpy(dSg, hSg.data(), M * 4, hipMemcpyHostToDevice));
     HC(hipMemcpy(dIds, hIds.data(), M * 8 * 4, hipMemcpyHostToDevice));
 
-    pf::bucket_experts_pf<<<1, 256>>>(M, dIds, dW, dTok, dSlot, dSW, dTiles, dNT);
+    pf::bucket_experts_pf<><<<1, 256>>>(M, dIds, dW, dTok, dSlot, dSW, dTiles, dNT);
     pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
     pf::moe_down_pf<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
     pf::moe_reduce_pf<<<dim3(moe::H / 256, M), 256>>>(dMy, dSh, moe::H, dSg, dBlk);
@@ -398,7 +400,7 @@ static void bench_moe(const char* name, int E, int M) {
     HC(hipMemset(dX, 0, (size_t)M * moe::H * 4));
     HC(hipMemcpy(dIds, hIds.data(), M * 8 * 4, hipMemcpyHostToDevice));
     HC(hipMemcpy(dW, hW.data(), M * 8 * 4, hipMemcpyHostToDevice));
-    pf::bucket_experts_pf<<<1, 256>>>(M, dIds, dW, dTok, dSlot, dSW, dTiles, dNT);
+    pf::bucket_experts_pf<><<<1, 256>>>(M, dIds, dW, dTok, dSlot, dSW, dTiles, dNT);
     HC(hipDeviceSynchronize());
 
     hipEvent_t t0, t1, t2; HC(hipEventCreate(&t0)); HC(hipEventCreate(&t1)); HC(hipEventCreate(&t2));
@@ -431,7 +433,92 @@ static void bench_moe(const char* name, int E, int M) {
     HC(hipFree(dTiles)); HC(hipFree(dEh)); HC(hipFree(dMy));
 }
 
-int main() {
+
+// BM=128 kernels (fp16 X, 128-token tiles) vs the BM=64 ones (f32 X): eh and moe_y must be bit-identical; then time both.
+template <int FG, int FU, int FD>
+static void bench_moe128(const char* name, int E, int M) {
+    std::mt19937 rng(999 + M);
+    std::uniform_int_distribution<int> edist(0, E - 1);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    HostEW hg = make_ew(FG, E, moe::F, moe::H, 11);
+    HostEW hu = make_ew(FU, E, moe::F, moe::H, 22);
+    HostEW hd = make_ew(FD, E, moe::H, moe::F, 33);
+    moe2::EW dg = upload_ew(hg), du = upload_ew(hu), dd = upload_ew(hd);
+    std::vector<int> hIds(M * 8);
+    std::vector<float> hW(M * 8), hX((size_t)M * moe::H);
+    for (auto& id : hIds) id = edist(rng);
+    for (auto& w : hW) w = 0.05f + 0.1f * (rng() % 8);
+    for (auto& x : hX) x = xdist(rng);
+    std::vector<__half> hXh(hX.size());
+    for (size_t i = 0; i < hX.size(); ++i) hXh[i] = __float2half(hX[i]);
+    float *dX = dalloc<float>(hX.size()), *dW = dalloc<float>(M * 8), *dSW = dalloc<float>(M * 8);
+    _Float16* dXh = dalloc<_Float16>(hX.size());
+    int *dIds = dalloc<int>(M * 8), *dTok = dalloc<int>(M * 8), *dSlot = dalloc<int>(M * 8), *dNT = dalloc<int>(1);
+    int *dTok2 = dalloc<int>(M * 8), *dSlot2 = dalloc<int>(M * 8), *dNT2 = dalloc<int>(1);
+    float* dSW2 = dalloc<float>(M * 8);
+    const int max_tiles = (M * 8 + 63) / 64 + 256;
+    pf::MoETile *dTiles = dalloc<pf::MoETile>(max_tiles), *dTiles2 = dalloc<pf::MoETile>(max_tiles);
+    __half *dEh = dalloc<__half>((size_t)M * 8 * moe::F), *dMy = dalloc<__half>((size_t)M * 8 * moe::H);
+    __half *dEh2 = dalloc<__half>((size_t)M * 8 * moe::F), *dMy2 = dalloc<__half>((size_t)M * 8 * moe::H);
+    HC(hipMemcpy(dX, hX.data(), hX.size() * 4, hipMemcpyHostToDevice));
+    HC(hipMemcpy(dXh, hXh.data(), hX.size() * 2, hipMemcpyHostToDevice));
+    HC(hipMemcpy(dIds, hIds.data(), M * 8 * 4, hipMemcpyHostToDevice));
+    HC(hipMemcpy(dW, hW.data(), M * 8 * 4, hipMemcpyHostToDevice));
+    pf::bucket_experts_pf<64><<<1, 256>>>(M, dIds, dW, dTok, dSlot, dSW, dTiles, dNT);
+    pf::bucket_experts_pf<128><<<1, 256>>>(M, dIds, dW, dTok2, dSlot2, dSW2, dTiles2, dNT2);
+    auto run64 = [&]() {
+        pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh);
+        pf::moe_down_pf<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy);
+    };
+    auto gu128 = [&]() {
+        pf::moe_gateup_pf128<FG, FU><<<dim3(moe::F / 64, max_tiles), 256>>>(dg, du, dXh, moe::H, dTok2, dTiles2, dNT2, dEh2);
+    };
+    auto dn128 = [&]() {
+        pf::moe_down_pf128<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh2, dTok2, dSlot2, dSW2, dTiles2, dNT2, dMy2);
+    };
+    run64(); gu128(); dn128();
+    HC(hipDeviceSynchronize());
+    // eh rows are in sorted order (which differs between the two bucketings): compare moe_y (indexed by token, slot)
+    std::vector<uint16_t> y1((size_t)M * 8 * moe::H), y2(y1.size());
+    HC(hipMemcpy(y1.data(), dMy, y1.size() * 2, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(y2.data(), dMy2, y2.size() * 2, hipMemcpyDeviceToHost));
+    size_t nd = 0;
+    for (size_t i = 0; i < y1.size(); ++i) nd += y1[i] != y2[i];
+    printf("moe_pf128 %-8s (E=%d M=%d): moe_y vs BM=64: %s (%zu of %zu differ)\n", name, E, M, nd ? "FAIL" : "PASS", nd, y1.size());
+    hipEvent_t t0, t1; HC(hipEventCreate(&t0)); HC(hipEventCreate(&t1));
+    auto timeit = [&](auto f) {
+        for (int i = 0; i < 3; ++i) f();
+        HC(hipEventRecord(t0));
+        for (int i = 0; i < 20; ++i) f();
+        HC(hipEventRecord(t1)); HC(hipEventSynchronize(t1));
+        float ms; HC(hipEventElapsedTime(&ms, t0, t1));
+        return ms * 1000.0 / 20;
+    };
+    const double g64 = timeit([&]() { pf::moe_gateup_pf<FG, FU><<<dim3(moe::F / 32, max_tiles), 256>>>(dg, du, dX, moe::H, dTok, dTiles, dNT, dEh); });
+    const double d64 = timeit([&]() { pf::moe_down_pf<FD><<<dim3(moe::H / 128, max_tiles), 256>>>(dd, dEh, dTok, dSlot, dSW, dTiles, dNT, dMy); });
+    const double g128 = timeit(gu128), d128 = timeit(dn128);
+    const double gf = 2.0 * 2.0 * (double)M * 8 * moe::F * moe::H, df = 2.0 * (double)M * 8 * moe::H * moe::F;
+    printf("  gateup BM64 %.1f us (%.1f TF) BM128 %.1f us (%.1f TF) | down BM64 %.1f us (%.1f TF) BM128 %.1f us (%.1f TF)\n",
+           g64, gf / g64 / 1e6, g128, gf / g128 / 1e6, d64, df / d64 / 1e6, d128, df / d128 / 1e6);
+    if (nd) exit(1);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {   // test_moe_pf E M [M ...]: benchmark only (pack G formats and g5u5d5), e.g. 256 1024 8192 32768
+        const int E = atoi(argv[1]);
+        for (int i = 2; i < argc; ++i) {
+            if (getenv("BM128")) {
+                bench_moe128<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5KS/K", E, atoi(argv[i]));
+                bench_moe128<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5", E, atoi(argv[i]));
+                bench_moe128<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", E, atoi(argv[i]));
+                bench_moe128<moe2::FK5, moe2::FK5, moe2::FK5>("Q5_K", E, atoi(argv[i]));
+                continue;
+            }
+            bench_moe<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5KS/K", E, atoi(argv[i]));
+            bench_moe<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5", E, atoi(argv[i]));
+        }
+        return 0;
+    }
     test_format<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5 (q4g32/q5g64)");
     test_format<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5 (q5g64)");
     test_format<moe2::FK4, moe2::FK4, moe2::FK4>("Q4_K");
@@ -455,5 +542,9 @@ int main() {
     bench_moe<moe2::FI5S, moe2::FI5S, moe2::FI5S>("IQ5_KS", 32, 128);
     bench_moe<moe2::FI5K, moe2::FI5K, moe2::FI5K>("IQ5_K", 32, 128);
     bench_moe<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 32, 512);
+    // BM=128 kernels (fp16 X): bit-identical to the BM=64 path (which the f64 reference checks above)
+    bench_moe128<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5KS/K", 16, 2048);
+    bench_moe128<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5", 16, 2048);
+    bench_moe128<moe2::FK6, moe2::FK6, moe2::FK6>("Q6_K", 16, 2048);
     return 0;
 }
