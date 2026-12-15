@@ -25,7 +25,7 @@ what is actually built. Measured numbers come from [PREFILL-RESULTS.md](PREFILL-
 | Piece | What runs |
 |---|---|
 | Decode | Whole step in HIP graphs, MTP drafting. About 174 tok/s plain and 190–290 tok/s with MTP. |
-| Prefill | Chunked WMMA path (`Model::prefill_chunk`), 3.1K–5.05K tok/s for 512–32K tokens. With KV streaming, long prompts stage each QSA layer's streamed K/V in VRAM: 3,672 / 2,284 / 1,364 / 1,193 tok/s at 16K / 60K / 130K / 250K. |
+| Prefill | Chunked WMMA path (`Model::prefill_chunk`): macro batches of up to 8,192 tokens (routed experts once per batch, BM = 128 grouped MoE kernels; everything else in 1,024-token sub-chunks). `--profile iq5` (262K ctx, KV streamed): 3,394 / 5,334 / 5,760 / 5,542 / 5,221 / 4,597 / 3,782 tok/s at 512 / 2K / 8K / 32K / 61K / 131K / 250K. With MTP loaded, long prompts borrow the MTP experts' VRAM: 4,255 / 4,215 / 3,758 / 3,126 tok/s at 32K / 64K / 131K / 250K. See [EXP-PREFILL-UB.md](EXP-PREFILL-UB.md). |
 | Context | 64K–128K int8 KV in VRAM. Up to 1M with Host-RAM QSA KV streaming plus a GPU hot-group cache. |
 | Weights | `i8g64` dense, with `q6g32` `lm_head` and f16 hyper-connection weights as options (`--head-enc`, `--hc-up`, `--hc-down`). Experts are `iq5ks`/`iq5k` (the default `iq5` pack: 5.31 bpw, `q6g32` head, f16 hc up in layers 0–9, `q4k` MTP experts), `g4u5d5`, `g5u5d5` (all-`q5g64`) or K-quant `q4k`/`q5k`/`q6k` from a GGUF or the BF16 checkpoint ([FORMAT.md](FORMAT.md)). |
 | Host RAM | PLE n-gram table (Q8_0, mlocked, or `MADV_RANDOM` in `--no-lock` mode), token embedding, the int8/fp16 KV stream, and prefix-cache snapshots. |

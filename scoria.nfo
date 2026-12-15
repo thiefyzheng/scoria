@@ -46,8 +46,8 @@
   [ MEASURED NUMBERS (SINGLE RX 7900 XTX) ]
     Plain Decode : ~174 tok/s  (lm_head q6g32: 967 GB/s, 427 us)
     MTP Decode   : 190 - 290 tok/s  (224.6 tok/s avg in multi-turn Pi SWE)
-    Prefill      : 4,817 tok/s @ 8K (FP16 KV) // 5,050 tok/s @ 32K (INT8 KV)
-    Long Prefill : 3,672 / 2,284 / 1,364 / 1,193 tok/s @ 16K / 60K / 130K / 250K (staged QSA KV)
+    Prefill      : 5,760 tok/s @ 8K // 5,542 tok/s @ 32K  (--profile iq5, 262K ctx, 8K-token batches)
+    Long Prefill : 5,221 / 4,597 / 3,782 tok/s @ 61K / 131K / 250K // with MTP 3: 3,126 tok/s @ 250K
     1M Context   : 74.8 tok/s in 22.3 GiB VRAM (Host-RAM QSA KV, bit-exact)
 
   [ QUICK START ]
