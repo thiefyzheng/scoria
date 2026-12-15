@@ -132,6 +132,7 @@ class Engine:
         self.phase = "unloaded"
         self.phase_since = time.monotonic()
         self.phase_detail = {}
+        self.last_drained = None   # set by _drain_locked() from the cancelled pass's closing D line (think budget)
         if not A.lazy_load:
             with self.lock:
                 self._start_locked()
@@ -327,7 +328,10 @@ class Engine:
     def _drain_locked(self):
         """The caller abandoned a generation early (stop string hit, client disconnected). Send 'C' so scoria-serve
         aborts decoding immediately, then consume any already-buffered T lines up to the closing D/E so the next
-        request never reads this one's tail. Caller holds self.lock."""
+        request never reads this one's tail. Caller holds self.lock.
+        Sets self.last_drained to the drained tail + stats only when the drain ends on a full D line; it is cleared
+        first, so an EOF / E / failed drain never leaves a previous request's tail for the caller to resume from."""
+        self.last_drained = None
         self.set_phase("draining", dict(self.phase_detail))
         try:
             try:
@@ -768,6 +772,7 @@ def init(argv=None):
         ap.error("the following arguments are required: pack (or pass --setup)")
     if A.ctx is None:
         A.ctx = default_ctx(A.profile)
+    A.think_budget = max(0, A.think_budget)   # negative = disabled, same as 0
     from transformers import AutoTokenizer
     TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
     sys.path.insert(0, A.model_dir)
@@ -1005,6 +1010,7 @@ class H(BaseHTTPRequestHandler):
                 budget = int(body.get("think_budget", A.think_budget)) if thinking else 0
             except (TypeError, ValueError):
                 budget = A.think_budget if thinking else 0
+            budget = max(0, budget)   # negative (CLI or request) = disabled, not "over budget on the first token"
             if vision_arg is not None:   # the engine consumes the image embeddings file: a resume could not resend it
                 budget = 0
             ctx, left = prompt, max_new
