@@ -6,6 +6,8 @@ fails=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
 step() { echo; echo "=== $*"; }
+# the build and the server stay off the desktop's cores (rootless podman cannot set a cpuset; affinity is inherited)
+[ -n "${TEST_CPUS:-}" ] && taskset -p -c "$TEST_CPUS" $$ > /dev/null
 D=/root/scoria
 MD=$D/Qwen4-35B-A3B-scoria
 
