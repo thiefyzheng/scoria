@@ -25,7 +25,8 @@ mkdir -p "$OUT"
 # what install.sh clones: this checkout's HEAD as a bundle (works from a worktree too)
 br=$(git -C "$REPO" rev-parse --abbrev-ref HEAD)
 head=$(git -C "$REPO" rev-parse HEAD)
-git -C "$REPO" bundle create -q "$OUT/src.bundle" "$head" "$br" 2>/dev/null || git -C "$REPO" bundle create -q "$OUT/src.bundle" HEAD "$br"
+git -C "$REPO" bundle create -q "$OUT/src.bundle" HEAD "$br"
+[ "$(git -C "$REPO" rev-parse HEAD)" = "$head" ] || { echo "HEAD moved while bundling; re-run" >&2; exit 2; }
 
 podman build -q -t "$IMAGE" -f "$HERE/Containerfile" "$HERE" >/dev/null
 
