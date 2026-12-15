@@ -904,10 +904,12 @@ int main(int argc, char** argv) {
             snap_tokens = prompt;
             snap_vis_hashes = cur_vis_hashes;
             live_vis_hashes = cur_vis_hashes;
+            // The prompt's host checkpoint is saved after the reply (below): copying the state and writing it to
+            // the SSD took 90-300 ms, and the first token waited for it.
+            bool save_prompt = false;
             if (!has_vis) {
-                if (cache.enabled() && n_prompt >= 256 && (n_prompt - reused >= 128 || !cache.has_prefix(prompt, n_prompt))) {
-                    cache.put(m.save_host());
-                }
+                save_prompt = cache.enabled() && n_prompt >= 256 &&
+                              (n_prompt - reused >= 128 || !cache.has_prefix(prompt, n_prompt));
                 recent_prompts.push_back(prompt);
                 if (recent_prompts.size() > 16) recent_prompts.pop_front();
             }
@@ -945,6 +947,7 @@ int main(int argc, char** argv) {
             const char* reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
             printf("D %s %d %.1f %d %d %d\n", reason, st.n_gen, st.decode_ms, st.rounds, st.drafted, st.accepted);
             fflush(stdout);
+            if (save_prompt && m.snapshot_pos(0) == n_prompt) cache.put(m.save_host(0));
             if (getenv("SCORIA_VERBOSE"))
                 fprintf(stderr, "spec: verify %.1f commit %.1f catch-up %.1f chain %.1f ms over %d rounds\n", st.t_verify,
                         st.t_commit, st.t_catch, st.t_chain, st.rounds);

@@ -117,7 +117,10 @@ public:
     void restore(int slot);
     int snapshot_pos(int slot) const { return slot < (int)snaps_.size() ? snaps_[slot].pos : -1; }
     // Full host-RAM checkpoint (recurrent state + QSA/MTP KV caches for [0..pos)). Zero VRAM cost.
-    HostSnapshot save_host() const;
+    // slot >= 0 builds it for snapshot(slot)'s position instead of the live one: the KV below that position is
+    // append-only, and snapshot() also keeps the parts decode overwrites (QSA tails, last residual), so the
+    // server can save the prompt's state after the reply has gone out.
+    HostSnapshot save_host(int slot = -1) const;
     void restore_host(const HostSnapshot& snap);
     // Vision input hooks: override embed_tokens for IMAGE_TOKEN_ID (248056) and supply 3D mRoPE positions.
     static constexpr int IMAGE_TOKEN_ID = 248056;
@@ -284,6 +287,9 @@ private:
     size_t bor_used_ = 0;   // bytes of the region the borrowed set covers (the copy-back restores only these)
     void* bor_host_ = nullptr;
     bool bor_dirty_ = false;
+    bool bor_full_ = false;        // the whole borrowed set was used (else only rows of its KV staging buffer)
+    int bor_lo_ = 0, bor_hi_ = 0;  // staging rows [lo, hi) written since the last bor_restore()
+    void bor_mark_stage(int r0, int r1);
     void bor_restore();   // copy the MTP experts back (stream-ordered) if a prefill overwrote them
     int moe_t128_ = 2048;   // prefill calls of at least this many tokens use the BM=128 MoE kernels (SCORIA_PF_T128)
     std::unique_ptr<CudaStage> cuda_;
@@ -315,7 +321,12 @@ private:
     int *chain_pos_ = nullptr, *chain_pos_pin_ = nullptr, *chain_out_ = nullptr, *chain_out_pin_ = nullptr;
     float *tk_pv_ = nullptr, *tk_ov_ = nullptr, *tk_hv_ = nullptr;
     int *tk_pi_ = nullptr, *tk_oi_ = nullptr, *tk_hi_ = nullptr;
-    struct Snap { int pos = -1; std::vector<float*> bufs; };
+    struct Snap {
+        int pos = -1, rope_delta = 0;
+        std::vector<float*> bufs, tails;   // recurrent state; QSA/MTP tail per attention layer
+        float* res = nullptr;              // b_.res[0] (hc::HD floats), when b_ is allocated
+        bool has_res = false;
+    };
     std::vector<Snap> snaps_;
     std::vector<std::pair<float*, size_t>> state_bufs() const;   // every recurrent buffer and its float count
     std::map<int, hipGraphExec_t> bgraph_;   // key M * 2 + parity0

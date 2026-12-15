@@ -845,8 +845,21 @@ void Model::snapshot(int slot) {
     if (s.bufs.empty()) for (auto& [p, n] : bufs) s.bufs.push_back(dalloc<float>(n));
     for (size_t i = 0; i < bufs.size(); ++i)
         HIPCHECK(hipMemcpyAsync(s.bufs[i], bufs[i].first, bufs[i].second * 4, hipMemcpyDeviceToDevice, st_));
+    // the pieces of a host checkpoint at this position that decode overwrites (see save_host(slot))
+    std::vector<const LayerW*> att;
+    for (const auto* w : L_) if (!w->gdn) att.push_back(w);
+    if (mtp_) att.push_back(mtp_);
+    if (s.tails.empty()) for (size_t i = 0; i < att.size(); ++i) s.tails.push_back(dalloc<float>(qsa::GS * qsa::ID));
+    for (size_t i = 0; i < att.size(); ++i)
+        HIPCHECK(hipMemcpyAsync(s.tails[i], att[i]->qc.tail, (size_t)qsa::GS * qsa::ID * 4, hipMemcpyDeviceToDevice, st_));
+    s.has_res = b_.ok && b_.res;
+    if (s.has_res) {
+        if (!s.res) s.res = dalloc<float>(hc::HD);
+        HIPCHECK(hipMemcpyAsync(s.res, b_.res, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+    }
     HIPCHECK(hipStreamSynchronize(st_));
     s.pos = (int)tokens_.size();
+    s.rope_delta = rope_delta_;
 }
 
 void Model::restore(int slot) {
@@ -861,14 +874,20 @@ void Model::restore(int slot) {
     logits_valid_ = false;
 }
 
-HostSnapshot Model::save_host() const {
+HostSnapshot Model::save_host(int slot) const {
     join_commit();
+    const Snap* sl = nullptr;
+    if (slot >= 0) {
+        if (slot >= (int)snaps_.size() || snaps_[slot].pos < 0 || snaps_[slot].pos > (int)tokens_.size())
+            throw std::runtime_error("save_host: empty slot");
+        sl = &snaps_[slot];
+    }
     HostSnapshot snap;
-    snap.pos = (int)tokens_.size();
-    snap.rope_delta = rope_delta_;
+    snap.pos = sl ? sl->pos : (int)tokens_.size();
+    snap.rope_delta = sl ? sl->rope_delta : rope_delta_;
     snap.kv8 = kv8_;
     snap.has_mtp = (mtp_ != nullptr);
-    snap.tokens = tokens_;
+    snap.tokens.assign(tokens_.begin(), tokens_.begin() + snap.pos);
 
     // 1. Recurrent states (GDN conv[0..1], rec + PLE state)
     const auto bufs = state_bufs();
@@ -876,15 +895,16 @@ HostSnapshot Model::save_host() const {
     for (auto& [p, n] : bufs) tot_f += n;
     snap.state.resize(tot_f);
     size_t off_f = 0;
-    for (auto& [p, n] : bufs) {
-        HIPCHECK(hipMemcpyAsync(snap.state.data() + off_f, p, n * 4, hipMemcpyDeviceToHost, st_));
+    for (size_t i = 0; i < bufs.size(); ++i) {
+        const auto [p, n] = bufs[i];
+        HIPCHECK(hipMemcpyAsync(snap.state.data() + off_f, sl ? sl->bufs[i] : p, n * 4, hipMemcpyDeviceToHost, st_));
         off_f += n;
     }
 
     // 2. Last token residual (b_.res[0]) if allocated
-    if (b_.ok && b_.res) {
+    if (sl ? sl->has_res : (b_.ok && b_.res)) {
         snap.last_res.resize(hc::HD);
-        HIPCHECK(hipMemcpyAsync(snap.last_res.data(), b_.res, hc::HD * 4, hipMemcpyDeviceToHost, st_));
+        HIPCHECK(hipMemcpyAsync(snap.last_res.data(), sl ? sl->res : b_.res, hc::HD * 4, hipMemcpyDeviceToHost, st_));
     }
 
     // 3. QSA (+ optional MTP) KV caches for positions [0 .. pos)
@@ -903,7 +923,8 @@ HostSnapshot Model::save_host() const {
     snap.kv_blob.resize(qsa_layers.size() * per_layer);
     uint8_t* dst = snap.kv_blob.data();
     const hipMemcpyKind kv_d2h = kv_stream_ ? hipMemcpyHostToHost : hipMemcpyDeviceToHost;
-    for (const LayerW* w : qsa_layers) {
+    for (size_t li = 0; li < qsa_layers.size(); ++li) {
+        const LayerW* w = qsa_layers[li];
         if (kv8_) {
             if (kv_bytes) {
                 const int8_t* k8 = kv_stream_ ? w->qc.H_K8 : w->qc.K8;
@@ -926,7 +947,8 @@ HostSnapshot Model::save_host() const {
         if (ik_bytes) {
             HIPCHECK(hipMemcpyAsync(dst, w->qc.Ik, ik_bytes, hipMemcpyDeviceToHost, st_)); dst += ik_bytes;
         }
-        HIPCHECK(hipMemcpyAsync(dst, w->qc.tail, tail_bytes, hipMemcpyDeviceToHost, st_)); dst += tail_bytes;
+        HIPCHECK(hipMemcpyAsync(dst, sl ? sl->tails[li] : w->qc.tail, tail_bytes, hipMemcpyDeviceToHost, st_));
+        dst += tail_bytes;
     }
     HIPCHECK(hipStreamSynchronize(st_));
     return snap;
@@ -1874,6 +1896,7 @@ struct Model::PrefillBuf {
     };
     UW own, big;
     bool has_big = false, big_on = false;   // big set exists / is active (chosen by prefill_max)
+    bool stage_only = false;   // own set + the big set's KV staging buffer (short prompts past the GPU KV cache)
     // the active set (a copy of own or big)
     int cap = 512;   // U: tokens per prefill_chunk call
     int sub = 512;   // S: tokens per sub-chunk (<= cap)
@@ -1922,9 +1945,14 @@ int Model::prefill_max(int prompt_len, int from) {
     // (5060M pipeline: its calls stay at S tokens, so only when the KV staging is needed: past the GPU KV cache)
     const bool pipe = cuda_ && (prompt_len <= 0 || (from == 0 && prompt_len <= cuda_max_ctx_));
     const int bmin = getenv("SCORIA_PF_BORROW_MIN") ? atoi(getenv("SCORIA_PF_BORROW_MIN")) : 4096;
-    p->big_on = p->has_big && bmin >= 0 && prompt_len - from >= bmin &&
-                (!pipe || (p->big.stK && !p->own.stK && prompt_len > kv_cache_g_ * qsa::GS));
+    const bool big_stages = p->has_big && p->big.stK && !p->own.stK;   // staging lives only in the borrowed set
+    const bool past_cache = prompt_len > kv_cache_g_ * qsa::GS;
+    p->big_on = p->has_big && bmin >= 0 && prompt_len - from >= bmin && (!pipe || (big_stages && past_cache));
+    // shorter prompts past the GPU KV cache borrow only the staging buffer: the attention reads VRAM instead of
+    // mapped host RAM (a 300-token turn at 20K context: 880 -> ~130 ms), and only the staged rows are copied back
+    p->stage_only = !p->big_on && !pipe && big_stages && past_cache && bmin >= 0;
     p->use(p->big_on ? p->big : p->own);
+    if (p->stage_only) { p->stK = p->big.stK; p->stV = p->big.stV; p->stKs = p->big.stKs; p->stVs = p->big.stVs; }
     // the 5060M two-stage pipeline (cold prompts up to cuda_max_ctx_) takes sub-chunk-sized calls
     if (pipe) return p->sub;
     return p->cap;
@@ -1932,8 +1960,29 @@ int Model::prefill_max(int prompt_len, int from) {
 
 void Model::bor_restore() {
     if (!bor_dirty_) return;
-    HIPCHECK(hipMemcpyAsync(bor_, bor_host_, bor_used_, hipMemcpyHostToDevice, st_));
-    bor_dirty_ = false;
+    if (bor_full_) {
+        HIPCHECK(hipMemcpyAsync(bor_, bor_host_, bor_used_, hipMemcpyHostToDevice, st_));
+    } else if (bor_hi_ > bor_lo_) {   // only the staging rows written: the K, V (and scale) buffers' row ranges
+        const PrefillBuf* p = pf_;
+        const size_t kv_row = (size_t)qsa::NKV * qsa::HD * (kv8_ ? 1 : 2), sc_row = (size_t)qsa::NKV * qsa::KVNG * 2;
+        auto put = [&](const void* buf, size_t row) {
+            if (!buf) return;
+            const size_t off = (const uint8_t*)buf - bor_ + bor_lo_ * row, n = (size_t)(bor_hi_ - bor_lo_) * row;
+            HIPCHECK(hipMemcpyAsync(bor_ + off, (const uint8_t*)bor_host_ + off, n, hipMemcpyHostToDevice, st_));
+        };
+        put(p->big.stK, kv_row);
+        put(p->big.stV, kv_row);
+        if (kv8_) { put(p->big.stKs, sc_row); put(p->big.stVs, sc_row); }
+    }
+    bor_dirty_ = bor_full_ = false;
+    bor_lo_ = bor_hi_ = 0;
+}
+
+void Model::bor_mark_stage(int r0, int r1) {
+    if (!pf_ || !pf_->stage_only || r1 <= r0) return;
+    if (!bor_dirty_ || bor_hi_ <= bor_lo_) { bor_lo_ = r0; bor_hi_ = r1; }
+    else { bor_lo_ = std::min(bor_lo_, r0); bor_hi_ = std::max(bor_hi_, r1); }
+    bor_dirty_ = true;
 }
 
 void Model::alloc_prefill() {
@@ -2130,7 +2179,9 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     if (pos0 != (int)tokens_.size()) throw std::runtime_error("prefill_chunk: positions must be fed in order");
     if (pos0 + n > opt_.max_ctx) throw std::runtime_error("prefill_chunk: context full");
     PrefillBuf* p = pf_;
-    if (p->big_on) bor_dirty_ = true;   // the MTP experts' VRAM is overwritten; bor_restore() before the next draft
+    if (p->big_on) bor_dirty_ = bor_full_ = true;   // the MTP experts' VRAM is overwritten; bor_restore() before the next draft
+    // staging only: rows [0, pos0 + n) at most (the prefix copy and the new rows)
+    bor_mark_stage(0, pos0 + n);
     for (int t = 0; t < n; ++t) tokens_.push_back(tokens[t]);
     logits_valid_ = false;
     blogits_m_ = -1;
@@ -2646,9 +2697,11 @@ void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
         qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(q, k, v, ix, mtp_->qp, pqc,
                                                                                   p->pos + s0, qf, qgate, p->iq, TS);
         const int sp0 = pos0 + s0;
-        if (spill)
+        if (spill) {
             kv_copy_rows(mtp_->hK, mtp_->hV, mtp_->hKs, mtp_->hVs, p->stK, p->stV, p->stKs, p->stVs, kv8_, sp0, sp0 + m,
                          hipMemcpyDeviceToHost, st_);
+            bor_mark_stage(sp0, sp0 + m);
+        }
         qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(ix, mtp_->qp, mtp_->qc, p->pos + s0, m, TS);
         qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, mtp_->qc, p->pos + s0, m, TS);
     }
