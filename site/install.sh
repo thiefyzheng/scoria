@@ -66,7 +66,7 @@ echo "==> Installing Python dependencies"
 echo ""
 echo "==> Running scoria hardware setup wizard"
 if (exec </dev/tty) 2>/dev/null; then
-    PATH="$INSTALL_DIR/.venv/bin:$PATH" .venv/bin/python tools/serve.py --setup "$@" < /dev/tty
+    PATH="$PWD/.venv/bin:$PATH" .venv/bin/python tools/serve.py --setup "$@" < /dev/tty
 else
-    PATH="$INSTALL_DIR/.venv/bin:$PATH" .venv/bin/python tools/serve.py --setup --dry-run
+    PATH="$PWD/.venv/bin:$PATH" .venv/bin/python tools/serve.py --setup --dry-run
 fi
