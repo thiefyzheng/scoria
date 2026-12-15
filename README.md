@@ -4,7 +4,7 @@ A C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`
 
 Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for RDNA 3 — no FP8/FP4 hardware, just `v_wmma_f32_16x16x16_f16`, 96 MiB Infinity Cache (MALL), and hand-tuned HIP kernels.
 
-## Performance (single RX 7900 XTX, 24 GiB — no offload)
+## Performance (single RX 7900 XTX, 24 GiB — no 2nd-GPU offload)
 
 | Workload | scoria | Reference (`llama.cpp` Vulkan, same card) |
 |---|---:|---:|
