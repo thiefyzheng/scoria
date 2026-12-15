@@ -40,7 +40,7 @@ cmd=$(sed -n '/^ExecStart=/,/^[A-Z][a-zA-Z]*=/p' $D/tools/scoria-serve.service |
 cmd=${cmd//%h/\/root}
 echo "$cmd"
 cd $D
-mkdir -p /out/home-cache
+rm -rf /out/home-cache; mkdir -p /out/home-cache   # /out outlives the container: start from a first-ever start
 XDG_CACHE_HOME=/out/home-cache bash -c "exec $cmd" > /out/serve.log 2>&1 &
 spid=$!
 up=0
@@ -77,7 +77,7 @@ fi
 sleep 3   # the notices come from background threads
 grep -E "^==>" /out/serve.log
 grep -q "update is available" /out/serve.log && fail "update notice on the current commit" || pass "no update notice"
-grep -q "better pack\|no longer fits" /out/serve.log && fail "pack notice on matching hardware" || pass "no pack notice"
+grep -q "better pack\|does not fit\|newer .* is published" /out/serve.log && fail "pack notice on matching hardware" || pass "no pack notice"
 [ -f /out/home-cache/scoria/hardware.json ] && pass "hardware fingerprint recorded" || fail "no hardware.json"
 kill $spid 2>/dev/null; wait $spid 2>/dev/null
 
@@ -88,10 +88,11 @@ grep -qE "ram32" /out/setup31.log && pass "wizard recommends ram32 at 31 GiB" ||
 out=$(cd $D/tools && XDG_CACHE_HOME=/out/home-cache SCORIA_MEMINFO=/tmp/meminfo31 $D/.venv/bin/python -c "
 import pack_check
 hw = pack_check.read_hardware()
-print('\n'.join(pack_check.check('$MD/$PACK_NAME', 'iq5', hw, files=pack_check.hf_files())))")
+import packs
+print('\n'.join(pack_check.check('$MD/$PACK_NAME', 'iq5', hw, manifest=packs.manifest(), tree=packs.published())))")
 echo "$out"
 echo "$out" | grep -q "Hardware changed.*RAM" && pass "RAM change reported" || fail "no RAM change line"
-echo "$out" | grep -q "no longer fits" && pass "fit warning at 31 GiB" || fail "no fit warning at 31 GiB"
+echo "$out" | grep -q "does not fit" && pass "fit warning at 31 GiB" || fail "no fit warning at 31 GiB"
 
 step "6. update command on the installed checkout"
 git -C $D remote set-url origin https://github.com/thiefyzheng/scoria.git

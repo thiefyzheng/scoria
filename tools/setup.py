@@ -18,6 +18,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import packs  # noqa: E402  (tools/packs.py: the pack manifest)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
@@ -45,11 +48,7 @@ SUPPORT_FILES = (
 
 # Exact .scoria pack sizes in bytes (as published on Hugging Face). The support files
 # (tokenizer/config) add only a few MB on top.
-PACK_SIZE_BYTES = {
-    PACK_IQ5: 47_951_664_384,   # 47.95 GB / 44.7 GiB
-    PACK_Q5: 46_952_080_640,    # 46.95 GB / 43.7 GiB
-    PACK_Q4: 46_814_311_680,    # 46.81 GB / 43.6 GiB
-}
+PACK_SIZE_BYTES = {p["file"]: p["size"] for p in packs.shipped()["packs"] if p.get("size")}   # from tools/packs.json
 DISK_HEADROOM_GIB = 5.0        # temp files during download + slack
 MIN_DISK_GIB = 50.0            # free space recommended for the default iq5 pack
 RAM_THRESHOLD_GIB = 44.0
@@ -231,39 +230,25 @@ def detect_hardware(target_dir=DEFAULT_DIR, repo_root=ROOT):
     }
 
 
-def recommend(hw):
-    """Recommend a .scoria pack and serve.py --profile for the detected hardware."""
-    ram_gib = hw.get("ram_gib")
-    vram_free_gib = hw.get("vram_free_gib")
-
-    if ram_gib is not None and ram_gib < RAM_THRESHOLD_GIB:
-        return {
-            "pack": PACK_Q4,
-            "profile": "ram32",
-            "reason": (
-                f"Host RAM is {ram_gib:.1f} GiB (< {RAM_THRESHOLD_GIB:.0f} GiB): "
-                "ram32 avoids the 20.3 GiB PLE mlock and uses VRAM-only 65K INT8 KV "
-                "with the smaller g4u5d5 pack."
-            ),
-        }
-    if vram_free_gib is not None and vram_free_gib < VRAM_DESKTOP_THRESHOLD_GIB:
-        return {
-            "pack": PACK_Q4,
-            "profile": "desktop",
-            "reason": (
-                f"Free VRAM is {vram_free_gib:.1f} GiB (< {VRAM_DESKTOP_THRESHOLD_GIB:.1f} GiB, "
-                "likely a no-iGPU desktop compositor using VRAM): desktop keeps full FP16 KV "
-                "in host RAM with a 2048-group GPU cache (~21.5 GiB total VRAM with g4u5d5)."
-            ),
-        }
-    return {
-        "pack": PACK_IQ5,
-        "profile": "iq5",
-        "reason": (
-            "Sufficient host RAM and free VRAM for the default 5.31 bpw IQ5_KS/IQ5_K pack "
-            "with 262K INT8 KV streaming (2048-group GPU cache)."
-        ),
-    }
+def recommend(hw, manifest=None):
+    """Recommend a .scoria pack and serve.py --profile for the detected hardware, from the pack manifest
+    (tools/packs.json, or the live copy from Hugging Face the wizard passes in): the newest-generation pack whose
+    hardware target matches."""
+    m = manifest or packs.shipped()
+    rec = packs.recommend(hw, m)
+    if rec is None:   # no target matches (a manifest without one for this machine): the default pack
+        d = next((p for p in m["packs"] if p.get("status") == "default"), None) or {"file": PACK_IQ5}
+        prof = (d.get("targets") or [{"profile": "iq5"}])[0]["profile"]
+        rec = {"pack": d["file"], "profile": prof, "reason": "No hardware target in the pack manifest matches this "
+               "machine; this is the default pack.", "target": "", "generation": int(d.get("generation", 0))}
+    seen = []
+    if hw.get("ram_gib") is not None:
+        seen.append(f"RAM {hw['ram_gib']:.1f} GiB")
+    if hw.get("vram_free_gib") is not None:
+        seen.append(f"free VRAM {hw['vram_free_gib']:.1f} GiB")
+    if seen:
+        rec["reason"] = rec["reason"] + " (this machine: " + ", ".join(seen) + ")"
+    return rec
 
 
 def build_download_cmd(hf_repo, target_dir, pack, cli="hf"):
@@ -304,7 +289,11 @@ def _fmt_gib(val):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     hw = detect_hardware(target_dir=args.dir)
-    rec = recommend(hw)
+    m = packs.manifest()   # the live one from Hugging Face when reachable: new packs need no code update
+    for p in m["packs"]:
+        if p.get("size"):
+            PACK_SIZE_BYTES[p["file"]] = p["size"]
+    rec = recommend(hw, m)
 
     dl_cmd_display = build_download_cmd(args.hf_repo, args.dir, rec["pack"], cli="hf")
     serve_cmd = build_serve_cmd(args.dir, rec["pack"], rec["profile"])

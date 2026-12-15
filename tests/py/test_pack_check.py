@@ -12,7 +12,7 @@ import setup  # noqa: E402
 BIG = {"ram_gib": 62.2, "vram_total_gib": 24.0, "vram_free_gib": 23.5, "gpu_card": "card0"}   # iGPU drives the display
 DESK = dict(BIG, vram_free_gib=21.0)                                                          # XTX drives the desktop
 SMALL = dict(BIG, ram_gib=31.2)                                                               # 32 GB RAM
-ALL = {setup.PACK_IQ5, setup.PACK_Q4, setup.PACK_Q5}
+ALL = {f: {"size": 1, "sha256": None} for f in (setup.PACK_IQ5, setup.PACK_Q4, setup.PACK_Q5)}
 
 
 @pytest.fixture(autouse=True)
@@ -21,8 +21,8 @@ def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
 
-def run(pack, profile, hw, files=ALL):
-    return pc.check("/m/" + pack, profile, hw, files=files)
+def run(pack, profile, hw, tree=ALL):
+    return pc.check("/m/" + pack, profile, hw, tree=tree)
 
 
 def test_fits_quiet():
@@ -41,14 +41,14 @@ def test_deprecated_pack_upgrade():
 
 
 def test_upgrade_only_when_published():
-    assert run(setup.PACK_Q4, "desktop", BIG, files={setup.PACK_Q4}) == []
+    assert run(setup.PACK_Q4, "desktop", BIG, tree={setup.PACK_Q4: {"size": 1, "sha256": None}}) == []
 
 
 def test_ram_removed_warns_even_if_downgrade():
     run(setup.PACK_IQ5, "iq5", BIG)                       # last start: 62 GiB
     out = run(setup.PACK_IQ5, "iq5", SMALL)
     assert "Hardware changed" in out[0] and "RAM 62 GiB -> 31 GiB" in out[0]
-    assert "no longer fits" in out[1] and setup.PACK_Q4 in out[1] and "ram32" in out[1]
+    assert "does not fit" in out[1] and setup.PACK_Q4 in out[1] and "ram32" in out[1]
 
 
 def test_ram_added_upgrade_with_change_line():
@@ -113,15 +113,3 @@ def test_no_kfd_is_harmless(tmp_path):
     assert pc.machine_hardware(dict(DESK), sys_root=str(tmp_path / "nothing"))["vram_free_gib"] == 21.0
 
 
-def test_hf_files_cached(tmp_path):
-    calls = []
-    f = lambda repo: calls.append(repo) or ["a.scoria"]
-    assert pc.hf_files(now=0, fetch=f) == {"a.scoria"}
-    assert pc.hf_files(now=60, fetch=f) == {"a.scoria"} and len(calls) == 1
-    assert pc.hf_files(now=pc.HF_TTL_S + 1, fetch=f) and len(calls) == 2
-
-
-def test_hf_unreachable_is_none():
-    def boom(repo):
-        raise OSError("offline")
-    assert pc.hf_files(now=0, fetch=boom) is None

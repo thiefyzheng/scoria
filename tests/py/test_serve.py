@@ -635,7 +635,7 @@ def test_cli_defaults_and_help(monkeypatch, capsys):
     assert a.port == 8090
     assert a.kv_stream is None
     assert a.mtp is None
-    assert a.draft_vocab == ""
+    assert a.draft_vocab.endswith(os.path.join("data", "draft-vocab", "qwen4-mtp.txt")) and os.path.exists(a.draft_vocab)
     assert a.cache_dir == "/tmp/scoria-cache-test"
 
     with pytest.raises(SystemExit) as exc:
@@ -712,3 +712,20 @@ def test_optional_tokenizer_imports_skipped(tmp_path):
         assert "xgrammar" not in imps and "surely_missing_pkg" in imps   # only the listed ones are dropped
     finally:
         dmu.get_imports = orig
+
+
+def test_shipped_draft_vocab_goes_with_mtp(monkeypatch):
+    def build_cmd(argv):
+        monkeypatch.setattr(serve, "A", serve.build_parser().parse_args(["model.scoria", "--lazy-load", *argv]))
+        return serve.Engine().cmd
+
+    cmd = build_cmd(["--mtp", "3"])                      # MTP on: the shipped vocabulary (fits 24 GiB with iq5)
+    dv = cmd[cmd.index("--draft-vocab") + 1]
+    assert dv.endswith("qwen4-mtp.txt") and os.path.exists(dv)
+    cmd = build_cmd(["--engine-args=--mtp 3"])          # MTP through --engine-args counts too
+    assert "--draft-vocab" in cmd
+    cmd = build_cmd(["--engine-args=--mtp 3 --draft-vocab mine.txt"])   # the user's own wins
+    assert cmd.count("--draft-vocab") == 1 and "mine.txt" in cmd
+    cmd = build_cmd(["--mtp", "3", "--draft-vocab", ""])                 # '' = the full head
+    assert "--draft-vocab" not in cmd
+    assert "--draft-vocab" not in build_cmd([])          # no MTP, no vocabulary

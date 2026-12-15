@@ -17,15 +17,11 @@ import json
 import os
 import sys
 import time
-import urllib.request
 
+import packs
 import setup
 import update_check
 
-# Newer generation = better quality for the hardware it targets. Same-generation packs are alternatives for different
-# hardware (a fallback is not an upgrade).
-PACK_GEN = {setup.PACK_Q5: 1, setup.PACK_Q4: 1, setup.PACK_IQ5: 2}
-HF_TTL_S = 24 * 3600
 
 
 def _state_path():
@@ -106,29 +102,12 @@ def machine_hardware(hw, sys_root="/sys"):
     return dict(hw, vram_free_gib=min(total, hw["vram_free_gib"] + held), vram_compute_held_gib=held)
 
 
-def hf_files(repo=setup.DEFAULT_HF_REPO, now=None, fetch=None):
-    """The file names of the Hugging Face repo (cached a day); None if unknown."""
-    now = time.time() if now is None else now
-    path = os.path.join(os.path.dirname(update_check.cache_path()), "hf-files.json")
-    c = _load(path)
-    if c.get("repo") == repo and c.get("files") and now - c.get("checked_at", 0) < HF_TTL_S:
-        return set(c["files"])
-    try:
-        if fetch:
-            files = fetch(repo)
-        else:
-            with urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}", timeout=5) as r:
-                files = [s["rfilename"] for s in json.load(r).get("siblings", [])]
-    except Exception:
-        return None
-    _save(path, {"repo": repo, "files": files, "checked_at": now})
-    return set(files)
-
-
-def check(pack_path, profile, hw, files=None, state_path=None):
-    """The lines to print (empty when the served pack and profile fit). Records the hardware fingerprint."""
+def check(pack_path, profile, hw, manifest=None, tree=None, state_path=None):
+    """The lines to print (empty when the served pack is current and fits). Records the hardware fingerprint.
+    manifest: packs.json (tools/packs.py); tree: the published files with their hashes (packs.published())."""
     if update_check.disabled():
         return []
+    m = manifest or packs.shipped()
     state_path = state_path or _state_path()
     fp = fingerprint(hw)
     old = _load(state_path).get("fingerprint")
@@ -136,30 +115,32 @@ def check(pack_path, profile, hw, files=None, state_path=None):
     changed = hardware_change(old, fp)
 
     running = os.path.basename(pack_path or "")
-    if running not in PACK_GEN:
-        return []   # a custom pack: the user chose it
-    rec = setup.recommend(hw)
-    want_pack, want_prof = rec["pack"], rec["profile"]
-    if want_pack == running and (profile or want_prof) == want_prof:
-        return []
-
     lines = []
-    if changed:
-        lines.append("==> Hardware changed since the last start: " + ", ".join(changed) + ".")
-    gen_up = PACK_GEN.get(want_pack, 0) > PACK_GEN[running]
-    hw_needs = want_prof in ("ram32", "desktop")   # the recommendation is a fit requirement, not a preference
-    if want_pack != running and gen_up:
-        if files is not None and want_pack not in files:
-            return lines   # not published (yet)
-        lines.append(f"==> A better pack for this machine is available: {want_pack} (--profile {want_prof}). "
-                     f"{rec['reason']} Get it with: python3 tools/serve.py --setup")
-    elif hw_needs and (want_pack != running or profile != want_prof):
-        lines.append(f"==> This machine no longer fits --profile {profile or 'default'} with {running}: {rec['reason']} "
-                     f"Use {want_pack} with --profile {want_prof} (python3 tools/serve.py --setup).")
-    elif changed and profile != want_prof and want_pack == running:
-        lines.append(f"==> For this hardware, --profile {want_prof} is recommended with {running} (now: "
-                     f"{profile or 'default'}). {rec['reason']}")
-    return lines
+    why = packs.weights_update(pack_path, tree) if pack_path else None
+    if why:
+        lines.append(f"==> A newer {running} is published ({why}). Re-download it with: "
+                     + " ".join(setup.build_download_cmd(m.get("repo", setup.DEFAULT_HF_REPO),
+                                                         os.path.dirname(os.path.abspath(pack_path)), running)))
+    mine = packs.pack(m, running)
+    if mine is None:
+        return lines   # a custom pack: the user chose it
+    rec = setup.recommend(hw, m)
+    want_pack, want_prof = rec["pack"], rec["profile"]
+    fits = any(packs.matches(t, hw) and (profile is None or t["profile"] == profile) for t in mine.get("targets", []))
+    advice = []
+    if want_pack != running and rec["generation"] > int(mine.get("generation", 0)):
+        if tree is None or want_pack in tree:   # only a published pack
+            advice.append(f"==> A better pack for this machine is available: {want_pack} (--profile {want_prof}). "
+                          f"{rec['reason']} Get it with: python3 tools/serve.py --setup")
+    elif not fits:
+        advice.append(f"==> This machine does not fit {running} with --profile {profile or 'default'}: {rec['reason']} "
+                      f"Use {want_pack} with --profile {want_prof} (python3 tools/serve.py --setup).")
+    elif changed and want_pack == running and profile not in (None, want_prof):
+        advice.append(f"==> For this hardware, --profile {want_prof} is recommended with {running} (now: {profile}). "
+                      f"{rec['reason']}")
+    if advice and changed:
+        advice.insert(0, "==> Hardware changed since the last start: " + ", ".join(changed) + ".")
+    return advice + lines
 
 
 def read_hardware():
@@ -178,7 +159,7 @@ def notify_async(pack_path, profile, hw, stream=None):
         try:
             if hw is None:
                 return
-            lines = check(pack_path, profile, hw, files=hf_files())
+            lines = check(pack_path, profile, hw, manifest=packs.manifest(), tree=packs.published())
             for line in lines:
                 print(line, file=stream or sys.stderr, flush=True)
         except Exception:

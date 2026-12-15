@@ -43,7 +43,9 @@ def build_parser():
                     help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
     ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
     ap.add_argument("--mtp", type=int, default=None, help="speculative decoding MTP draft depth K")
-    ap.add_argument("--draft-vocab", default="", help="path to MTP draft vocabulary file")
+    ap.add_argument("--draft-vocab", default=os.path.join(ROOT, "data", "draft-vocab", "qwen4-mtp.txt"),
+                    help="MTP draft vocabulary file (used with --mtp; the shipped one makes --profile iq5 with MTP fit "
+                         "in 24 GiB; pass '' for the full head)")
     ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"),
                     help="Hugging Face checkpoint directory for tokenizer, chat template, and vision weights")
     ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b",
@@ -117,7 +119,8 @@ class Engine:
         extra = shlex.split(A.engine_args)
         if A.mtp is not None and "--mtp" not in extra:
             cmd += ["--mtp", str(A.mtp)]
-        if A.draft_vocab and "--draft-vocab" not in extra:
+        mtp_on = bool(A.mtp) or "--mtp" in extra
+        if mtp_on and A.draft_vocab and "--draft-vocab" not in extra:
             cmd += ["--draft-vocab", A.draft_vocab]
         if "--cache-mb" not in extra:
             cmd += ["--cache-mb", str(A.cache_mb)]
