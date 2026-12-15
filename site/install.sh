@@ -15,18 +15,19 @@ distro_hint() {
     [ -r /etc/os-release ] && id=$(. /etc/os-release && printf '%s' "${ID:-}")
     case "$id" in
         ubuntu|debian|pop|linuxmint)
-            echo "  sudo apt update && sudo apt install -y git cmake python3 python3-venv rocm-hip-sdk" ;;
+            echo "  sudo apt update && sudo apt install -y git cmake g++ python3 python3-venv rocm-hip-sdk" ;;
         fedora|rhel|centos)
-            echo "  sudo dnf install -y git cmake python3 rocm-hip-devel hipcc" ;;
+            echo "  sudo dnf install -y git cmake gcc-c++ python3 rocm-hip-devel hipcc" ;;
         arch|cachyos|endeavouros|manjaro)
-            echo "  sudo pacman -S --needed git cmake python rocm-hip-sdk" ;;
+            echo "  sudo pacman -S --needed git cmake gcc python rocm-hip-sdk" ;;
         *)
-            echo "  Install git, cmake (>= 3.21), python3, and ROCm HIP (hipcc) via your distro package manager." ;;
+            echo "  Install git, cmake (>= 3.21), a C++ compiler with its standard library (g++), python3, and ROCm HIP (hipcc) via your distro package manager." ;;
     esac
 }
 
 missing=()
-for bin in git cmake hipcc python3; do
+# g++: HIP compiles against the system C++ standard library (libstdc++ headers come with it)
+for bin in git cmake g++ hipcc python3; do
     need "$bin" || missing+=("$bin")
 done
 if [ "${#missing[@]}" -gt 0 ]; then

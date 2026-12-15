@@ -23,9 +23,9 @@ Verify the following before proceeding:
    - If not accessible, ask the user to run `sudo usermod -aG render,video $USER` and log out/in (or run under `sg render`).
 3. **ROCm / HIP toolchain & CMake:** Check `which hipcc cmake`.
    - If missing, detect the distro from `/etc/os-release` and present the appropriate command for the user to approve:
-     - **Ubuntu/Debian:** `sudo apt update && sudo apt install -y cmake rocm-hip-sdk`
-     - **Fedora:** `sudo dnf install -y cmake rocm-hip-devel hipcc`
-     - **Arch / CachyOS:** `sudo pacman -S --needed cmake rocm-hip-sdk`
+     - **Ubuntu/Debian:** `sudo apt update && sudo apt install -y cmake g++ rocm-hip-sdk`
+     - **Fedora:** `sudo dnf install -y cmake gcc-c++ rocm-hip-devel hipcc`
+     - **Arch / CachyOS:** `sudo pacman -S --needed cmake gcc rocm-hip-sdk`
 4. **Disk space:** Confirm at least **50 GiB** free at the download destination (`df -h .`).
 
 ### Step 2: Build `scoria` (Pure ROCm/HIP — No CUDA Required)
