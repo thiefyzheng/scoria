@@ -111,6 +111,10 @@ int main(int argc, char** argv) {
     if (getenv("SCORIA_MTP")) { opt.mtp = true; opt.draft_vocab = getenv("SCORIA_MTP"); }
     auto t0 = std::chrono::steady_clock::now();
     scoria::Model m(pack, opt);
+    // SCORIA_TAPS=layers + SCORIA_TAPS_OUT=file: after every single-token step, append the taps (n x 2048 f32)
+    FILE* tapf = getenv("SCORIA_TAPS_OUT") && m.n_taps() ? fopen(getenv("SCORIA_TAPS_OUT"), "wb") : nullptr;
+    std::vector<float> tapbuf((size_t)m.n_taps() * 2048);
+    auto tap_out = [&] { if (tapf) { m.read_taps(tapbuf.data()); fwrite(tapbuf.data(), 4, tapbuf.size(), tapf); fflush(tapf); } };
     size_t vfree = 0, vtot = 0;
     (void)hipMemGetInfo(&vfree, &vtot);
     printf("loaded in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",
@@ -201,7 +205,7 @@ int main(int argc, char** argv) {
     double zt_s = 0, zt_v = 0, zp_s = 0, zp_v = 0;   // top-1 indicator and p(emitted) calibration sums
     for (size_t ii = 0; ii < ids.size(); ++ii) {
         const int id = ids[ii];
-        next = m.step(id, pos++);
+        next = m.step(id, pos++); tap_out();
         if (rk0 >= 0 && (int)ii + 1 >= rk0 && ii + 1 < ids.size()) {
             const auto& lg = m.logits();
             const int want = ids[ii + 1];
@@ -253,7 +257,7 @@ int main(int argc, char** argv) {
     if (gen > 0) {
         std::vector<int> out;
         auto t1 = std::chrono::steady_clock::now();
-        for (int i = 0; i < gen; ++i) { out.push_back(next); next = m.step(next, pos++); }
+        for (int i = 0; i < gen; ++i) { out.push_back(next); next = m.step(next, pos++); tap_out(); }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         printf("generated:");
         for (int t : out) printf(" %d", t);

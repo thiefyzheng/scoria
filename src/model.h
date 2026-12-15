@@ -164,6 +164,8 @@ public:
     // after mtp_draft(..., want_topk = true): the draft head's top 64 (values desc, vocabulary ids) for the last pair
     void mtp_topk(const float** vals, const int** ids) const { *vals = mtk_hv_; *ids = mtk_id_.data(); }
     bool has_mtp() const { return mtp_ != nullptr; }
+    int n_taps() const { return (int)tap_layers_.size(); }
+    void read_taps(float* host) const;   // n_taps() x 2048 floats from the last step()
     void warmup();   // capture the batch / verify / MTP graphs now (leaves the model reset)
     int draft_vocab_size() const { return (int)dvocab_.size(); }
 
@@ -301,6 +303,10 @@ private:
     // replay rollback (default; SCORIA_GDN_REPLAY=0: per-token state slots): verify saves each GDN layer's raw inputs
     // (gsave_, spec_m_ x gdn::SAVE floats) and commit re-runs the kept tokens on the live state (conv window via gconv_)
     bool replay_ = true;
+    // SCORIA_TAPS=19,23,27,31,35: single-token decode copies those layers' attention input (the hyper-connection
+    // readout, 2048 floats) into taps_dev_ each step; read_taps() returns them (for drafter studies)
+    std::vector<int> tap_layers_;
+    float* taps_dev_ = nullptr;
     int replay_check_ = 0;
     std::vector<float*> gsave_, gconv_;
     std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)

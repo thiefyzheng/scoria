@@ -584,6 +584,10 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     }
     res_ = dalloc<float>(hc::HD);
     mixed_ = dalloc<float>(hc::NE);
+    if (const char* e = getenv("SCORIA_TAPS")) {
+        for (const char* c = e; *c;) { tap_layers_.push_back(atoi(c)); while (*c && *c != ',') ++c; if (*c) ++c; }
+        taps_dev_ = dalloc<float>((size_t)hc::NE * std::max<size_t>(1, tap_layers_.size()));
+    }
     inject_ = dalloc<float>(8);
     blk_ = dalloc<float>(hc::NE);
     tmp_ = dalloc<float>(16384);
@@ -659,6 +663,11 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
 #endif
         }
     }
+}
+
+void Model::read_taps(float* host) const {
+    HIPCHECK(hipStreamSynchronize(st_));
+    HIPCHECK(hipMemcpy(host, taps_dev_, tap_layers_.size() * hc::NE * 4, hipMemcpyDeviceToHost));
 }
 
 void Model::join_commit() const {
@@ -1207,6 +1216,9 @@ void Model::enqueue(int parity) {
             mark("ple");
         }
         hc_mix(w->ad_c, w->ad_s, w->a_up, w->a_gam);
+        for (size_t ti = 0; ti < tap_layers_.size(); ++ti)
+            if (tap_layers_[ti] == l)
+                HIPCHECK(hipMemcpyAsync(taps_dev_ + ti * hc::NE, mixed_, hc::NE * 4, hipMemcpyDeviceToDevice, st_));
         if (w->gdn) {
             float *qkv = tmp_, *z = tmp_ + gdn::CONV, *ab = tmp2_ + 8192, *core = tmp2_, *o = tmp2_ + 4096;
             if (z != qkv + w->qkv.N) throw std::runtime_error("qkv|z scratch not adjacent");
