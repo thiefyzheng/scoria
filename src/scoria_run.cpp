@@ -114,6 +114,8 @@ int main(int argc, char** argv) {
     // SCORIA_TAPS=layers + SCORIA_TAPS_OUT=file: after every single-token step, append the taps (n x 2048 f32)
     FILE* tapf = getenv("SCORIA_TAPS_OUT") && m.n_taps() ? fopen(getenv("SCORIA_TAPS_OUT"), "wb") : nullptr;
     std::vector<float> tapbuf((size_t)m.n_taps() * 2048);
+    FILE* idf = getenv("SCORIA_IDS_DUMP") ? fopen(getenv("SCORIA_IDS_DUMP"), "wb") : nullptr;   // per full batch: [64 layers][64]
+    std::vector<int> idsbuf(64 * 64);
     auto tap_out = [&] { if (tapf) { m.read_taps(tapbuf.data()); fwrite(tapbuf.data(), 4, tapbuf.size(), tapf); fflush(tapf); } };
     size_t vfree = 0, vtot = 0;
     (void)hipMemGetInfo(&vfree, &vtot);
@@ -184,6 +186,7 @@ int main(int argc, char** argv) {
                 if (i + 8 >= ids.size()) for (int q = 2; q < 9; ++q) if (nm[q]) fprintf(stderr, "verify M=%d %d x %.3f\n", q, nm[q], tvm[q] / nm[q]);
             }
             else m.step_batch(ids.data() + i, M, pos, out.data());
+            if (idf && M == batch) { m.read_ids(idsbuf.data()); fwrite(idsbuf.data(), 4, idsbuf.size(), idf); }
             pos += M;
             ++nsteps;
             next = out[M - 1];

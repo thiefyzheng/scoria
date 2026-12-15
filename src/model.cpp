@@ -605,6 +605,9 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     ple_dev_ = dalloc<float>(hc::NE);
     if (const char* e = getenv("SCORIA_NO_GRAPH")) use_graph_ = !(e[0] == '1');
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
+    if (const char* e = getenv("SCORIA_GUV")) guv_ = atoi(e);
+    if (const char* e = getenv("SCORIA_GUV_MODE")) guv_mode_ = atoi(e);
+    if (getenv("SCORIA_IDS_DUMP")) ids_dev_ = dalloc<int>(64 * 64);   // [layer][8 tokens x 8] routing of the last batch
     if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_PER_TOKEN")) moe_per_token_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_PF_T128")) moe_t128_ = atoi(e);
@@ -663,6 +666,11 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
 #endif
         }
     }
+}
+
+void Model::read_ids(int* host) const {
+    HIPCHECK(hipStreamSynchronize(st_));
+    HIPCHECK(hipMemcpy(host, ids_dev_, 64 * 64 * 4, hipMemcpyDeviceToHost));
 }
 
 void Model::read_taps(float* host) const {
@@ -1655,6 +1663,7 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
     if (getenv("SCORIA_FAKE_IDS")) fake_ids<<<1, 64, 0, st_>>>(B.ids, M, atoi(getenv("SCORIA_FAKE_IDS")));
     else if (!skip("route")) moe2::route<<<dim3(33, M), 256, 0, st_>>>((const __hip_bfloat16*)w->router, (const __hip_bfloat16*)w->sgate, MX(0),
                                               B.rlogits, route_cnt_, B.ids, B.w, B.sgate);
+    if (ids_dev_) HIPCHECK(hipMemcpyAsync(ids_dev_ + (size_t)(std::find(L_.begin(), L_.end(), w) - L_.begin()) * 64, B.ids, (size_t)M * 32, hipMemcpyDeviceToDevice, st_));
     mark("route");
     if (moe_per_token_) {
         for (int t = 0; t < M; ++t) {
@@ -1691,6 +1700,18 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             if (!skip("moegu")) moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) { \
                 constexpr int R_ = GURF(MM, decltype(G)::value, decltype(U)::value); \
                 constexpr int W_ = GUWF(MM, decltype(G)::value, decltype(U)::value); \
+                if constexpr (MM >= 2 && moe2::uses_iq5<decltype(G)::value, decltype(U)::value>) if (guv_ && MM >= guv_) { \
+                    auto go = [&](auto PC, auto FC) { \
+                        constexpr int P_ = decltype(PC)::value; \
+                        moe2::gateup_v<MM, decltype(U)::value, decltype(G)::value, P_, 8, decltype(FC)::value><<<8 * MM * (moe::F / (8 * P_)) + moe2::GUM_SH_BLOCKS<8>, 256, 0, st_>>>( \
+                            w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }; \
+                    switch (guv_mode_ >= 0 ? guv_mode_ : MM >= 7 ? 0 : 2) { \
+                        case 1: go(moe2::IC<2>{}, std::false_type{}); break; \
+                        case 2: go(moe2::IC<2>{}, std::true_type{}); break; \
+                        case 3: go(moe2::IC<4>{}, std::true_type{}); break; \
+                        case 4: go(moe2::IC<1>{}, std::true_type{}); break; \
+                        default: go(moe2::IC<4>{}, std::false_type{}); } \
+                    return; } \
                 moe2::gateup_m<MM, decltype(U)::value, R_, SPLIT(MM), W_, decltype(G)::value><<<8 * MM * (moe::F / (W_ * R_)) + (SPLIT(MM) ? 0 : moe2::GUM_SH_BLOCKS<W_>), 32 * W_, 0, st_>>>( \
                     w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }); \
             mark("moe gateup"); \

@@ -303,6 +303,15 @@ private:
     // replay rollback (default; SCORIA_GDN_REPLAY=0: per-token state slots): verify saves each GDN layer's raw inputs
     // (gsave_, spec_m_ x gdn::SAVE floats) and commit re-runs the kept tokens on the live state (conv window via gconv_)
     bool replay_ = true;
+    // M-token IQ5 expert gate/up through moe2::gateup_v (bit-identical to gateup_m, ~1.5x faster at M = 8); SCORIA_GUV=0 off
+    int* ids_dev_ = nullptr;   // SCORIA_IDS_DUMP: each layer's expert ids of the last batched step (read_ids)
+  public:
+    void read_ids(int* host) const;
+  private:
+    // SCORIA_GUV_MODE (tuning): 0 P4, 1 P2, 2 P2 all rows in flight, 3 P4 all, 4 P1; -1 = measured best per M
+    // (in-engine step times, pack G, edit prompt: gateup_m up to M = 4, then mode 2 at M = 5-6, mode 0 at M = 7-8)
+    int guv_mode_ = -1;
+    int guv_ = 5;   // gateup_v from this M up (0 = never)
     // SCORIA_TAPS=19,23,27,31,35: single-token decode copies those layers' attention input (the hyper-connection
     // readout, 2048 floats) into taps_dev_ each step; read_taps() returns them (for drafter studies)
     std::vector<int> tap_layers_;

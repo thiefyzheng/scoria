@@ -320,6 +320,17 @@ __device__ __forceinline__ float dot_iq5w(uint32_t u, uint32_t h8, const h2_t* x
     }
     return acc;
 }
+// dot_iq5w's 4 weight pairs, decoded (q4[k] is what dot_iq5w multiplies with x4[k])
+template <bool T16>
+__device__ __forceinline__ void iq5_dec8(uint32_t u, uint32_t h8, int e, h2_t* q4) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t i0 = ((u >> (4 * k)) & 15u) | ((h8 >> k) & 1u) << 4;
+        const uint32_t i1 = ((u >> (4 * k + 16)) & 15u) | ((h8 >> (k + 4)) & 1u) << 4;
+        if constexpr (T16) q4[k] = h2_t{iq5_t16[e + i0], iq5_t16[e + i1]};
+        else q4[k] = iq5_tab[e + (i0 | i1 << 5)];
+    }
+}
 // iq5ks: w = rd * ((b & 254) - 127) * grid[u + 32 (b & 1)], one scale byte b per chunk
 template <int K> struct Ck<FI5S, K> {
     static constexpr bool XS = false;
@@ -338,6 +349,17 @@ template <int K> struct Ck<FI5S, K> {
         return a * acc;
     }
     __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
+    // decoded once (q[16]), then dotq per token: the same products in the same order as dot (bit-identical)
+    __device__ __forceinline__ void decode(h2_t* q) const {
+#pragma unroll
+        for (int w = 0; w < 4; ++w) iq5_dec8<IQ5_T16<K>>((uint32_t)c[w], h >> (8 * w), e, q + 4 * w);
+    }
+    __device__ __forceinline__ float dotq(const h2_t* q, const h2_t* x) const {
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) acc = __builtin_amdgcn_fdot2(q[i], x[i], acc, false);
+        return a * acc;
+    }
 };
 // iq5k: chunk j = g % 8 of a superblock = sub-blocks 2j, 2j+1 (16 weights each), w = d * (sc6 - 32) * grid[u + 32 e];
 // header = f16 d, u16 extra (e bit s), scales_h[4] (2 bits each), scales_l[8] (nibbles)
@@ -365,6 +387,20 @@ template <int K> struct Ck<FI5K, K> {
         lo = dot_iq5w<IQ5_T16<K>>((uint32_t)c[1], h >> 8, x + 4, e0, lo);
         float hi = dot_iq5w<IQ5_T16<K>>((uint32_t)c[2], h >> 16, x + 8, e1, 0.f);
         hi = dot_iq5w<IQ5_T16<K>>((uint32_t)c[3], h >> 24, x + 12, e1, hi);
+        return a0 * lo + a1 * hi;
+    }
+    __device__ __forceinline__ void decode(h2_t* q) const {
+        iq5_dec8<IQ5_T16<K>>((uint32_t)c[0], h, e0, q);
+        iq5_dec8<IQ5_T16<K>>((uint32_t)c[1], h >> 8, e0, q + 4);
+        iq5_dec8<IQ5_T16<K>>((uint32_t)c[2], h >> 16, e1, q + 8);
+        iq5_dec8<IQ5_T16<K>>((uint32_t)c[3], h >> 24, e1, q + 12);
+    }
+    __device__ __forceinline__ float dotq(const h2_t* q, const h2_t* x) const {
+        float lo = 0.f, hi = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lo = __builtin_amdgcn_fdot2(q[i], x[i], lo, false);
+#pragma unroll
+        for (int i = 8; i < 16; ++i) hi = __builtin_amdgcn_fdot2(q[i], x[i], hi, false);
         return a0 * lo + a1 * hi;
     }
     __device__ __forceinline__ float dotp(float p, const h2_t* x, float xs) const { return p * dot(x, xs); }
@@ -604,6 +640,115 @@ __global__ void __launch_bounds__(32 * WPB) gateup_m(EW gw, EW uw, const int* __
 #pragma unroll
             for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); uu += __shfl_xor(uu, o, 32); }
             if (lane == 0) h[(size_t)t * 8 * F + slot * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * uu);
+        }
+    }
+}
+
+// gateup_m with more work per block: grid 8M * (F/(WPB*RPW)) + GUM_SH_BLOCKS<WPB>, block 32*WPB. Block (u, bx): wave w
+// streams rows bx*WPB*RPW + w*RPW .. +RPW of expert uq[u]'s gate and up, loading row i+1 while row i is applied to the
+// tokens routed to the expert (their activations in LDS as fp16 pairs, TC tokens at a time). Per row the arithmetic
+// is gateup_m's (bit-identical output). gateup_m's blocks move 8 rows each behind an ids round trip; these move 8*RPW.
+template <int M, int UF = FQ4, int GF = FQ4, int RPW = 8, int WPB = 4, bool PF = false>
+__global__ void __launch_bounds__(32 * WPB) gateup_v(EW gw, EW uw, const int* __restrict__ ids, const float* __restrict__ x,
+                                                int xs, __half* __restrict__ h, const int8_t* __restrict__ shc,
+                                                const __half* __restrict__ shs, float* __restrict__ sgu, int ss) {
+    static_assert(WPB >= 2 && (WPB & (WPB - 1)) == 0, "gateup_v: WPB must be a power of 2 >= 2");
+    static_assert(F % (WPB * RPW) == 0, "gateup_v: F must be a multiple of WPB * RPW");
+    constexpr int RB = F / (WPB * RPW), GB = 8 * M * RB, TC = M < 4 ? M : 4;
+    if (blockIdx.x >= GB) {
+        constexpr int SW = WPB < 4 ? WPB : 4;
+        if (threadIdx.x >= 32 * SW) return;
+        const int b = blockIdx.x - GB;
+        gemv::i8k_m_rows<H, SH_RPW, M>(shc, shs, x, xs, sgu, ss, 2 * F, (b * SW + (threadIdx.x >> 5)) * SH_RPW);
+        return;
+    }
+    __shared__ int uq[8 * M], flag[8 * M], sid[8 * M], nu, tt[M], ts[M], ntk;
+    __shared__ h2_t xl[TC][32 * 33];
+    if constexpr (uses_iq5<GF, UF>) iq5_fill_dec<H>();
+    expert_union<M>(ids, uq, &nu, flag, sid);
+    const int u = blockIdx.x / RB, bx = blockIdx.x % RB;
+    if (u >= nu) return;
+    const int lane = threadIdx.x & 31, e = uq[u], row0 = bx * WPB * RPW + (threadIdx.x >> 5) * RPW;
+    // PF: every row of the wave in flight from the start (RPW buffers); else row r+1 loads while row r computes
+    constexpr int NBUF = PF ? RPW : 2;
+    Ck<GF, H> cg[NBUF][2];
+    Ck<UF, H> cu[NBUF][2];
+    auto ld = [&](int b, int row) {
+        const size_t rg = (size_t)e * gw.stride + row, ru = (size_t)e * uw.stride + row;
+        cg[b][0].load(gw, rg, lane); cg[b][1].load(gw, rg, lane + 32);
+        cu[b][0].load(uw, ru, lane); cu[b][1].load(uw, ru, lane + 32);
+    };
+    if constexpr (PF) {
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) ld(r, row0 + r);
+    } else ld(0, row0);
+    if (threadIdx.x == 0) {   // the tokens routed to e, in order, with their slot
+        int n = 0;
+        for (int t = 0; t < M; ++t)
+            for (int k = 0; k < 8; ++k) if (sid[8 * t + k] == e) { tt[n] = t; ts[n] = k; ++n; }
+        ntk = n;
+    }
+    __syncthreads();
+    const int n = ntk;
+#pragma unroll 1
+    for (int c0 = 0; c0 < n; c0 += TC) {
+        const int nc = n - c0 < TC ? n - c0 : TC;
+        if (c0) {
+            __syncthreads();
+            if constexpr (PF) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) ld(r, row0 + r);
+            } else ld(0, row0);
+        }   // more than TC tokens on one expert (rare): stream the rows again
+        for (int i = threadIdx.x; i < 128 * nc; i += 32 * WPB) {
+            const int j = i >> 7, half = (i >> 6) & 1, l = (i >> 1) & 31, p = i & 1;
+            const float4* xp = reinterpret_cast<const float4*>(x + (size_t)tt[c0 + j] * xs + half * (H / 2) + l * 32);
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int w8 = 2 * p + q;
+                const float4 lo = xp[2 * w8], hi = xp[2 * w8 + 1];
+                const float a[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) xl[j][l * 33 + 16 * half + 4 * w8 + k] = h2_t{(_Float16)a[k], (_Float16)a[k + 4]};
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int rb = PF ? r : (r & 1);
+            if (!PF && r + 1 < RPW) ld((r + 1) & 1, row0 + r + 1);
+            if constexpr (uses_iq5<GF> && uses_iq5<UF>) {   // decode the row once, apply it to every token
+                h2_t qg[32], qu[32];
+                cg[rb][0].decode(qg); cg[rb][1].decode(qg + 16);
+                cu[rb][0].decode(qu); cu[rb][1].decode(qu + 16);
+#pragma unroll 1
+                for (int j = 0; j < nc; ++j) {
+                    h2_t x2[32];
+#pragma unroll
+                    for (int q = 0; q < 32; ++q) x2[q] = xl[j][lane * 33 + q];
+                    float g = cg[rb][0].dotq(qg, x2) + cg[rb][1].dotq(qg + 16, x2 + 16);
+                    float uu = cu[rb][0].dotq(qu, x2) + cu[rb][1].dotq(qu + 16, x2 + 16);
+#pragma unroll
+                    for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); uu += __shfl_xor(uu, o, 32); }
+                    if (lane == 0)
+                        h[(size_t)tt[c0 + j] * 8 * F + ts[c0 + j] * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * uu);
+                }
+                continue;
+            }
+#pragma unroll 1
+            for (int j = 0; j < nc; ++j) {
+                h2_t x2[32];
+#pragma unroll
+                for (int q = 0; q < 32; ++q) x2[q] = xl[j][lane * 33 + q];
+                float xs0 = 0.f, xs1 = 0.f;
+                if constexpr (Ck<GF, H>::XS || Ck<UF, H>::XS) { xs0 = xsum32(x2); xs1 = xsum32(x2 + 16); }
+                float g = cg[rb][0].dot(x2, xs0) + cg[rb][1].dot(x2 + 16, xs1);
+                float uu = cu[rb][0].dot(x2, xs0) + cu[rb][1].dot(x2 + 16, xs1);
+#pragma unroll
+                for (int o = 16; o; o >>= 1) { g += __shfl_xor(g, o, 32); uu += __shfl_xor(uu, o, 32); }
+                if (lane == 0)
+                    h[(size_t)tt[c0 + j] * 8 * F + ts[c0 + j] * F + row0 + r] = __float2half(g / (1.f + __expf(-g)) * uu);
+            }
         }
     }
 }
