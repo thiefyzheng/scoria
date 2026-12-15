@@ -431,7 +431,15 @@ static void bench_moe(const char* name, int E, int M) {
     HC(hipFree(dTiles)); HC(hipFree(dEh)); HC(hipFree(dMy));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) {   // test_moe_pf E M [M ...]: benchmark only (pack G formats and g5u5d5), e.g. 256 1024 8192 32768
+        const int E = atoi(argv[1]);
+        for (int i = 2; i < argc; ++i) {
+            bench_moe<moe2::FI5S, moe2::FI5S, moe2::FI5K>("IQ5KS/K", E, atoi(argv[i]));
+            bench_moe<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5", E, atoi(argv[i]));
+        }
+        return 0;
+    }
     test_format<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5 (q4g32/q5g64)");
     test_format<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5 (q5g64)");
     test_format<moe2::FK4, moe2::FK4, moe2::FK4>("Q4_K");
