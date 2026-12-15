@@ -6,6 +6,7 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <functional>
@@ -311,7 +312,10 @@ public:
             if (!put(nxt.data(), a + 1)) break;
             auto ms = [](auto u, auto v) { return std::chrono::duration<double, std::milli>(v - u).count(); };
             // adapt the draft length to recent acceptance and measured costs
-            if (sb >= 0) sacc_[sb] = 0.85 * sacc_[sb] + 0.15 * ((double)a / k);
+            if (sb >= 0) {   // geometric acceptance: a kept drafts, then one rejection unless all k were kept
+                ssucc_[sb] = 0.95 * ssucc_[sb] + a;
+                sfail_[sb] = 0.95 * sfail_[sb] + (a < k ? 1 : 0);
+            }
             else acc_ = 0.85 * acc_ + 0.15 * ((double)a / k);
             note_round(k, ms(c0, c3));
             k = pick_k();
@@ -357,9 +361,13 @@ private:
         if (!smax_ || cap < 1) return 0;
         int ml = 0;
         const int n = sx_.lookup(std::min(smax_, cap), out, ml);
-        if (n < 1 || ml < smin_) return 0;
+        if (n < 1 || ml < smin_) {
+            static const bool trace = getenv("SCORIA_SUFFIX_TRACE") != nullptr;
+            if (trace) fprintf(stderr, "sfx miss ml=%d n=%d\n", ml, n);
+            return 0;
+        }
         const int b = ml < 6 ? 0 : ml < 12 ? 1 : 2;
-        const double as = std::min(0.98, std::max(0.05, sacc_[b]));
+        const double as = std::min(0.98, std::max(0.05, ssucc_[b] / (ssucc_[b] + sfail_[b])));
         const double am = std::min(0.98, std::max(0.05, acc_));
         const double vm = (1 - std::pow(am, k + 1)) / (1 - am) / round_ms(k);
         int best = 0;
@@ -368,7 +376,12 @@ private:
             const double v = (1 - std::pow(as, j + 1)) / (1 - as) / verify_ms(j);
             if (v > bv) { bv = v; best = j; }
         }
+        // retry a long match now and then, so a bucket whose estimate fell can recover
+        if (!best && ml >= 8 && ++sdecl_ % 8 == 0) best = n;
         if (best) bucket = b;
+        static const bool trace = getenv("SCORIA_SUFFIX_TRACE") != nullptr;
+        if (trace)
+            fprintf(stderr, "sfx ml=%2d n=%d as=%.2f am=%.2f k=%d vm=%.3f -> %d\n", ml, n, as, am, k, vm, best);
         return best;
     }
     double verify_ms(int k) const {   // verify + commit for k drafts, plus the MTP catch-up of a suffix round
@@ -377,7 +390,9 @@ private:
     void note_catch(double ms) { cms_ = cms_ > 0 ? 0.9 * cms_ + 0.1 * ms : ms; }
     SuffixIndex sx_;
     int smax_ = 0, smin_ = SuffixIndex::N;
-    double sacc_[3] = {0.5, 0.7, 0.85};   // per-draft acceptance of suffix drafts by match length (<6, <12, more)
+    // per-draft acceptance of suffix drafts by match length (<6, <12, more): decayed kept / rejected counts
+    double ssucc_[3] = {6, 9, 9}, sfail_[3] = {2, 1, 1};
+    int sdecl_ = 0;
     double cms_ = 0;
     void finish(GenStats& st, std::chrono::steady_clock::time_point t0) {
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
