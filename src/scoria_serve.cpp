@@ -619,7 +619,7 @@ static void print_usage(FILE* f) {
     fprintf(f,
             "usage: scoria-serve PACK [--profile iq5|q5-stream|q5k-max|desktop|ram32] [--ctx N] [--kv 8|16]\n"
             "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
-            "                    [--mtp K] [--draft-vocab FILE]\n"
+            "                    [--mtp K] [--suffix N] [--draft-vocab FILE]\n"
             "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n"
             "                    [--no-lock] [-h|--help]\n");
 }
@@ -639,7 +639,7 @@ int main(int argc, char** argv) {
     scoria::ModelOptions opt;
     opt.max_ctx = 65536;
     opt.lock_ple = true;
-    int kmax = 0;
+    int kmax = 0, smax = 0;
     PrefixCache cache;
     bool ctx_set = false, kv_set = false, cache_g_set = false;
     int kv_stream_arg = -1;
@@ -660,6 +660,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--kv-cache-g")) { opt.kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
         else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
         else if (!strcmp(argv[i], "--mtp")) kmax = atoi(need_arg(i, "--mtp"));
+        else if (!strcmp(argv[i], "--suffix")) smax = atoi(need_arg(i, "--suffix"));
         else if (!strcmp(argv[i], "--draft-vocab")) opt.draft_vocab = need_arg(i, "--draft-vocab");
         else if (!strcmp(argv[i], "--cache-mb")) cache.budget_bytes = (size_t)std::max(0, atoi(need_arg(i, "--cache-mb"))) << 20;
         else if (!strcmp(argv[i], "--cache-ttl")) cache.ttl_sec = std::max(0, atoi(need_arg(i, "--cache-ttl")));
@@ -687,10 +688,12 @@ int main(int argc, char** argv) {
     }
     if (kv_stream_arg >= 0) opt.kv_stream = kv_stream_arg;
     opt.mtp = kmax > 0;
-    opt.spec_max = kmax > 0 ? kmax + 1 : 0;
+    if (kmax <= 0) smax = 0;
+    smax = std::max(0, std::min(smax, (int)scoria::Model::MMAX - 1));
+    opt.spec_max = kmax > 0 ? std::max(kmax, smax) + 1 : 0;
     scoria::Model m(pack, opt);
     if (!cache_dir.empty()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
-    scoria::Generator gen(m, kmax);
+    scoria::Generator gen(m, kmax, smax);
     m.warmup();
     m.prefill_max();   // allocate the prefill buffers now, not on the first request
     fprintf(stderr, "scoria-serve: loaded, ctx %d, K/V %s, prefix cache %zu MiB (%s, ttl %d s)\n",
@@ -951,6 +954,9 @@ int main(int argc, char** argv) {
             if (getenv("SCORIA_VERBOSE"))
                 fprintf(stderr, "spec: verify %.1f commit %.1f catch-up %.1f chain %.1f ms over %d rounds\n", st.t_verify,
                         st.t_commit, st.t_catch, st.t_chain, st.rounds);
+            if (getenv("SCORIA_VERBOSE") && st.s_rounds)
+                fprintf(stderr, "  suffix: %d of %d rounds, %d / %d drafts accepted\n", st.s_rounds, st.rounds,
+                        st.s_accepted, st.s_drafted);
             if (getenv("SCORIA_VERBOSE"))
                 for (int M = 2; M <= 8; ++M)
                     if (st.vn[M]) fprintf(stderr, "  verify M=%d: %d x %.2f ms\n", M, st.vn[M], st.vms[M] / st.vn[M]);

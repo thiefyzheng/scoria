@@ -186,6 +186,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     HIPCHECK(hipEventCreateWithFlags(&ev_commit_, hipEventDisableTiming));
     if (const char* e = getenv("SCORIA_COMMIT_SYNC")) commit_async_ = atoi(e) == 0;
     if (const char* e = getenv("SCORIA_COMMIT_G")) commit_g_ = atoi(e);
+    if (const char* e = getenv("SCORIA_GDN_REPLAY")) replay_ = atoi(e) != 0;
+    if (const char* e = getenv("SCORIA_REPLAY_CHECK")) replay_check_ = replay_ ? atoi(e) : 0;
 
     auto gam = [&](const std::string& n) {
         const Part& p = pack_.t(n).part("data");
@@ -227,7 +229,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
                 if (pack_.t("layers." + std::to_string(l) + "." + h + "_hyper_connection.down_inject").enc == "f16")
                     hc16 += (size_t)hc::HD * hc::NOP * 2;
         const size_t live = (size_t)n_gdn * (gdn::NV * gdn::D * gdn::D + 2 * gdn::CONV * 3) * 4;
-        const size_t later = state * (1 + std::min(opt_.spec_max, (int)MMAX)) + live + hc16 + (144ull << 20);
+        const size_t per_pos = replay_ ? ((size_t)n_gdn * gdn::SAVE + (size_t)hc::HD * ple::ST) * 4 : state;
+        const size_t later = state + per_pos * std::min(opt_.spec_max, (int)MMAX) + live + hc16 + (144ull << 20);
         kv8_ = kv16 + later + (600ull << 20) > vfree;
     } else {
         kv8_ = opt_.kv_bits == 8;
@@ -567,10 +570,16 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (spec_m_ > 0) {
         int n_gdn = 0;
         for (auto* w : L_) n_gdn += w->gdn;
-        for (int i = 0; i < n_gdn * spec_m_; ++i) {
-            rslot_.push_back(dalloc<float>((size_t)gdn::NV * gdn::D * gdn::D));
-            cslot_.push_back(dalloc<float>((size_t)gdn::CONV * 3));
-        }
+        if (replay_)
+            for (int i = 0; i < n_gdn; ++i) {
+                gsave_.push_back(dalloc<float>((size_t)spec_m_ * gdn::SAVE));
+                gconv_.push_back(dalloc<float>((size_t)gdn::CONV * 3));
+            }
+        if (!replay_ || replay_check_)
+            for (int i = 0; i < n_gdn * spec_m_; ++i) {
+                rslot_.push_back(dalloc<float>((size_t)gdn::NV * gdn::D * gdn::D));
+                cslot_.push_back(dalloc<float>((size_t)gdn::CONV * 3));
+            }
         for (int t = 0; t < spec_m_; ++t) pslot_.push_back(dalloc<float>((size_t)hc::HD * ple::ST));
     }
     res_ = dalloc<float>(hc::HD);
@@ -1449,10 +1458,20 @@ void Model::commit(int a) {
     const int np = vpos0_ + a + 1;
     CopyList L{};
     int n = 0;
+    gdn::Replay R{};
+    int nr = 0;
     for (int l = 0; l < n_layers_; ++l) {
         LayerW* w = L_[l];
         if (!w->gdn) continue;
         const int gi = gdn_index_[l];
+        if (replay_) {
+            if (nr >= 32) throw std::runtime_error("commit: too many GDN layers");
+            R.save[nr] = gsave_[gi]; R.rec[nr] = w->rec; R.conv_in[nr] = w->conv[vpos0_ & 1]; R.conv_out[nr] = gconv_[gi];
+            R.conv_w[nr] = w->conv_w; R.A_log[nr] = w->A_log; R.dt_bias[nr] = w->dt_bias;
+            ++nr;
+            L.src[n] = gconv_[gi]; L.dst[n] = w->conv[np & 1]; L.n4[n++] = gdn::CONV * 3 / 4;
+            continue;
+        }
         L.src[n] = rslot_[gi * spec_m_ + a]; L.dst[n] = w->rec; L.n4[n++] = gdn::NV * gdn::D * gdn::D / 4;
         L.src[n] = cslot_[gi * spec_m_ + a]; L.dst[n] = w->conv[np & 1]; L.n4[n++] = gdn::CONV * 3 / 4;
     }
@@ -1461,13 +1480,41 @@ void Model::commit(int a) {
     if (commit_async_) {
         HIPCHECK(hipEventRecord(ev_vdone_, st_));
         HIPCHECK(hipStreamWaitEvent(cst_, ev_vdone_, 0));
+        if (nr) gdn::gdn_replay<<<dim3(gdn::NV * 4, nr), 256, 0, cst_>>>(a + 1, R);
         copy_list<<<dim3(commit_g_, n), 256, 0, cst_>>>(L);
         HIPCHECK(hipGetLastError());
         HIPCHECK(hipEventRecord(ev_commit_, cst_));
         commit_pending_ = true;
     } else {
+        if (nr) gdn::gdn_replay<<<dim3(gdn::NV * 4, nr), 256, 0, st_>>>(a + 1, R);
         copy_list<<<dim3(64, n), 256, 0, st_>>>(L);
         HIPCHECK(hipGetLastError());
+    }
+    if (replay_check_ > 0) {   // SCORIA_REPLAY_CHECK=N: compare the replayed state with token a's slot (N commits)
+        join_commit();
+        HIPCHECK(hipDeviceSynchronize());
+        static std::vector<float> x, y;
+        static int checked = 0, bad = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            LayerW* w = L_[l];
+            if (!w->gdn) continue;
+            const int gi = gdn_index_[l];
+            const std::pair<const float*, const float*> pairs[2] = {{w->rec, rslot_[gi * spec_m_ + a]},
+                                                                    {w->conv[np & 1], cslot_[gi * spec_m_ + a]}};
+            const size_t ns[2] = {(size_t)gdn::NV * gdn::D * gdn::D, (size_t)gdn::CONV * 3};
+            for (int j = 0; j < 2; ++j) {
+                x.resize(ns[j]); y.resize(ns[j]);
+                HIPCHECK(hipMemcpy(x.data(), pairs[j].first, ns[j] * 4, hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(y.data(), pairs[j].second, ns[j] * 4, hipMemcpyDeviceToHost));
+                if (memcmp(x.data(), y.data(), ns[j] * 4)) {
+                    if (bad < 5) fprintf(stderr, "replay check: layer %d %s differs (a=%d M=%d)\n", l, j ? "conv" : "rec", a, vM_);
+                    ++bad;
+                }
+            }
+        }
+        if (++checked % 50 == 0 || checked == replay_check_)
+            fprintf(stderr, "replay check: %d commits, %d mismatching buffers\n", checked, bad);
+        if (checked >= replay_check_) replay_check_ = 0;
     }
     tokens_.resize(np);
     vM_ = 0;
@@ -1544,13 +1591,15 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         if (!skip("qkvz")) gemv_m(w->qkvz, MX(0), hc::NE, TMP(0), TS, M);
         gdn_ab_m<<<dim3(2 * gdn::NV / 8, M), 256, 0, st_>>>(w->pa, MX(0), hc::NE, TMP2(0) + 8192, TS);
         mark("gdn in");
-        if (keep && M > 1 && !getenv("SCORIA_GDN_LOOP")) {
+        if (keep && (replay_ || (M > 1 && !getenv("SCORIA_GDN_LOOP")))) {
             gdn::Slots sl{};
-            for (int t = 0; t < M; ++t) { sl.rec[t] = rslot_[gi * spec_m_ + t]; sl.conv[t] = cslot_[gi * spec_m_ + t]; }
+            if (!replay_ || replay_check_)
+                for (int t = 0; t < M; ++t) { sl.rec[t] = rslot_[gi * spec_m_ + t]; sl.conv[t] = cslot_[gi * spec_m_ + t]; }
             if (!skip("gdncore"))
                 gdn::gdn_core_m<<<gdn::NV * 4, 256, 0, st_>>>(M, TMP(0), TS, TMP2(0) + 8192, w->conv_w, w->conv[parity0], w->rec,
                                                               sl, w->A_log, w->dt_bias, TMP2(0), TMP(0) + gdn::CONV, w->norm_w,
-                                                              TMP2(0) + 4096, gdn_ssq_, gdn_cnt_);
+                                                              TMP2(0) + 4096, gdn_ssq_, gdn_cnt_,
+                                                              replay_ ? gsave_[gi] : nullptr);
         } else
         for (int t = 0; t < M; ++t) {
             const int par = parity0 ^ (t & 1);

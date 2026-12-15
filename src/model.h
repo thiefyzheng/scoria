@@ -298,6 +298,11 @@ private:
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;
+    // replay rollback (default; SCORIA_GDN_REPLAY=0: per-token state slots): verify saves each GDN layer's raw inputs
+    // (gsave_, spec_m_ x gdn::SAVE floats) and commit re-runs the kept tokens on the live state (conv window via gconv_)
+    bool replay_ = true;
+    int replay_check_ = 0;
+    std::vector<float*> gsave_, gconv_;
     std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)
     // lm_head (i8g64 or q6g32)
     bool head_q6_ = false;
