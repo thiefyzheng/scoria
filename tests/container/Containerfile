@@ -1,0 +1,7 @@
+# A fresh Fedora machine with only what site/install.sh tells a Fedora user to install
+# (keep this line identical to the dnf hint in site/install.sh: the test is that the hint is enough).
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf install -y git cmake python3 rocm-hip-devel hipcc && dnf clean all
+# test tooling only (not needed by scoria): curl for the API request, procps for pgrep
+RUN dnf install -y curl procps-ng && dnf clean all
+WORKDIR /root
