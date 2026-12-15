@@ -42,9 +42,9 @@ for f in "$MODEL"/*.json "$MODEL"/*.py "$MODEL"/tiktoken.model "$MODEL"/LICENSE;
 done
 
 set +e
-podman run --rm --name scoria-fresh-test \
+taskset -c "${SCORIA_TEST_CPUS:-0-5,10-15}" podman run --rm --name scoria-fresh-test \
     --device /dev/kfd --device /dev/dri --group-add keep-groups --security-opt label=disable \
-    --ulimit memlock=-1:-1 --shm-size 1g --cpuset-cpus "${SCORIA_TEST_CPUS:-0-5,10-15}" \
+    --ulimit memlock=-1:-1 --shm-size 1g \
     -v "$OUT/src.bundle:/src.bundle:ro" -v "$PACK:/weights/$(basename "$PACK"):ro" "${supp[@]}" \
     -v "$HERE/in_container.sh:/test.sh:ro" -v "$OUT:/out" \
     -e PACK_NAME="$(basename "$PACK")" -e SRC_HEAD="$(git -C "$REPO" rev-parse HEAD)" \
