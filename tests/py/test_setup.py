@@ -131,6 +131,7 @@ def test_yes_runs_hf_or_warns_when_missing(monkeypatch, capsys):
     monkeypatch.setattr(setup, "detect_hardware", lambda target_dir=setup.DEFAULT_DIR, **kw: _hw())
 
     # Neither hf nor huggingface-cli installed -> clear pip install hint
+    monkeypatch.setattr(setup.sys, "executable", "/nonexistent-venv/bin/python")
     monkeypatch.setattr(setup.shutil, "which", lambda name: None)
     assert setup.main(["--yes"]) == 1
     assert "pip install huggingface_hub" in capsys.readouterr().err
@@ -148,6 +149,72 @@ def test_yes_runs_hf_or_warns_when_missing(monkeypatch, capsys):
     assert ran[0][0] == "/usr/bin/hf"
     assert ran[0][1:4] == ["download", setup.DEFAULT_HF_REPO, setup.PACK_IQ5]
     assert ran[0][-2:] == ["--local-dir", "./dl"]
+
+
+def _fake_venv(tmp_path, names):
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    py = bin_dir / "python"
+    py.write_text("")
+    for name in names:
+        exe = bin_dir / name
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+    return bin_dir, py
+
+
+def test_find_hf_cli_prefers_venv_bin_when_path_has_no_hf(monkeypatch, tmp_path):
+    bin_dir, py = _fake_venv(tmp_path, ["hf"])
+    monkeypatch.setattr(setup.sys, "executable", str(py))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    assert setup.find_hf_cli() == str(bin_dir / "hf")
+
+
+def test_find_hf_cli_venv_huggingface_cli_and_path_fallback(monkeypatch, tmp_path):
+    bin_dir, py = _fake_venv(tmp_path, ["huggingface-cli"])
+    monkeypatch.setattr(setup.sys, "executable", str(py))
+    monkeypatch.setattr(setup.shutil, "which", lambda name: "/usr/bin/hf" if name == "hf" else None)
+    # venv-local CLI wins over a global one on PATH
+    assert setup.find_hf_cli() == str(bin_dir / "huggingface-cli")
+    # no CLI in the venv -> PATH fallback
+    monkeypatch.setattr(setup.sys, "executable", str(tmp_path / "nowhere" / "python"))
+    assert setup.find_hf_cli() == "/usr/bin/hf"
+
+
+def test_yes_downloads_with_venv_hf_when_path_has_no_hf(monkeypatch, tmp_path):
+    bin_dir, py = _fake_venv(tmp_path, ["hf"])
+    monkeypatch.setattr(setup, "detect_hardware", lambda target_dir=setup.DEFAULT_DIR, **kw: _hw())
+    monkeypatch.setattr(setup.sys, "executable", str(py))
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    ran = []
+    monkeypatch.setattr(
+        setup.subprocess,
+        "run",
+        lambda cmd, check=False: (ran.append(cmd), types.SimpleNamespace(returncode=0))[1],
+    )
+    assert setup.main(["-y"]) == 0
+    assert ran and ran[0][0] == str(bin_dir / "hf")
+
+
+# ----------------------------------------------------------------------------------------------- download size / disk
+def test_pack_sizes_and_min_disk():
+    assert setup.pack_size_gb(setup.PACK_IQ5) == pytest.approx(47.95, abs=0.01)
+    assert setup.pack_size_gb(setup.PACK_Q4) == pytest.approx(46.81, abs=0.01)
+    assert setup.min_disk_gib(setup.PACK_IQ5) == 50.0
+    assert setup.min_disk_gib(setup.PACK_Q4) == 49.0
+    assert setup.min_disk_gib("unknown.scoria") == setup.MIN_DISK_GIB
+
+
+def test_low_disk_warning_and_prompt_use_selected_pack_size(monkeypatch, capsys):
+    monkeypatch.setattr(setup, "detect_hardware", lambda target_dir=setup.DEFAULT_DIR, **kw: _hw(disk_free_gib=45.0))
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda msg="": (prompts.append(msg), "n")[1])
+    assert setup.main([]) == 0
+    out = capsys.readouterr().out
+    assert "44 GB" not in out
+    assert "at least 50 GiB is recommended (~48 GB download)" in out
+    assert prompts == ["\nDownload now (~48 GB)? [y/N] "]
 
 
 # ----------------------------------------------------------------------------------------------- serve.py delegation
