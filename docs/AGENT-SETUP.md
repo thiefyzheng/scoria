@@ -2,13 +2,13 @@
 
 Want your coding agent (**Claude Code, Pi, Codex, Cursor, Aider, Antigravity**) to install, build, download weights, and smoke-test `scoria` for you? Paste this prompt into your agent inside the cloned `scoria` directory:
 
-> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading the ~48 GB weight pack.
+> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading the ~48 GB (44.7 GiB) weight pack.
 
 ---
 
 ## Runbook for AI Agents
 
-Follow these steps in order. Do **not** run `sudo` or download the ~48 GB `.scoria` pack without asking the user to confirm first.
+Follow these steps in order. Do **not** run `sudo` or download the ~48 GB (44.7 GiB) `.scoria` pack without asking the user to confirm first.
 
 ### Step 1: Hardware & Linux Preflight
 Run the built-in hardware scanner in dry-run mode:
@@ -58,11 +58,11 @@ Use the pack and `--profile` recommended by `python3 tools/serve.py --setup --dr
 
 | Detected Host | Pack | Preset | Notes |
 |---|---|---|---|
-| ≥ 48 GiB RAM, dedicated XTX (≥ 22.8 GiB free VRAM) | `qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria` (48 GB) | `--profile iq5` | 5.31 bpw IQ5_KS/IQ5_K, 262K INT8 KV streaming |
-| ≥ 48 GiB RAM, single XTX driving desktop (< 22.8 GiB free VRAM) | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (43 GB) | `--profile desktop` | ~21.5 GiB total VRAM, keeps full FP16 KV |
-| 32 GiB RAM | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (43 GB) | `--profile ram32` | Disables PLE `mlock`, 65K VRAM-only KV |
+| ≥ 48 GiB RAM, dedicated XTX (≥ 22.8 GiB free VRAM) | `qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria` (47.95 GB / 44.7 GiB) | `--profile iq5` | 5.31 bpw IQ5_KS/IQ5_K, 262K INT8 KV streaming |
+| ≥ 48 GiB RAM, single XTX driving desktop (< 22.8 GiB free VRAM) | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (46.8 GB / 43.6 GiB) | `--profile desktop` | ~21.5 GiB total VRAM, keeps full FP16 KV |
+| 32 GiB RAM | `qwen4-35b-a3b-g4u5d5-i8g64.scoria` (46.8 GB / 43.6 GiB) | `--profile ram32` | Disables PLE `mlock`, 65K VRAM-only KV |
 
-Confirm the ~48 GB download with the user, then run:
+Confirm the download size (table above; GB = 10^9 bytes, GiB = 2^30) with the user, then run:
 ```bash
 python3 tools/serve.py --setup --yes --dir ./Qwen4-35B-A3B-scoria
 ```
