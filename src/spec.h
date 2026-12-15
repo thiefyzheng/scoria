@@ -377,7 +377,7 @@ private:
             if (v > bv) { bv = v; best = j; }
         }
         // retry a long match now and then, so a bucket whose estimate fell can recover
-        if (!best && ml >= 8 && ++sdecl_ % 8 == 0) best = n;
+        if (!best && ml >= 12 && ++sdecl_ % 16 == 0) best = n;
         if (best) bucket = b;
         static const bool trace = getenv("SCORIA_SUFFIX_TRACE") != nullptr;
         if (trace)
@@ -391,7 +391,7 @@ private:
     SuffixIndex sx_;
     int smax_ = 0, smin_ = SuffixIndex::N;
     // per-draft acceptance of suffix drafts by match length (<6, <12, more): decayed kept / rejected counts
-    double ssucc_[3] = {6, 9, 9}, sfail_[3] = {2, 1, 1};
+    double ssucc_[3] = {2, 6, 9}, sfail_[3] = {2, 2, 1};
     int sdecl_ = 0;
     double cms_ = 0;
     void finish(GenStats& st, std::chrono::steady_clock::time_point t0) {
