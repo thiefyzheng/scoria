@@ -404,7 +404,7 @@ def encode_images_cached(urls):
                     print(f"5060M vision OOM ({ex}); falling back to CPU vision for this image", file=sys.stderr, flush=True)
                     global _VIS_CPU_FALLBACK
                     if _VIS_CPU_FALLBACK is None:
-                        _VIS_CPU_FALLBACK = VisionEncoderCPU(A.model_dir)
+                        _VIS_CPU_FALLBACK = VisionEncoderCPU(A.model_dir, A.pack)
                     e, g = _VIS_CPU_FALLBACK.encode_images([img])
                     return e, g[0]
                 raise
@@ -765,6 +765,27 @@ def default_ctx(profile):
     return 262144 if profile in ("iq5", "q5-stream", "q5k-max", "desktop") else 65536
 
 
+# Imports in the tokenizer's remote code that scoria never needs. tokenization_qwen4.py imports xgrammar inside
+# init_xgrammar (grammar-constrained decoding, unused here), but transformers' static check demands every import, and
+# xgrammar has no wheel for every Python (none for 3.15, Fedora 45's).
+OPTIONAL_TOKENIZER_IMPORTS = ("xgrammar",)
+
+
+def allow_optional_tokenizer_imports():
+    try:
+        from transformers import dynamic_module_utils as dmu
+    except ImportError:
+        return
+    orig = dmu.get_imports
+    if getattr(orig, "_scoria_optional", False):
+        return
+
+    def get_imports(filename):
+        return [i for i in orig(filename) if i not in OPTIONAL_TOKENIZER_IMPORTS]
+    get_imports._scoria_optional = True
+    dmu.get_imports = get_imports
+
+
 def init(argv=None):
     """Parse args, load the tokenizer / chat encoder and start the engine (and optional vision encoder)."""
     global A, TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, ENGINE, VISION, VISION_LIB, VISION_SWAP
@@ -777,6 +798,7 @@ def init(argv=None):
         A.ctx = default_ctx(A.profile)
     A.think_budget = max(0, A.think_budget)   # negative = disabled, same as 0
     from transformers import AutoTokenizer
+    allow_optional_tokenizer_imports()
     TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
     sys.path.insert(0, A.model_dir)
     import encoding_qwen4 as Q
@@ -810,14 +832,14 @@ def init(argv=None):
                             VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
                         except Exception as e:
                             print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
-                            VISION = VisionEncoderCPU(A.model_dir)
+                            VISION = VisionEncoderCPU(A.model_dir, A.pack)
                     else:
                         print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
                 else:
                     print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
-                    VISION = VisionEncoderCPU(A.model_dir)
+                    VISION = VisionEncoderCPU(A.model_dir, A.pack)
             else:
-                VISION = VisionEncoderCPU(A.model_dir)
+                VISION = VisionEncoderCPU(A.model_dir, A.pack)
             if isinstance(VISION, VisionEncoderCPU):   # printed only when the CPU encoder is the one in use
                 print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
 

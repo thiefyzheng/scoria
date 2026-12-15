@@ -62,6 +62,17 @@ if [ $up = 1 ]; then
         "messages": [{"role": "user", "content": "Write the number 42 and nothing else."}],
         "max_tokens": 300, "temperature": 0, "think_budget": 150}')
     echo "$r2" | grep -q "42" && pass "second request" || fail "second request: $(echo "$r2" | head -c 300)"
+    # an image: the CPU vision encoder, with the vision tower read from the pack (a wizard install has no shards)
+    img=$($D/.venv/bin/python -c "
+import base64, io
+from PIL import Image
+b = io.BytesIO(); Image.new('RGB', (224, 224), (220, 20, 20)).save(b, 'PNG')
+print(base64.b64encode(b.getvalue()).decode())")
+    printf '{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,%s"}}, {"type": "text", "text": "What single color fills this image? Answer in one word."}]}], "max_tokens": 300, "temperature": 0, "think_budget": 150}' "$img" > /tmp/img.json
+    r3=$(curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d @/tmp/img.json)
+    echo "$r3" | head -c 400; echo
+    echo "$r3" | grep -qi "red" && pass "image request (vision from the pack)" || fail "image request"
+    grep -q "from the pack" /out/serve.log && pass "vision tower loaded from the pack" || fail "vision not loaded from the pack"
 fi
 sleep 3   # the notices come from background threads
 grep -E "^==>" /out/serve.log

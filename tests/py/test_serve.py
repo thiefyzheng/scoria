@@ -696,3 +696,19 @@ def test_profile_cli_parsing_default_ctx_and_forwarding(monkeypatch, profile, ex
 
 
 
+
+
+# ---- optional tokenizer imports (xgrammar) ----
+
+def test_optional_tokenizer_imports_skipped(tmp_path):
+    dmu = pytest.importorskip("transformers.dynamic_module_utils")
+    f = tmp_path / "tok.py"
+    f.write_text("import json\n\ndef g():\n    from xgrammar import TokenizerInfo\n    import surely_missing_pkg\n")
+    orig = dmu.get_imports
+    try:
+        serve.allow_optional_tokenizer_imports()
+        serve.allow_optional_tokenizer_imports()   # idempotent
+        imps = dmu.get_imports(str(f))
+        assert "xgrammar" not in imps and "surely_missing_pkg" in imps   # only the listed ones are dropped
+    finally:
+        dmu.get_imports = orig

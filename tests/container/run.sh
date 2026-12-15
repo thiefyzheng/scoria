@@ -24,7 +24,8 @@ OUT=${SCORIA_TEST_OUT:-$REPO/build/container-test}
 mkdir -p "$OUT"
 # what install.sh clones: this checkout's HEAD as a bundle (works from a worktree too)
 br=$(git -C "$REPO" rev-parse --abbrev-ref HEAD)
-git -C "$REPO" bundle create -q "$OUT/src.bundle" HEAD "$br"
+head=$(git -C "$REPO" rev-parse HEAD)
+git -C "$REPO" bundle create -q "$OUT/src.bundle" "$head" "$br" 2>/dev/null || git -C "$REPO" bundle create -q "$OUT/src.bundle" HEAD "$br"
 
 podman build -q -t "$IMAGE" -f "$HERE/Containerfile" "$HERE" >/dev/null
 
@@ -47,7 +48,7 @@ podman run --rm --name scoria-fresh-test \
     --ulimit memlock=-1:-1 --shm-size 1g \
     -v "$OUT/src.bundle:/src.bundle:ro" -v "$PACK:/weights/$(basename "$PACK"):ro" "${supp[@]}" \
     -v "$HERE/in_container.sh:/test.sh:ro" -v "$OUT:/out" \
-    -e PACK_NAME="$(basename "$PACK")" -e TEST_CPUS="${SCORIA_TEST_CPUS:-0-5,10-15}" -e SRC_HEAD="$(git -C "$REPO" rev-parse HEAD)" \
+    -e PACK_NAME="$(basename "$PACK")" -e TEST_CPUS="${SCORIA_TEST_CPUS:-0-5,10-15}" -e SRC_HEAD="$head" \
     "$IMAGE" bash /test.sh 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}
 set -e

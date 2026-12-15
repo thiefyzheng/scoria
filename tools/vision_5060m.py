@@ -206,15 +206,51 @@ class VisionEncoder5060M:
             self.ctx = None
 
 
+def read_pack_visual(pack_path):
+    """`model.visual.*` (bf16 / f32, stored raw on the host side of the pack) and the checkpoint config from a .scoria
+    pack, or (None, None) if the pack has no vision tower (converted with --no-vision)."""
+    import struct
+    with open(pack_path, "rb") as f:
+        if f.read(8) != b"SCORIA\0\1":
+            return None, None
+        hlen, data0 = struct.unpack("<QQ", f.read(16))
+        h = json.loads(f.read(hlen).rstrip(b"\0"))
+        tensors = h["tensors"] if isinstance(h["tensors"], list) else list(h["tensors"].values())
+        vis = [t for t in tensors if t["name"].startswith("model.visual.")]
+        if not vis:
+            return None, None
+        dt = {"bf16": torch.bfloat16, "f32": torch.float32}
+        sd = {}
+        for t in vis:
+            if t["enc"] not in dt:
+                raise ValueError(f"{t['name']}: vision tensor encoded as {t['enc']} (expected bf16/f32)")
+            off, n = t["parts"]["data"]
+            f.seek(data0 + off)
+            buf = bytearray(f.read(n))
+            x = torch.frombuffer(buf, dtype=dt[t["enc"]]).reshape(t["shape"])
+            sd[t["name"][len("model.visual."):]] = x.to(torch.bfloat16)
+        return sd, h.get("config")
+
+
 class VisionEncoderCPU:
     """Pure-CPU PyTorch/transformers fallback for Qwen4-35B-A3B vision (zero XTX VRAM, no CUDA required).
 
-    Lazy-loads only `model.visual.*` from the HF checkpoint safetensors shards on first image encode.
+    Lazy-loads only `model.visual.*` on first image encode: from the HF checkpoint's safetensors shards when the model
+    directory has them, else from the .scoria pack (packs carry the vision tower unless converted with --no-vision; a
+    setup-wizard install has only the pack).
     """
 
-    def __init__(self, model_dir: str):
+    def __init__(self, model_dir: str, pack: str = None):
         self.model_dir = model_dir
+        self.pack = pack
         self.model = None
+
+    def _checkpoint_has_visual(self):
+        p = os.path.join(self.model_dir, "model.safetensors.index.json")
+        if not os.path.exists(p):
+            return False
+        shards = {v for k, v in json.load(open(p))["weight_map"].items() if k.startswith("model.visual.")}
+        return bool(shards) and all(os.path.exists(os.path.join(self.model_dir, s)) for s in shards)
 
     def _ensure_loaded(self):
         if self.model is not None:
@@ -223,23 +259,33 @@ class VisionEncoderCPU:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
         t0 = time.time()
         cfg = json.load(open(os.path.join(self.model_dir, "config.json")))["vision_config"]
+        if self._checkpoint_has_visual():
+            src = "checkpoint"
+            idx = json.load(open(os.path.join(self.model_dir, "model.safetensors.index.json")))["weight_map"]
+            by_shard = {}
+            for k, shard in idx.items():
+                if k.startswith("model.visual."):
+                    by_shard.setdefault(shard, []).append(k)
+            sd = {}
+            for shard, keys in by_shard.items():
+                with safe_open(os.path.join(self.model_dir, shard), framework="pt", device="cpu") as f:
+                    for k in keys:
+                        sd[k[len("model.visual."):]] = f.get_tensor(k).to(torch.bfloat16)
+        else:
+            src = "pack"
+            sd, pcfg = read_pack_visual(self.pack) if self.pack else (None, None)
+            if sd is None:
+                raise RuntimeError("no vision weights: the model directory has no checkpoint shards with model.visual.* "
+                                   "and the pack has no vision tower (converted with --no-vision?); run with --no-vision")
+            if pcfg and "vision_config" in pcfg:
+                cfg = pcfg["vision_config"]
         vcfg = Qwen4MoeVisionConfig(**cfg)
         vcfg._attn_implementation = "sdpa"
         model = Qwen4MoeVisionModel(vcfg).to(dtype=torch.bfloat16)
-        idx = json.load(open(os.path.join(self.model_dir, "model.safetensors.index.json")))["weight_map"]
-        by_shard = {}
-        for k, shard in idx.items():
-            if k.startswith("model.visual."):
-                by_shard.setdefault(shard, []).append(k)
-        sd = {}
-        for shard, keys in by_shard.items():
-            with safe_open(os.path.join(self.model_dir, shard), framework="pt", device="cpu") as f:
-                for k in keys:
-                    sd[k[len("model.visual."):]] = f.get_tensor(k).to(torch.bfloat16)
         model.load_state_dict(sd, strict=True)
         model.eval()
         self.model = model
-        print(f"CPU vision encoder (BF16) loaded in {time.time() - t0:.2f}s", flush=True)
+        print(f"CPU vision encoder (BF16, from the {src}) loaded in {time.time() - t0:.2f}s", flush=True)
 
     def encode_images(self, pil_images, min_pixels: int = 65536, max_pixels: int = 1048576):
         self._ensure_loaded()
