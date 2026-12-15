@@ -433,6 +433,23 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     for (int l = 0, gi = 0; l < n_layers_; ++l) gdn_index_.push_back(L_[l]->gdn ? gi++ : -1);
     if (opt_.mtp) {
         mtp_ = make_layer("mtp.layers.0.", false);
+        {   // the MTP routed experts' VRAM (contiguous in the upload arena): lent to long prefills (alloc_prefill)
+            std::vector<std::pair<uint8_t*, size_t>> parts;
+            for (const char* nm : {"experts.gate_up_proj", "experts.gate_proj", "experts.up_proj", "experts.down_proj"}) {
+                const std::string tn = std::string("mtp.layers.0.mlp.") + nm;
+                if (!pack_.has(tn)) continue;
+                for (auto& [pn, pt] : pack_.t(tn).parts) parts.push_back({(uint8_t*)pt.dev, (size_t)pt.bytes});
+            }
+            std::sort(parts.begin(), parts.end());
+            bool contiguous = !parts.empty() && parts.front().first != nullptr;
+            for (size_t i = 1; i < parts.size(); ++i)
+                contiguous &= parts[i].first >= parts[i - 1].first + parts[i - 1].second &&
+                              parts[i].first <= parts[i - 1].first + parts[i - 1].second + 256;
+            if (contiguous) {
+                bor_ = parts.front().first;
+                bor_bytes_ = (size_t)(parts.back().first + parts.back().second - bor_);
+            }
+        }
         mtp_->qp.inv_freq = inv_freq_;
         mtp_fe_ = mat("mtp.fc_embedding.weight");
         mtp_fh_ = mat("mtp.fc_hidden.weight");
@@ -1706,6 +1723,7 @@ __global__ void copy_int(const int* __restrict__ s, int* __restrict__ d) { *d = 
 
 void Model::mtp_chain(const int* tokens, int M, int pos0, int k, int* drafts) {
     if (!mtp_) throw std::runtime_error("mtp_chain: model loaded without MTP");
+    bor_restore();
     if (M < 1 || M > MMAX || k < 1 || k > MMAX || pos0 + M + k > opt_.max_ctx) throw std::runtime_error("mtp_chain: bad window");
     stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, M, mb_.emb_pin);
     for (int t = 0; t < M; ++t) mb_.pos_pin[t] = pos0 + t;
@@ -1794,6 +1812,7 @@ void Model::warmup() {
 
 int Model::mtp_draft(bool from_main, int row0, const int* tokens, int M, int pos0, bool want_topk) {
     if (!mtp_) throw std::runtime_error("mtp_draft: model loaded without MTP");
+    bor_restore();
     if (want_topk && !mtk_pv_) {
         using namespace sample;
         mtk_pv_ = dalloc<float>(TK_PARTS * TK);
@@ -1834,33 +1853,59 @@ const std::vector<float>& Model::logits() {
 struct Model::PrefillBuf {
     static constexpr int TS = 12288;   // max dense projection output width (qkvz = 12288)
     static constexpr size_t SCRATCH_FLOATS = 9ull * 1024 * 1024;  // 36 MB shared scratch (GDN fp16 28MB at S=1024, QSA scores)
+    // The U-wide buffers (and the long-context KV staging buffer). Two sets may exist: `own` in the prefill's own
+    // VRAM, and `big` carved out of the MTP layer's routed-expert weights (bor_), which the prefill never reads:
+    // long prompts borrow that region (more tokens per call, KV staging), the experts are copied back before the
+    // next MTP draft (bor_restore).
+    struct UW {
+        int cap = 0;     // U: tokens per prefill_chunk call
+        int ks = 1;      // moe_y column slices (moe_y holds cap * 8 rows of moe::H / ks)
+        float *res = nullptr, *blk = nullptr, *inject = nullptr;
+        __half *mixed_h = nullptr, *moe_eh = nullptr, *moe_y = nullptr;
+        uint16_t *emb = nullptr;   // aliases moe_y (only read before the first layer's MoE and by the MTP prefill)
+        float *w = nullptr, *sgate = nullptr;
+        int *ids = nullptr, *pos = nullptr, *pos3 = nullptr;
+        int *sorted_tok = nullptr, *sorted_slot = nullptr, *n_tiles = nullptr;
+        float *sorted_w = nullptr;
+        pf::MoETile *tiles = nullptr;
+        // KV streaming: VRAM copy of one QSA layer's whole K/V (rows [0, pos)), so long-context prefill attention
+        // reads VRAM instead of mapped host RAM (null when it did not fit or SCORIA_PF_STAGE=0)
+        void *stK = nullptr, *stV = nullptr, *stKs = nullptr, *stVs = nullptr;
+    };
+    UW own, big;
+    bool has_big = false, big_on = false;   // big set exists / is active (chosen by prefill_max)
+    // the active set (a copy of own or big)
     int cap = 512;   // U: tokens per prefill_chunk call
     int sub = 512;   // S: tokens per sub-chunk (<= cap)
-    int ks = 1;      // moe_y column slices (moe_y holds cap * 8 rows of moe::H / ks)
-    // U-wide
+    int ks = 1;
     float *res, *blk, *inject;
     __half *mixed_h, *moe_eh, *moe_y;
-    uint16_t *emb;   // aliases moe_y (only read before the first layer's MoE and by the MTP prefill)
+    uint16_t *emb;
     float *w, *sgate;
     int *ids, *pos;
     int *sorted_tok, *sorted_slot, *n_tiles;
     float *sorted_w;
     pf::MoETile *tiles;
+    int *pos3 = nullptr;
+    void *stK = nullptr, *stV = nullptr, *stKs = nullptr, *stVs = nullptr;
+    void use(const UW& u) {
+        cap = u.cap; ks = u.ks; res = u.res; blk = u.blk; inject = u.inject; mixed_h = u.mixed_h; moe_eh = u.moe_eh;
+        moe_y = u.moe_y; emb = u.emb; w = u.w; sgate = u.sgate; ids = u.ids; pos = u.pos; pos3 = u.pos3;
+        sorted_tok = u.sorted_tok; sorted_slot = u.sorted_slot; n_tiles = u.n_tiles; sorted_w = u.sorted_w;
+        tiles = u.tiles; stK = u.stK; stV = u.stV; stKs = u.stKs; stVs = u.stVs;
+    }
     // S-wide
     float *xn, *mixed, *tmp, *tmp2, *lo_raw, *lo;
     float *ple_dev, *ple_val;
     float *ab, *rlogits, *scratch;
     float *iq;
     int *selg, *nsel;
-    // host staging (U-wide)
+    // host staging (max U-wide)
     uint16_t *emb_pin;
     float *ple_pin;
     int *pos_pin;
-    int *pos3 = nullptr, *pos3_pin = nullptr;
+    int *pos3_pin = nullptr;
     uint16_t* pipe_d = nullptr;
-    // KV streaming: VRAM copy of one QSA layer's whole K/V (rows [0, pos)), so long-context prefill attention reads
-    // VRAM instead of mapped host RAM (null when it did not fit or SCORIA_PF_STAGE=0)
-    void *stK = nullptr, *stV = nullptr, *stKs = nullptr, *stVs = nullptr;
     uint16_t* pipe_h[2] = {nullptr, nullptr};
     int pipe_seq = 0;
     hipEvent_t ev_io = nullptr;
@@ -1872,9 +1917,23 @@ struct Model::PrefillBuf {
 
 int Model::prefill_max(int prompt_len, int from) {
     alloc_prefill();
+    PrefillBuf* p = pf_;
+    // long prompts (SCORIA_PF_BORROW_MIN tokens, default 4096; < 0: never) borrow the MTP experts' VRAM
+    // (5060M pipeline: its calls stay at S tokens, so only when the KV staging is needed: past the GPU KV cache)
+    const bool pipe = cuda_ && (prompt_len <= 0 || (from == 0 && prompt_len <= cuda_max_ctx_));
+    const int bmin = getenv("SCORIA_PF_BORROW_MIN") ? atoi(getenv("SCORIA_PF_BORROW_MIN")) : 4096;
+    p->big_on = p->has_big && bmin >= 0 && prompt_len - from >= bmin &&
+                (!pipe || (p->big.stK && !p->own.stK && prompt_len > kv_cache_g_ * qsa::GS));
+    p->use(p->big_on ? p->big : p->own);
     // the 5060M two-stage pipeline (cold prompts up to cuda_max_ctx_) takes sub-chunk-sized calls
-    if (cuda_ && (prompt_len <= 0 || (from == 0 && prompt_len <= cuda_max_ctx_))) return pf_->sub;
-    return pf_->cap;
+    if (pipe) return p->sub;
+    return p->cap;
+}
+
+void Model::bor_restore() {
+    if (!bor_dirty_) return;
+    HIPCHECK(hipMemcpyAsync(bor_, bor_host_, bor_used_, hipMemcpyHostToDevice, st_));
+    bor_dirty_ = false;
 }
 
 void Model::alloc_prefill() {
@@ -1886,70 +1945,113 @@ void Model::alloc_prefill() {
     }
     size_t vfree = 0, vtot = 0;
     HIPCHECK(hipMemGetInfo(&vfree, &vtot));
-    // device bytes per sub-chunk token (S-wide) and per macro-batch token (U-wide, moe_y for ks column slices)
+    // device bytes per sub-chunk token (S-wide) and per macro-batch token (U-wide, moe_y in ks = 4 column slices)
+    constexpr int KS = 4;
     const size_t s_tok = 4ull * (hc::HD + hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 2 * hc::NE
                                  + 2 * gdn::NV + 256 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1)
                          + (cuda_ ? 2ull * hc::HD : 0);
-    auto u_tok = [&](int ks) {
-        return 4ull * (hc::HD + hc::NE + 4 + 8 + 1 + 8 + 1 + 3 * 8 + 3) + 2ull * hc::NE + 2ull * 8 * moe::F
-               + 2ull * 8 * moe::H / ks;
+    const int ks_env = getenv("SCORIA_PF_KS") ? std::max(1, std::min(8, atoi(getenv("SCORIA_PF_KS")))) : KS;
+    auto u_bytes = [&](int U, int ks) {   // one U-wide set, 256-byte aligned pieces
+        const size_t per = 4ull * (hc::HD + hc::NE + 4 + 8 + 1 + 8 + 1 + 3 * 8 + 3) + 2ull * hc::NE + 2ull * 8 * moe::F
+                           + 2ull * 8 * moe::H / ks;
+        return per * U + 16ull * ((U * 8 + 63) / 64 + 256) + 20 * 256;
     };
     // kept free: the server's prompt snapshot of the recurrent state (allocated on the first request, if not yet)
     // plus slack, at least 64 MiB
     size_t snap = 0;
     if (snaps_.empty()) for (auto& [ptr, n] : state_bufs()) snap += n * 4;
     const size_t reserve = std::max<size_t>(64ull << 20, snap + (8ull << 20));
-    // long-context KV staging buffer (allocated after the prefill buffers): budgeted before growing U past S
-    size_t stage_b = 0;
+    // long-context KV staging buffer: budgeted before growing U past S
+    size_t stage_b = 0, kv_b = 0, sc_b = 0;
     const bool want_stage = kv_stream_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0);
     if (want_stage) {
         const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
-        stage_b = 2 * (rows * qsa::HD * eb + (kv8_ ? rows * qsa::KVNG * 2 : 0));
+        kv_b = (rows * qsa::HD * eb + 255) / 256 * 256;
+        sc_b = kv8_ ? (rows * qsa::KVNG * 2 + 255) / 256 * 256 : 0;
+        stage_b = 2 * (kv_b + sc_b);
     }
     const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + reserve;
-    auto need = [&](int S, int U, int ks) {
-        return fixed + s_tok * S + u_tok(ks) * U + 16ull * ((U * 8 + 63) / 64 + 256);
-    };
+    auto need = [&](int S, int U, int ks) { return fixed + s_tok * S + u_bytes(U, ks); };
     int S = (vfree > (400ull << 20)) ? 1024 : 512;
     if (const char* e = getenv("SCORIA_PF_SUB"); e && atoi(e) >= 16) S = std::min(atoi(e), PMAX);
-    while (S > 64 && need(S, S, 1) > vfree) S /= 2;
-    if (need(S, S, 1) > vfree)   // fail before allocating anything (no half-built PrefillBuf)
+    while (S > 64 && need(S, S, ks_env) > vfree) S /= 2;
+    if (need(S, S, ks_env) > vfree)   // fail before allocating anything (no half-built PrefillBuf)
         throw std::runtime_error("not enough VRAM for the prefill buffers: " + std::to_string(vfree >> 20) +
-                                 " MiB free, " + std::to_string(need(S, S, 1) >> 20) + " MiB needed");
+                                 " MiB free, " + std::to_string(need(S, S, ks_env) >> 20) + " MiB needed");
     // macro batch: the largest U = S * 2^k <= UMAX that fits with the KV staging buffer
-    int U = S, ks = 1;
     int umax = 8192;
     if (const char* e = getenv("SCORIA_PF_UB"); e && atoi(e) > 0) umax = atoi(e);
+    int U = S;
     for (int u = S * 2; u <= umax; u *= 2) {
-        const int k = getenv("SCORIA_PF_KS") ? std::max(1, std::min(8, atoi(getenv("SCORIA_PF_KS")))) : 4;
-        if (need(S, u, k) + (want_stage ? stage_b : 0) > vfree) break;
-        U = u; ks = k;
+        if (need(S, u, ks_env) + stage_b > vfree) break;
+        U = u;
     }
-    const int cap = U;
+    const bool own_stage = want_stage && need(S, U, ks_env) + stage_b <= vfree;
+    // borrowed set (MTP experts' VRAM): KV staging if the own memory has none, and a larger U if it fits
+    int Ub = 0;
+    bool big_stage = false;
+    if (bor_ && !(getenv("SCORIA_PF_BORROW") && atoi(getenv("SCORIA_PF_BORROW")) == 0)) {
+        big_stage = want_stage && !own_stage && stage_b <= bor_bytes_;
+        const size_t room = bor_bytes_ - (big_stage ? stage_b : 0);
+        for (int u = S; u <= umax; u *= 2)
+            if (u_bytes(u, ks_env) <= room) Ub = u;
+        if (Ub <= U && !big_stage) Ub = 0;   // nothing gained over the own set
+        if (big_stage && Ub == 0) big_stage = false;
+    }
+    const int cap_max = std::max(U, Ub);
     if (getenv("SCORIA_VERBOSE") || S < 512)
-        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)\n", U, S,
-                (need(S, U, ks) - reserve) / 1048576.0, vfree / 1048576.0);
-    const int max_tiles = (cap * 8 + 63) / 64 + 256;
+        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)%s\n", U,
+                S, (need(S, U, ks_env) - reserve) / 1048576.0, vfree / 1048576.0, own_stage ? ", KV staging" : "");
+    if (Ub && (getenv("SCORIA_VERBOSE") || S < 512))
+        fprintf(stderr, "prefill: long prompts borrow the MTP experts' %.0f MiB: %d tokens/call%s\n",
+                bor_bytes_ / 1048576.0, Ub, big_stage ? " + KV staging" : "");
     auto* p = new PrefillBuf{};
-    p->cap     = cap;
-    p->sub     = S;
-    p->ks      = ks;
-    p->res     = dalloc<float>((size_t)cap * hc::HD);
-    p->blk     = dalloc<float>((size_t)cap * hc::NE);
-    p->inject  = dalloc<float>((size_t)cap * 4);
-    p->mixed_h = dalloc<__half>((size_t)cap * hc::NE);
-    p->w       = dalloc<float>((size_t)cap * 8);
-    p->sgate   = dalloc<float>(cap);
-    p->ids     = dalloc<int>((size_t)cap * 8);
-    p->pos     = dalloc<int>(cap);
-    p->sorted_tok  = dalloc<int>((size_t)cap * 8);
-    p->sorted_slot = dalloc<int>((size_t)cap * 8);
-    p->sorted_w    = dalloc<float>((size_t)cap * 8);
-    p->tiles       = dalloc<pf::MoETile>(max_tiles);
-    p->n_tiles     = dalloc<int>(1);
-    p->moe_eh      = dalloc<__half>((size_t)cap * 8 * moe::F);
-    p->moe_y       = dalloc<__half>((size_t)cap * 8 * (moe::H / ks));
-    p->emb         = reinterpret_cast<uint16_t*>(p->moe_y);   // cap * NE bf16 <= cap * 8 * H / ks halves (ks <= 8)
+    p->sub = S;
+    // one U-wide set from an allocator
+    auto make_set = [&](PrefillBuf::UW& u, int cap, bool stage, const std::function<void*(size_t)>& get) {
+        const int max_tiles = (cap * 8 + 63) / 64 + 256;
+        u.cap = cap; u.ks = ks_env;
+        if (stage) {   // first (largest pieces)
+            u.stK = get(kv_b); u.stV = get(kv_b);
+            if (sc_b) { u.stKs = get(sc_b); u.stVs = get(sc_b); }
+        }
+        u.res = (float*)get((size_t)cap * hc::HD * 4);
+        u.blk = (float*)get((size_t)cap * hc::NE * 4);
+        u.inject = (float*)get((size_t)cap * 4 * 4);
+        u.mixed_h = (__half*)get((size_t)cap * hc::NE * 2);
+        u.w = (float*)get((size_t)cap * 8 * 4);
+        u.sgate = (float*)get((size_t)cap * 4);
+        u.ids = (int*)get((size_t)cap * 8 * 4);
+        u.pos = (int*)get((size_t)cap * 4);
+        u.pos3 = (int*)get((size_t)cap * 3 * 4);
+        u.sorted_tok = (int*)get((size_t)cap * 8 * 4);
+        u.sorted_slot = (int*)get((size_t)cap * 8 * 4);
+        u.sorted_w = (float*)get((size_t)cap * 8 * 4);
+        u.tiles = (pf::MoETile*)get((size_t)max_tiles * sizeof(pf::MoETile));
+        u.n_tiles = (int*)get(4);
+        u.moe_eh = (__half*)get((size_t)cap * 8 * moe::F * 2);
+        u.moe_y = (__half*)get((size_t)cap * 8 * (moe::H / u.ks) * 2);
+        u.emb = reinterpret_cast<uint16_t*>(u.moe_y);   // cap * NE bf16 <= cap * 8 * H / ks halves (ks <= 8)
+    };
+    make_set(p->own, U, own_stage, [](size_t b) { return (void*)dalloc<uint8_t>(b); });
+    if (Ub) {
+        size_t off = 0;
+        make_set(p->big, Ub, big_stage, [&](size_t b) {
+            void* r = bor_ + off;
+            off += (b + 255) / 256 * 256;
+            if (off > bor_bytes_) throw std::runtime_error("prefill: borrowed set overflows the MTP expert region");
+            return r;
+        });
+        bor_used_ = off;
+        if (!big_stage) {   // the own staging buffer serves both sets
+            p->big.stK = p->own.stK; p->big.stV = p->own.stV; p->big.stKs = p->own.stKs; p->big.stVs = p->own.stVs;
+        }
+        // the experts' saved copy (pinned host RAM), filled from VRAM before the first borrow
+        HIPCHECK(hipHostMalloc(&bor_host_, bor_used_));
+        HIPCHECK(hipMemcpy(bor_host_, bor_, bor_used_, hipMemcpyDeviceToHost));
+        p->has_big = true;
+    }
+    p->use(p->own);
     p->xn      = dalloc<float>((size_t)S * hc::HD);
     p->mixed   = dalloc<float>((size_t)S * hc::NE);
     p->tmp     = dalloc<float>((size_t)S * PrefillBuf::TS);
@@ -1964,11 +2066,10 @@ void Model::alloc_prefill() {
     p->iq      = dalloc<float>((size_t)S * qsa::IH * qsa::ID);
     p->selg    = dalloc<int>((size_t)S * qsa::BUDGET_G);
     p->nsel    = dalloc<int>(S);
-    HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)cap * hc::NE * 2));
-    HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)cap * hc::NE * 4));
-    HIPCHECK(hipHostMalloc(&p->pos_pin, cap * 4));
-    p->pos3 = dalloc<int>((size_t)cap * 3);
-    HIPCHECK(hipHostMalloc(&p->pos3_pin, (size_t)cap * 3 * 4));
+    HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)cap_max * hc::NE * 2));
+    HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)cap_max * hc::NE * 4));
+    HIPCHECK(hipHostMalloc(&p->pos_pin, cap_max * 4));
+    HIPCHECK(hipHostMalloc(&p->pos3_pin, (size_t)cap_max * 3 * 4));
     if (cuda_) {
         p->pipe_d = dalloc<uint16_t>((size_t)S * hc::HD);
         HIPCHECK(hipHostMalloc(&p->pipe_h[0], (size_t)S * hc::HD * 2));
@@ -1978,22 +2079,9 @@ void Model::alloc_prefill() {
     HIPCHECK(hipEventCreateWithFlags(&p->ev_st_free, hipEventDisableTiming));
     HIPCHECK(hipEventCreateWithFlags(&p->ev_st_ready, hipEventDisableTiming));
     HIPCHECK(hipStreamCreateWithFlags(&p->cs, hipStreamNonBlocking));
-    if (want_stage) {
-        const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
-        const size_t kv_b = rows * qsa::HD * eb, sc_b = kv8_ ? rows * qsa::KVNG * 2 : 0;
-        size_t vf = 0, vt = 0;
-        HIPCHECK(hipMemGetInfo(&vf, &vt));
-        if (2 * (kv_b + sc_b) + reserve <= vf) {
-            HIPCHECK(hipMalloc(&p->stK, kv_b));
-            HIPCHECK(hipMalloc(&p->stV, kv_b));
-            if (sc_b) { HIPCHECK(hipMalloc(&p->stKs, sc_b)); HIPCHECK(hipMalloc(&p->stVs, sc_b)); }
-            if (getenv("SCORIA_VERBOSE"))
-                fprintf(stderr, "prefill KV staging: %.0f MiB VRAM\n", 2.0 * (kv_b + sc_b) / 1048576.0);
-        } else {
-            fprintf(stderr, "prefill KV staging off: needs %.0f MiB, %.0f MiB VRAM free (long-context prefill reads "
-                            "host RAM directly)\n", 2.0 * (kv_b + sc_b) / 1048576.0, vf / 1048576.0);
-        }
-    }
+    if (want_stage && !own_stage && !big_stage)
+        fprintf(stderr, "prefill KV staging off: needs %.0f MiB, %.0f MiB VRAM free (long-context prefill reads "
+                        "host RAM directly)\n", stage_b / 1048576.0, vfree / 1048576.0);
     pf_ = p;
 }
 
@@ -2042,6 +2130,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     if (pos0 != (int)tokens_.size()) throw std::runtime_error("prefill_chunk: positions must be fed in order");
     if (pos0 + n > opt_.max_ctx) throw std::runtime_error("prefill_chunk: context full");
     PrefillBuf* p = pf_;
+    if (p->big_on) bor_dirty_ = true;   // the MTP experts' VRAM is overwritten; bor_restore() before the next draft
     for (int t = 0; t < n; ++t) tokens_.push_back(tokens[t]);
     logits_valid_ = false;
     blogits_m_ = -1;
@@ -2499,6 +2588,7 @@ int Model::mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0) {
     if (!pf_) throw std::runtime_error("mtp_prefill_from_pf: no prefill buffer");
     if (M < 1 || M > MMAX || pos0 + M > opt_.max_ctx) throw std::runtime_error("mtp_prefill_from_pf: bad window");
     HIPCHECK(hipMemcpyAsync(mtp_hin_, pf_->res + (size_t)row0 * hc::HD, (size_t)M * hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+    bor_restore();   // after reading pf_->res (which may sit in the borrowed region)
     stage_tokens((const uint16_t*)pack_.t("embed_tokens.weight").part("data").host, tokens, M, mb_.emb_pin);
     for (int t = 0; t < M; ++t) mb_.pos_pin[t] = pos0 + t;
     run_graph(mgraph_, M, [&] { enqueue_mtp(M, false); });

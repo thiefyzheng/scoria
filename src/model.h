@@ -278,6 +278,13 @@ private:
         int *pos_pin, *out_pin;
     } b_{}, mb_{};
     PrefillBuf* pf_ = nullptr;
+    // the MTP routed experts' VRAM, lent to long prefills (never read by the prefill): saved copy, dirty flag
+    uint8_t* bor_ = nullptr;
+    size_t bor_bytes_ = 0;
+    size_t bor_used_ = 0;   // bytes of the region the borrowed set covers (the copy-back restores only these)
+    void* bor_host_ = nullptr;
+    bool bor_dirty_ = false;
+    void bor_restore();   // copy the MTP experts back (stream-ordered) if a prefill overwrote them
     int moe_t128_ = 2048;   // prefill calls of at least this many tokens use the BM=128 MoE kernels (SCORIA_PF_T128)
     std::unique_ptr<CudaStage> cuda_;
     int cuda_max_ctx_ = 32768;
