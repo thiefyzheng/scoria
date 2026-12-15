@@ -25,6 +25,9 @@ def build_parser():
     ap.add_argument("pack", nargs="?", default=None, help="path to .scoria model pack (optional with --setup)")
     ap.add_argument("--setup", action="store_true",
                     help="run hardware-scanning setup wizard (tools/setup.py) to recommend and download a model pack")
+    ap.add_argument("--update", action="store_true",
+                    help="update this scoria checkout (git pull --ff-only, rebuild, refresh Python deps) and exit; "
+                         "the server checks for updates once a day (SCORIA_NO_UPDATE_CHECK=1 turns that off)")
     ap.add_argument("--port", type=int, default=8090, help="HTTP listen port")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     ap.add_argument("--profile", default=None, choices=["iq5", "q5-stream", "q5k-max", "desktop", "ram32"],
@@ -1119,10 +1122,16 @@ class H(BaseHTTPRequestHandler):
 
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import update_check
+    if "--update" in raw_argv:
+        sys.exit(update_check.run_update())
     if "--setup" in raw_argv:
         setup_argv = [a for a in raw_argv if a != "--setup"]
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
+        if update_check.prompt_update():
+            print("Re-run the setup to continue with the updated code.", flush=True)
+            return
         import setup as setup_wizard
         rc = setup_wizard.main(setup_argv)
         if rc:
@@ -1136,6 +1145,7 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
     print(f"scoria serve on http://{A.host}:{A.port}/v1 ({A.model_id}, idle_unload={A.idle_unload}s)", flush=True)
+    update_check.notify_async()
     try:
         srv.serve_forever()
     finally:
