@@ -77,7 +77,7 @@ public:
         size_t cpi = 0;
         while (cpi < checkpoints.size() && checkpoints[cpi] <= from) ++cpi;
         if (rem > 16) {
-            const int pmax = m_.prefill_max();
+            const int pmax = m_.prefill_max(n, from);
             int argmax = -1;
             for (int p = from; p < n; ) {
                 int M = std::min(pmax, n - p);

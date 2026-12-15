@@ -119,14 +119,16 @@ int main(int argc, char** argv) {
     FILE* df = dump ? fopen(dump, "wb") : nullptr;
     int pos = seek, next = -1;
     if (seek) m.seek(seek);
+    if (prefill_chunk != 0) m.prefill_max((int)ids.size() + seek, seek);   // allocate the prefill buffers before the clock starts
     auto tp = std::chrono::steady_clock::now();
     if (prefill_chunk != 0) {
-        const int pchunk = prefill_chunk < 0 ? m.prefill_max() : std::min(prefill_chunk, m.prefill_max());
+        const int pmax = m.prefill_max((int)ids.size() + seek, seek);
+        const int pchunk = prefill_chunk < 0 ? pmax : std::min(prefill_chunk, pmax);
         size_t nchunks = 0;
         for (size_t i = 0; i < ids.size(); i += pchunk) {
             const int M = (int)std::min<size_t>(pchunk, ids.size() - i);
             const bool is_last = (i + M == ids.size());
-            next = m.prefill_chunk(ids.data() + i, M, pos, is_last);
+            next = m.prefill_chunk(ids.data() + i, M, pos, is_last, (int)ids.size() + seek);
             pos += M;
             ++nchunks;
         }

@@ -137,7 +137,9 @@ public:
     // Chunked prefill for n (1..prefill_max()) tokens at pos0..pos0+n-1 using WMMA GEMMs, grouped MoE, and chunked GDN.
     // Copies the last token's residual into b_.res[0] (for MTP). If want_logits, computes lm_head on the last token
     // into logits_d_ (readable via logits() / topk(false, 1, ...)) and returns its argmax; else returns -1.
-    int prefill_max();
+    // prompt_len / from: the whole prompt's length and where this prefill starts (cold 5060M-offloaded prompts take
+    // sub-chunk-sized calls; 0 = unknown)
+    int prefill_max(int prompt_len = 0, int from = 0);
     int prefill_chunk(const int* tokens, int n, int pos0, bool want_logits = true, int prompt_len = 0);
     // Feed M (1..MMAX) pairs (pf_.res[row0..row0+M-1], tokens[0..M-1]) into MTP at positions pos0..pos0+M-1.
     int mtp_prefill_from_pf(int row0, const int* tokens, int M, int pos0);
@@ -182,7 +184,7 @@ private:
     struct PrefillBuf;
     void alloc_prefill();
     void gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int M);
-    void hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g);
+    void hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g, int r0 = 0);
     void enqueue_batch(int M, int parity0, bool keep);   // M-token step on st_ (graph-capturable)
     void enqueue_mtp(int M, bool topk, bool staged = true);
     void hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
@@ -276,6 +278,7 @@ private:
         int *pos_pin, *out_pin;
     } b_{}, mb_{};
     PrefillBuf* pf_ = nullptr;
+    int moe_t128_ = 2048;   // prefill calls of at least this many tokens use the BM=128 MoE kernels (SCORIA_PF_T128)
     std::unique_ptr<CudaStage> cuda_;
     int cuda_max_ctx_ = 32768;
     bool cuda_pipe_active_ = false;

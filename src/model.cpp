@@ -577,6 +577,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (const char* e = getenv("SCORIA_PROFILE")) prof_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_OLD")) moe_old_ = e[0] == '1';
     if (const char* e = getenv("SCORIA_MOE_PER_TOKEN")) moe_per_token_ = e[0] == '1';
+    if (const char* e = getenv("SCORIA_PF_T128")) moe_t128_ = atoi(e);
     if (const char* e = getenv("SCORIA_DUMP_IDS")) {
         ids_dump_ = fopen(e, "wb");
         use_graph_ = false;
@@ -1824,22 +1825,34 @@ const std::vector<float>& Model::logits() {
     return logits_h_;
 }
 
-// ---- Chunked prefill (M up to PMAX = 256): WMMA dense GEMMs, grouped MoE WMMA, chunked WY/UT GDN, batched QSA ----
+// ---- Chunked prefill: WMMA dense GEMMs, grouped MoE WMMA, chunked WY/UT GDN, batched QSA ----
+// A prefill call takes up to `cap` tokens (the macro batch U) and runs layer-major over them: every layer's
+// attention / GDN / hyper-connection / router / shared-expert work runs on sub-chunks of up to `sub` tokens
+// (S, working buffers sized S), while the routed experts run once over all U tokens (so each expert sees ~U/32
+// tokens: 32 at U = 1024, 256 at U = 8192). Per-token state that must live across a layer's sub-chunks is U-wide:
+// the residual streams (res), blk, inject, the fp16 MoE input, routing, eh and moe_y (in `ks` column slices).
 struct Model::PrefillBuf {
     static constexpr int TS = 12288;   // max dense projection output width (qkvz = 12288)
-    static constexpr size_t SCRATCH_FLOATS = 9ull * 1024 * 1024;  // 36 MB shared scratch (moe_y fp16 32MB, GDN fp16 28MB, QSA scores)
-    int cap = 512;
-    float *res, *xn, *mixed, *blk, *tmp, *tmp2, *lo_raw, *lo, *inject;
-    uint16_t *emb;
-    float *ple_dev, *ple_val;
-    float *ab, *rlogits, *w, *sgate;
+    static constexpr size_t SCRATCH_FLOATS = 9ull * 1024 * 1024;  // 36 MB shared scratch (GDN fp16 28MB at S=1024, QSA scores)
+    int cap = 512;   // U: tokens per prefill_chunk call
+    int sub = 512;   // S: tokens per sub-chunk (<= cap)
+    int ks = 1;      // moe_y column slices (moe_y holds cap * 8 rows of moe::H / ks)
+    // U-wide
+    float *res, *blk, *inject;
+    __half *mixed_h, *moe_eh, *moe_y;
+    uint16_t *emb;   // aliases moe_y (only read before the first layer's MoE and by the MTP prefill)
+    float *w, *sgate;
     int *ids, *pos;
     int *sorted_tok, *sorted_slot, *n_tiles;
-    float *sorted_w, *scratch;
-    __half *moe_eh;
+    float *sorted_w;
     pf::MoETile *tiles;
+    // S-wide
+    float *xn, *mixed, *tmp, *tmp2, *lo_raw, *lo;
+    float *ple_dev, *ple_val;
+    float *ab, *rlogits, *scratch;
     float *iq;
     int *selg, *nsel;
+    // host staging (U-wide)
     uint16_t *emb_pin;
     float *ple_pin;
     int *pos_pin;
@@ -1852,10 +1865,15 @@ struct Model::PrefillBuf {
     int pipe_seq = 0;
     hipEvent_t ev_io = nullptr;
     bool io_pending = false;
+    // long-context staging of rows [0, pos0) runs on cs for the next QSA layer while the GDN layers in between compute
+    hipStream_t cs = nullptr;
+    hipEvent_t ev_st_free = nullptr, ev_st_ready = nullptr;
 };
 
-int Model::prefill_max() {
+int Model::prefill_max(int prompt_len, int from) {
     alloc_prefill();
+    // the 5060M two-stage pipeline (cold prompts up to cuda_max_ctx_) takes sub-chunk-sized calls
+    if (cuda_ && (prompt_len <= 0 || (from == 0 && prompt_len <= cuda_max_ctx_))) return pf_->sub;
     return pf_->cap;
 }
 
@@ -1868,41 +1886,58 @@ void Model::alloc_prefill() {
     }
     size_t vfree = 0, vtot = 0;
     HIPCHECK(hipMemGetInfo(&vfree, &vtot));
-    // per-token bytes of the buffers below (floats unless noted) + fixed scratch; pick the largest cap that leaves 64 MiB
-    const size_t per_tok = 4ull * (2 * hc::HD + 2 * hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 4 + 2 * hc::NE
-                           + 2 * gdn::NV + 256 + 8 + 1 + 8 + 1 + 8 * 3 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1 + 3)
-                           + 2ull * hc::NE + 2ull * 8 * moe::F + (cuda_ ? 2ull * hc::HD : 0);
+    // device bytes per sub-chunk token (S-wide) and per macro-batch token (U-wide, moe_y for ks column slices)
+    const size_t s_tok = 4ull * (hc::HD + hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 2 * hc::NE
+                                 + 2 * gdn::NV + 256 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1)
+                         + (cuda_ ? 2ull * hc::HD : 0);
+    auto u_tok = [&](int ks) {
+        return 4ull * (hc::HD + hc::NE + 4 + 8 + 1 + 8 + 1 + 3 * 8 + 3) + 2ull * hc::NE + 2ull * 8 * moe::F
+               + 2ull * 8 * moe::H / ks;
+    };
     // kept free: the server's prompt snapshot of the recurrent state (allocated on the first request, if not yet)
     // plus slack, at least 64 MiB
     size_t snap = 0;
     if (snaps_.empty()) for (auto& [ptr, n] : state_bufs()) snap += n * 4;
     const size_t reserve = std::max<size_t>(64ull << 20, snap + (8ull << 20));
+    // long-context KV staging buffer (allocated after the prefill buffers): budgeted before growing U past S
+    size_t stage_b = 0;
+    const bool want_stage = kv_stream_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0);
+    if (want_stage) {
+        const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
+        stage_b = 2 * (rows * qsa::HD * eb + (kv8_ ? rows * qsa::KVNG * 2 : 0));
+    }
     const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + reserve;
-    int cap = (vfree > (400ull << 20)) ? 1024 : 512;
-    while (cap > 64 && fixed + per_tok * cap > vfree) cap /= 2;
-    if (fixed + per_tok * cap > vfree)   // fail before allocating anything (no half-built PrefillBuf)
+    auto need = [&](int S, int U, int ks) {
+        return fixed + s_tok * S + u_tok(ks) * U + 16ull * ((U * 8 + 63) / 64 + 256);
+    };
+    int S = (vfree > (400ull << 20)) ? 1024 : 512;
+    if (const char* e = getenv("SCORIA_PF_SUB"); e && atoi(e) >= 16) S = std::min(atoi(e), PMAX);
+    while (S > 64 && need(S, S, 1) > vfree) S /= 2;
+    if (need(S, S, 1) > vfree)   // fail before allocating anything (no half-built PrefillBuf)
         throw std::runtime_error("not enough VRAM for the prefill buffers: " + std::to_string(vfree >> 20) +
-                                 " MiB free, " + std::to_string((fixed + per_tok * cap) >> 20) + " MiB needed");
-    if (getenv("SCORIA_VERBOSE") || cap < 512)
-        fprintf(stderr, "prefill buffers: %d tokens/chunk (%.0f MiB; %.0f MiB VRAM free)\n", cap,
-                (fixed - reserve + per_tok * cap) / 1048576.0, vfree / 1048576.0);
+                                 " MiB free, " + std::to_string(need(S, S, 1) >> 20) + " MiB needed");
+    // macro batch: the largest U = S * 2^k <= UMAX that fits with the KV staging buffer
+    int U = S, ks = 1;
+    int umax = 8192;
+    if (const char* e = getenv("SCORIA_PF_UB"); e && atoi(e) > 0) umax = atoi(e);
+    for (int u = S * 2; u <= umax; u *= 2) {
+        const int k = getenv("SCORIA_PF_KS") ? std::max(1, std::min(8, atoi(getenv("SCORIA_PF_KS")))) : 4;
+        if (need(S, u, k) + (want_stage ? stage_b : 0) > vfree) break;
+        U = u; ks = k;
+    }
+    const int cap = U;
+    if (getenv("SCORIA_VERBOSE") || S < 512)
+        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)\n", U, S,
+                (need(S, U, ks) - reserve) / 1048576.0, vfree / 1048576.0);
     const int max_tiles = (cap * 8 + 63) / 64 + 256;
     auto* p = new PrefillBuf{};
     p->cap     = cap;
+    p->sub     = S;
+    p->ks      = ks;
     p->res     = dalloc<float>((size_t)cap * hc::HD);
-    p->xn      = dalloc<float>((size_t)cap * hc::HD);
-    p->mixed   = dalloc<float>((size_t)cap * hc::NE);
     p->blk     = dalloc<float>((size_t)cap * hc::NE);
-    p->tmp     = dalloc<float>((size_t)cap * PrefillBuf::TS);
-    p->tmp2    = dalloc<float>((size_t)cap * 8192);
-    p->lo_raw  = dalloc<float>((size_t)cap * hc::NOP);
-    p->lo      = dalloc<float>((size_t)cap * hc::LR);
     p->inject  = dalloc<float>((size_t)cap * 4);
-    p->emb     = dalloc<uint16_t>((size_t)cap * hc::NE);
-    p->ple_dev = dalloc<float>((size_t)cap * hc::NE);
-    p->ple_val = dalloc<float>((size_t)cap * hc::NE);
-    p->ab      = dalloc<float>((size_t)cap * 2 * gdn::NV);
-    p->rlogits = dalloc<float>((size_t)cap * 256);
+    p->mixed_h = dalloc<__half>((size_t)cap * hc::NE);
     p->w       = dalloc<float>((size_t)cap * 8);
     p->sgate   = dalloc<float>(cap);
     p->ids     = dalloc<int>((size_t)cap * 8);
@@ -1913,22 +1948,37 @@ void Model::alloc_prefill() {
     p->tiles       = dalloc<pf::MoETile>(max_tiles);
     p->n_tiles     = dalloc<int>(1);
     p->moe_eh      = dalloc<__half>((size_t)cap * 8 * moe::F);
-    p->scratch     = dalloc<float>(PrefillBuf::SCRATCH_FLOATS);
-    p->iq          = dalloc<float>((size_t)cap * qsa::IH * qsa::ID);
-    p->selg        = dalloc<int>((size_t)cap * qsa::BUDGET_G);
-    p->nsel        = dalloc<int>(cap);
+    p->moe_y       = dalloc<__half>((size_t)cap * 8 * (moe::H / ks));
+    p->emb         = reinterpret_cast<uint16_t*>(p->moe_y);   // cap * NE bf16 <= cap * 8 * H / ks halves (ks <= 8)
+    p->xn      = dalloc<float>((size_t)S * hc::HD);
+    p->mixed   = dalloc<float>((size_t)S * hc::NE);
+    p->tmp     = dalloc<float>((size_t)S * PrefillBuf::TS);
+    p->tmp2    = dalloc<float>((size_t)S * 8192);
+    p->lo_raw  = dalloc<float>((size_t)S * hc::NOP);
+    p->lo      = dalloc<float>((size_t)S * hc::LR);
+    p->ple_dev = dalloc<float>((size_t)S * hc::NE);
+    p->ple_val = dalloc<float>((size_t)S * hc::NE);
+    p->ab      = dalloc<float>((size_t)S * 2 * gdn::NV);
+    p->rlogits = dalloc<float>((size_t)S * 256);
+    p->scratch = dalloc<float>(PrefillBuf::SCRATCH_FLOATS);
+    p->iq      = dalloc<float>((size_t)S * qsa::IH * qsa::ID);
+    p->selg    = dalloc<int>((size_t)S * qsa::BUDGET_G);
+    p->nsel    = dalloc<int>(S);
     HIPCHECK(hipHostMalloc(&p->emb_pin, (size_t)cap * hc::NE * 2));
     HIPCHECK(hipHostMalloc(&p->ple_pin, (size_t)cap * hc::NE * 4));
     HIPCHECK(hipHostMalloc(&p->pos_pin, cap * 4));
     p->pos3 = dalloc<int>((size_t)cap * 3);
     HIPCHECK(hipHostMalloc(&p->pos3_pin, (size_t)cap * 3 * 4));
     if (cuda_) {
-        p->pipe_d = dalloc<uint16_t>((size_t)cap * hc::HD);
-        HIPCHECK(hipHostMalloc(&p->pipe_h[0], (size_t)cap * hc::HD * 2));
-        HIPCHECK(hipHostMalloc(&p->pipe_h[1], (size_t)cap * hc::HD * 2));
+        p->pipe_d = dalloc<uint16_t>((size_t)S * hc::HD);
+        HIPCHECK(hipHostMalloc(&p->pipe_h[0], (size_t)S * hc::HD * 2));
+        HIPCHECK(hipHostMalloc(&p->pipe_h[1], (size_t)S * hc::HD * 2));
     }
     HIPCHECK(hipEventCreateWithFlags(&p->ev_io, hipEventDisableTiming));
-    if (kv_stream_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0)) {
+    HIPCHECK(hipEventCreateWithFlags(&p->ev_st_free, hipEventDisableTiming));
+    HIPCHECK(hipEventCreateWithFlags(&p->ev_st_ready, hipEventDisableTiming));
+    HIPCHECK(hipStreamCreateWithFlags(&p->cs, hipStreamNonBlocking));
+    if (want_stage) {
         const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
         const size_t kv_b = rows * qsa::HD * eb, sc_b = kv8_ ? rows * qsa::KVNG * 2 : 0;
         size_t vf = 0, vt = 0;
@@ -1952,16 +2002,37 @@ void Model::gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int 
         m.codes, m.scales, x, xs, y, ys, M, m.N, m.K);
 }
 
-void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g) {
+// Hyper-connection mix for M tokens at macro-batch rows r0..r0+M-1 (res / blk / inject rows; xn, lo, mixed rows 0..M-1)
+void Model::hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g, int r0) {
     PrefillBuf* p = pf_;
     __half* xnh = reinterpret_cast<__half*>(p->xn);
+    float* inj = p->inject + (size_t)r0 * 4;
     pf::hc_norm_combine_pf<<<dim3(hc::HC, M), 256, 0, st_>>>(
-        p->res, g, xnh, pending ? p->blk : nullptr, p->inject);
+        p->res + (size_t)r0 * hc::HD, g, xnh, pending ? p->blk + (size_t)r0 * hc::NE : nullptr, inj);
     pf::hc_down_pf<<<dim3((hc::NO + 31) / 32, (M + 31) / 32), 128, 0, st_>>>(
-        dc, ds, xnh, p->lo, p->inject, M, true);
+        dc, ds, xnh, p->lo, inj, M, true);
     pf::hc_up_mix_pf<<<dim3(hc::NE / 64, (M + 127) / 128), 256, 0, st_>>>(
         up.codes, up.scales, p->lo, xnh, p->mixed, M);
     pending = false;
+}
+
+// KV streaming prefill: copy K/V rows [r0, r1) between a VRAM buffer (absolute rows) and the host store (SDMA)
+static void kv_copy_rows(void* dK, void* dV, void* dKs, void* dVs, const void* sK, const void* sV, const void* sKs,
+                         const void* sVs, bool kv8, int r0, int r1, hipMemcpyKind kind, hipStream_t st) {
+    if (r1 <= r0) return;
+    const size_t eb = kv8 ? 1 : 2, o = (size_t)r0 * qsa::NKV, rows = (size_t)(r1 - r0) * qsa::NKV;
+    HIPCHECK(hipMemcpyAsync((char*)dK + o * qsa::HD * eb, (const char*)sK + o * qsa::HD * eb, rows * qsa::HD * eb, kind, st));
+    HIPCHECK(hipMemcpyAsync((char*)dV + o * qsa::HD * eb, (const char*)sV + o * qsa::HD * eb, rows * qsa::HD * eb, kind, st));
+    if (kv8) {
+        HIPCHECK(hipMemcpyAsync((char*)dKs + o * qsa::KVNG * 2, (const char*)sKs + o * qsa::KVNG * 2, rows * qsa::KVNG * 2, kind, st));
+        HIPCHECK(hipMemcpyAsync((char*)dVs + o * qsa::KVNG * 2, (const char*)sVs + o * qsa::KVNG * 2, rows * qsa::KVNG * 2, kind, st));
+    }
+}
+// the cache c with its host-store pointers moved to the VRAM buffers (prep_all then writes the rows there)
+static qsa::Cache kv_redirect(qsa::Cache c, void* K, void* V, void* Ks, void* Vs, bool kv8) {
+    if (kv8) { c.H_K8 = (int8_t*)K; c.H_V8 = (int8_t*)V; c.H_Ks = (__half*)Ks; c.H_Vs = (__half*)Vs; }
+    else { c.H_K = (__half*)K; c.H_V = (__half*)V; }
+    return c;
 }
 
 int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, int prompt_len) {
@@ -2031,18 +2102,20 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
 
     pn_ = 0;
     mark("(start)");
+    const int S = p->sub;
+    int last_ple = -1;
+    if (has_ple_) for (int l = 0; l < n_layers_; ++l) if (L_[l]->ple) last_ple = l;
     HIPCHECK(hipMemcpyAsync(p->pos, p->pos_pin, n * 4, hipMemcpyHostToDevice, st_));
     if (use_pos3) HIPCHECK(hipMemcpyAsync(p->pos3, p->pos3_pin, (size_t)n * 3 * 4, hipMemcpyHostToDevice, st_));
     HIPCHECK(hipMemcpyAsync(p->emb, p->emb_pin, (size_t)n * hc::NE * 2, hipMemcpyHostToDevice, st_));
-    if (has_ple_) HIPCHECK(hipMemcpyAsync(p->ple_dev, p->ple_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
-    HIPCHECK(hipEventRecord(p->ev_io, st_));
-    p->io_pending = true;
+    if (has_ple_ && n <= S) HIPCHECK(hipMemcpyAsync(p->ple_dev, p->ple_pin, (size_t)n * hc::NE * 4, hipMemcpyHostToDevice, st_));
+    if (n <= S || last_ple < 0) {
+        HIPCHECK(hipEventRecord(p->ev_io, st_));
+        p->io_pending = true;
+    }
     pf::bcast4_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->emb, p->res);
     mark("pf io/embed");
 
-    const int par_in = pos0 & 1;
-    const int par_out = (pos0 + n) & 1;
-    const int n_chunks = (n + pf::GDN_C - 1) / pf::GDN_C;
     const int max_tiles = (n * 8 + 63) / 64 + 256;
     bool pending = false;
 
@@ -2051,169 +2124,246 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     const int eff_len = prompt_len > 0 ? prompt_len : (pos0 + n);
     if (pos0 == 0) cuda_pipe_active_ = (cuda_ != nullptr && eff_len <= cuda_max_ctx_);
     const bool use_cuda = cuda_ && cuda_pipe_active_ && (pos0 + n <= cuda_max_ctx_);
+    if (use_cuda && n > S) throw std::runtime_error("prefill_chunk: 5060M pipeline calls take at most prefill_max() tokens");
     const int end_layer = use_cuda ? cuda_->split_layer() : n_layers_;
+    constexpr int TS = PrefillBuf::TS;
+    // Long context in streaming mode: tokens outside the GPU hot-group cache are read from mapped host RAM,
+    // once per (query token, selected token): ~20 MiB over PCIe per prompt token at 100K+. When that is more
+    // than the layer's whole K/V, the attention reads a VRAM copy instead: rows [0, pos0) copied once per call
+    // (on p->cs, for the next QSA layer as soon as the previous one's attention is done, overlapping the GDN layers
+    // in between), each sub-chunk's own rows written there by its prep_all (or staged after it).
+    const int tot_end = pos0 + n;
+    const bool stage_call = kv_stream_ && p->stK && tot_end > kv_cache_g_ * qsa::GS &&
+                            (int64_t)n * std::min(tot_end, qsa::BUDGET_G * qsa::GS) > (int64_t)tot_end;
+    auto next_qsa = [&](int l) { while (l < end_layer && L_[l]->gdn) ++l; return l; };
+    auto stage_prefetch = [&](int lq) {   // rows [0, pos0) of QSA layer lq -> staging buffer, on p->cs
+        if (!stage_call || pos0 == 0 || lq >= end_layer) return;
+        LayerW* q = L_[lq];
+        HIPCHECK(hipEventRecord(p->ev_st_free, st_));
+        HIPCHECK(hipStreamWaitEvent(p->cs, p->ev_st_free, 0));
+        kv_copy_rows(p->stK, p->stV, p->stKs, p->stVs, q->hK, q->hV, q->hKs, q->hVs, kv8_, 0, pos0,
+                     hipMemcpyHostToDevice, p->cs);
+        HIPCHECK(hipEventRecord(p->ev_st_ready, p->cs));
+    };
+    stage_prefetch(next_qsa(0));
     for (int l = 0; l < end_layer; ++l) {
         LayerW* w = L_[l];
-        if (w->ple) {
-            if (pending) {
-                pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
-                pending = false;
+        qsa::Cache aqc{};
+        bool stage = false;
+        auto stage_rows = [&](int r0, int r1) {
+            kv_copy_rows(p->stK, p->stV, p->stKs, p->stVs, w->hK, w->hV, w->hKs, w->hVs, kv8_, r0, r1,
+                         hipMemcpyHostToDevice, st_);
+        };
+        // streaming: prep_all writes the sub-chunk's K/V rows into the staging buffer (VRAM, absolute rows) instead
+        // of byte-wise into mapped host RAM (1.15 ms -> 0.1 ms per 1024 tokens), then one SDMA copy per sub-chunk
+        // takes them to the host store
+        qsa::Cache pqc{};
+        const bool spill = kv_stream_ && p->stK && !w->gdn;
+        auto spill_rows = [&](int r0, int r1) {
+            kv_copy_rows(w->hK, w->hV, w->hKs, w->hVs, p->stK, p->stV, p->stKs, p->stVs, kv8_, r0, r1,
+                         hipMemcpyDeviceToHost, st_);
+        };
+        if (!w->gdn) {
+            pqc = spill ? kv_redirect(w->qc, p->stK, p->stV, p->stKs, p->stVs, kv8_) : w->qc;
+            aqc = w->qc;
+            if (stage_call) {
+                stage = true;
+                aqc = kv_redirect(aqc, p->stK, p->stV, p->stKs, p->stVs, kv8_);
             }
-            gemm_pf(w->pk, p->ple_dev, hc::NE, p->tmp, hc::HD, n);
-            gemm_pf(w->pv, p->ple_dev, hc::NE, p->ple_val, hc::NE, n);
-            pf::ple_mix_pf<<<ple::HC, 1024, 0, st_>>>(n, p->tmp, hc::HD, p->ple_val, hc::NE, p->res,
-                                                      w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
-            mark("pf ple");
         }
-        hc_mix_pf(n, pending, w->ad_c, w->ad_s, w->a_up, w->a_gam);
-        mark("pf hc attn");
-
-        if (w->gdn) {
-            constexpr int TS = PrefillBuf::TS;
-            gemm_pf(w->qkvz, p->mixed, hc::NE, p->tmp, TS, n);
-            pf::gemm_bf16<<<dim3((2 * gdn::NV + 31) / 32, (n + 31) / 32), 128, 0, st_>>>(
-                w->pa, p->mixed, hc::NE, p->ab, 2 * gdn::NV, n, 2 * gdn::NV, hc::NE);
-            mark("pf gdn in");
-
-            // Alias GDN scratch inside xn (16 MB) and scratch (32 MB): fp16 W/U/Ksc/P = only 14 MB!
-            float* gq = p->xn;
-            float* gk = gq + (size_t)n * gdn::KD;
-            float* gv = gk + (size_t)n * gdn::KD;
-            __half* gW = reinterpret_cast<__half*>(p->scratch);
-            __half* gU = gW + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
-            __half* gKsc = gU + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
-            __half* gP = gKsc + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
-            float* gG = reinterpret_cast<float*>(gP + (size_t)n_chunks * gdn::NV * pf::GDN_C * pf::GDN_C);
-            float* gg = gG + (size_t)n_chunks * gdn::NV * pf::GDN_C;
-            float* gb = gg + (size_t)n * gdn::NV;
-            float* go = p->tmp2;
-            float* gy = p->tmp2 + (size_t)n * gdn::VD;
-
-            const int conv_dst = par_in ^ 1;
-            pf::gdn_conv_pf<<<dim3(gdn::CONV / 256, n), 256, 0, st_>>>(
-                n, p->tmp, TS, w->conv_w, w->conv[par_in], w->conv[conv_dst], gq, gk, gv);
-            if (conv_dst != par_out)
-                HIPCHECK(hipMemcpyAsync(w->conv[par_out], w->conv[conv_dst], gdn::CONV * 3 * 4, hipMemcpyDeviceToDevice, st_));
-            pf::gdn_l2_gate_pf<<<dim3(2 * gdn::NK + 1, n), 128, 0, st_>>>(
-                gq, gk, p->ab, 2 * gdn::NV, w->A_log, w->dt_bias, gg, gb);
-            pf::gdn_chunk_prep_pf<<<dim3(gdn::NV, n_chunks), 128, 0, st_>>>(
-                n, gq, gk, gv, gg, gb, gP, gW, gU, gKsc, gG);
-            pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 4), 128, 0, st_>>>(
-                n, n_chunks, gq, gP, gW, gU, gKsc, gG, w->rec, go);
-            pf::gdn_norm_gate_pf<<<dim3(gdn::NV, n), 128, 0, st_>>>(
-                go, p->tmp + gdn::CONV, TS, w->norm_w, gy, gdn::VD);
-            mark("pf gdn core");
-
-            gemm_pf(w->out, gy, gdn::VD, p->blk, hc::NE, n);
-            mark("pf gdn out");
-        } else {
-            constexpr int TS = PrefillBuf::TS;
-            gemm_pf(w->qkvi, p->mixed, hc::NE, p->tmp, TS, n);
-            mark("pf qsa in");
-
-            float* q = p->tmp;
-            float* k = q + 8192;
-            float* v = k + 512;
-            float* ix = v + 512;
-            float* qf = p->xn;
-            float* qgate = p->xn + (size_t)n * qsa::NH * qsa::HD;
-            float* att = p->tmp2;
-
-            qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, n), 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, p->pos, qf, qgate, p->iq, TS,
-                                                                                          use_pos3 ? p->pos3 : nullptr, rope_delta_d_);
-            mark("pf qsa prep");
-
-            const int max_ng = (pos0 + n) / qsa::GS;
-            const int ss = max_ng + 1;
-            const int sb = std::max(1, std::min(n, (int)(PrefillBuf::SCRATCH_FLOATS / std::max(1, ss))));
-            for (int off = 0; off < n; off += sb) {
-                const int m_sub = std::min(sb, n - off);
-                if (max_ng > qsa::BUDGET_G) {
-                    const int sblk = (max_ng + 7) / 8;
-                    qsa::index_scores<<<dim3(sblk, m_sub), 256, 0, st_>>>(
-                        p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, p->pos + off, p->scratch, ss);
+        for (int s0 = 0; s0 < n; s0 += S) {
+            const int m = std::min(S, n - s0);
+            const int sp0 = pos0 + s0;   // first position of the sub-chunk
+            float* res_s = p->res + (size_t)s0 * hc::HD;
+            float* blk_s = p->blk + (size_t)s0 * hc::NE;
+            bool pend_s = pending;   // the previous layer's MoE output is still to be added to these rows
+            if (w->ple) {
+                if (pend_s) {
+                    pf::hc_combine_pf<<<dim3(hc::HD / 256, m), 256, 0, st_>>>(res_s, blk_s, p->inject + (size_t)s0 * 4);
+                    pend_s = false;
                 }
-                qsa::select_topk2<<<dim3(1, m_sub), 1024, 0, st_>>>(
-                    p->scratch, p->pos + off, p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss);
-            }
-            if (kv_stream_) {
-                if (pos0 + n <= kv_cache_g_ * qsa::GS) {
-                    qsa::cache_fetch_pf<<<std::min(n, 256), 256, 0, st_>>>(w->qc, p->selg, p->nsel, n);
-                } else {
-                    // Context exceeds GPU hot-group cache: populate hot groups from evenly spaced tokens
-                    // (avoiding 256-block direct-mapped slot thrashing while covering the chunk's working set).
-                    const int n_samp = std::min(n, std::max(1, kv_cache_g_ / (qsa::BUDGET_G * 2)));
-                    for (int s = 0; s < n_samp; ++s) {
-                        const int idx = (n_samp == 1) ? (n - 1) : (s * (n - 1) / (n_samp - 1));
-                        qsa::cache_fetch<<<dim3(qsa::BUDGET_G, 1), 256, 0, st_>>>(
-                            w->qc, p->selg + (size_t)idx * qsa::BUDGET_G, p->nsel + idx);
+                if (n > S) {
+                    HIPCHECK(hipMemcpyAsync(p->ple_dev, p->ple_pin + (size_t)s0 * hc::NE, (size_t)m * hc::NE * 4,
+                                            hipMemcpyHostToDevice, st_));
+                    if (l == last_ple && s0 + m >= n) {
+                        HIPCHECK(hipEventRecord(p->ev_io, st_));
+                        p->io_pending = true;
                     }
                 }
+                gemm_pf(w->pk, p->ple_dev, hc::NE, p->tmp, hc::HD, m);
+                gemm_pf(w->pv, p->ple_dev, hc::NE, p->ple_val, hc::NE, m);
+                pf::ple_mix_pf<<<ple::HC, 1024, 0, st_>>>(m, p->tmp, hc::HD, p->ple_val, hc::NE, res_s,
+                                                          w->p_wk, w->p_wq, w->p_wc, w->p_cw, ple_state_);
+                mark("pf ple");
             }
-            mark("pf qsa select");
+            hc_mix_pf(m, pend_s, w->ad_c, w->ad_s, w->a_up, w->a_gam, s0);
+            mark("pf hc attn");
 
-            // Long context in streaming mode: tokens outside the GPU hot-group cache are read from mapped host RAM,
-            // once per (query token, selected token): ~20 MiB over PCIe per prompt token at 100K+. When that is more
-            // than the layer's whole K/V, copy the K/V (rows [0, pos0 + n), incl. this chunk's, written by prep_all
-            // above) to VRAM with one SDMA copy and point the attention's host pointers at the copy.
-            qsa::Cache aqc = w->qc;
-            {
-                const int tot = pos0 + n;
-                if (kv_stream_ && p->stK && tot > kv_cache_g_ * qsa::GS &&
-                    (int64_t)n * std::min(tot, qsa::BUDGET_G * qsa::GS) > (int64_t)tot) {
-                    const size_t rows = (size_t)tot * qsa::NKV, eb = kv8_ ? 1 : 2;
-                    HIPCHECK(hipMemcpyAsync(p->stK, w->hK, rows * qsa::HD * eb, hipMemcpyHostToDevice, st_));
-                    HIPCHECK(hipMemcpyAsync(p->stV, w->hV, rows * qsa::HD * eb, hipMemcpyHostToDevice, st_));
-                    if (kv8_) {
-                        HIPCHECK(hipMemcpyAsync(p->stKs, w->hKs, rows * qsa::KVNG * 2, hipMemcpyHostToDevice, st_));
-                        HIPCHECK(hipMemcpyAsync(p->stVs, w->hVs, rows * qsa::KVNG * 2, hipMemcpyHostToDevice, st_));
-                        aqc.H_K8 = (int8_t*)p->stK; aqc.H_V8 = (int8_t*)p->stV;
-                        aqc.H_Ks = (__half*)p->stKs; aqc.H_Vs = (__half*)p->stVs;
+            if (w->gdn) {
+                const int par_in = sp0 & 1;
+                const int par_out = (sp0 + m) & 1;
+                const int n_chunks = (m + pf::GDN_C - 1) / pf::GDN_C;
+                gemm_pf(w->qkvz, p->mixed, hc::NE, p->tmp, TS, m);
+                mark("pf gdn in");
+                pf::gemm_bf16<<<dim3((2 * gdn::NV + 31) / 32, (m + 31) / 32), 128, 0, st_>>>(
+                    w->pa, p->mixed, hc::NE, p->ab, 2 * gdn::NV, m, 2 * gdn::NV, hc::NE);
+                mark("pf gdn ab");
+
+                // Alias GDN scratch inside xn (32 KB / token) and scratch (36 MB): fp16 W/U/Ksc/P
+                float* gq = p->xn;
+                float* gk = gq + (size_t)m * gdn::KD;
+                float* gv = gk + (size_t)m * gdn::KD;
+                __half* gW = reinterpret_cast<__half*>(p->scratch);
+                __half* gU = gW + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
+                __half* gKsc = gU + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
+                __half* gP = gKsc + (size_t)n_chunks * gdn::NV * pf::GDN_C * gdn::D;
+                float* gG = reinterpret_cast<float*>(gP + (size_t)n_chunks * gdn::NV * pf::GDN_C * pf::GDN_C);
+                float* gg = gG + (size_t)n_chunks * gdn::NV * pf::GDN_C;
+                float* gb = gg + (size_t)m * gdn::NV;
+                float* go = p->tmp2;
+                float* gy = p->tmp2 + (size_t)m * gdn::VD;
+
+                const int conv_dst = par_in ^ 1;
+                pf::gdn_conv_pf<<<dim3(gdn::CONV / 256, m), 256, 0, st_>>>(
+                    m, p->tmp, TS, w->conv_w, w->conv[par_in], w->conv[conv_dst], gq, gk, gv);
+                if (conv_dst != par_out)
+                    HIPCHECK(hipMemcpyAsync(w->conv[par_out], w->conv[conv_dst], gdn::CONV * 3 * 4, hipMemcpyDeviceToDevice, st_));
+                mark("pf gdn conv");
+                pf::gdn_l2_gate_pf<<<dim3(2 * gdn::NK + 1, m), 128, 0, st_>>>(
+                    gq, gk, p->ab, 2 * gdn::NV, w->A_log, w->dt_bias, gg, gb);
+                pf::gdn_chunk_prep_pf<<<dim3(gdn::NV, n_chunks), 128, 0, st_>>>(
+                    m, gq, gk, gv, gg, gb, gP, gW, gU, gKsc, gG);
+                mark("pf gdn prep");
+                pf::gdn_chunk_state_pf<<<dim3(gdn::NV, 4), 128, 0, st_>>>(
+                    m, n_chunks, gq, gP, gW, gU, gKsc, gG, w->rec, go);
+                pf::gdn_norm_gate_pf<<<dim3(gdn::NV, m), 128, 0, st_>>>(
+                    go, p->tmp + gdn::CONV, TS, w->norm_w, gy, gdn::VD);
+                mark("pf gdn core");
+
+                gemm_pf(w->out, gy, gdn::VD, blk_s, hc::NE, m);
+                mark("pf gdn out");
+            } else {
+                int* pos_s = p->pos + s0;
+                gemm_pf(w->qkvi, p->mixed, hc::NE, p->tmp, TS, m);
+                mark("pf qsa in");
+
+                float* q = p->tmp;
+                float* k = q + 8192;
+                float* v = k + 512;
+                float* ix = v + 512;
+                float* qf = p->xn;
+                float* qgate = p->xn + (size_t)m * qsa::NH * qsa::HD;
+                float* att = p->tmp2;
+
+                qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(q, k, v, ix, w->qp, pqc, pos_s, qf, qgate, p->iq, TS,
+                                                                                          use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
+                qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(
+                    ix, w->qp, w->qc, pos_s, m, TS, use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
+                qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, w->qc, pos_s, m, TS);
+                mark("pf qsa prep");
+                if (spill) {   // the host store: for decode, and for this sub-chunk's cache fetch / unstaged attention
+                    spill_rows(sp0, sp0 + m);
+                    mark("pf qsa spill");
+                }
+
+                const int max_ng = (sp0 + m) / qsa::GS;
+                const int ss = max_ng + 1;
+                const int sb = std::max(1, std::min(m, (int)(PrefillBuf::SCRATCH_FLOATS / std::max(1, ss))));
+                for (int off = 0; off < m; off += sb) {
+                    const int m_sub = std::min(sb, m - off);
+                    if (max_ng > qsa::BUDGET_G) {
+                        const int sblk = (max_ng + 7) / 8;
+                        qsa::index_scores<<<dim3(sblk, m_sub), 256, 0, st_>>>(
+                            p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, pos_s + off, p->scratch, ss);
+                    }
+                    qsa::select_topk2<<<dim3(1, m_sub), 1024, 0, st_>>>(
+                        p->scratch, pos_s + off, p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss);
+                }
+                if (kv_stream_) {
+                    if (sp0 + m <= kv_cache_g_ * qsa::GS) {
+                        qsa::cache_fetch_pf<<<std::min(m, 256), 256, 0, st_>>>(w->qc, p->selg, p->nsel, m);
                     } else {
-                        aqc.H_K = (__half*)p->stK; aqc.H_V = (__half*)p->stV;
+                        // Context exceeds GPU hot-group cache: populate hot groups from evenly spaced tokens
+                        // (avoiding 256-block direct-mapped slot thrashing while covering the chunk's working set).
+                        const int n_samp = std::min(m, std::max(1, kv_cache_g_ / (qsa::BUDGET_G * 2)));
+                        for (int s = 0; s < n_samp; ++s) {
+                            const int idx = (n_samp == 1) ? (m - 1) : (s * (m - 1) / (n_samp - 1));
+                            qsa::cache_fetch<<<dim3(qsa::BUDGET_G, 1), 256, 0, st_>>>(
+                                w->qc, p->selg + (size_t)idx * qsa::BUDGET_G, p->nsel + idx);
+                        }
                     }
+                }
+                mark("pf qsa select");
+
+                if (!spill && stage) {
+                    stage_rows(sp0, sp0 + m);
                     mark("pf qsa stage");
                 }
-            }
-            if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
-            else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, n), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, p->pos, qgate, att, qsa::NH * qsa::HD);
-            mark("pf qsa attn");
+                if (stage && s0 == 0 && pos0 > 0) {
+                    HIPCHECK(hipStreamWaitEvent(st_, p->ev_st_ready, 0));   // rows [0, pos0) are in
+                    mark("pf qsa stage wait");
+                }
+                if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                mark("pf qsa attn");
 
-            gemm_pf(w->o, att, qsa::NH * qsa::HD, p->blk, hc::NE, n);
-            mark("pf qsa out");
+                gemm_pf(w->o, att, qsa::NH * qsa::HD, blk_s, hc::NE, m);
+                mark("pf qsa out");
+            }
+            pend_s = true;
+
+            hc_mix_pf(m, pend_s, w->md_c, w->md_s, w->m_up, w->m_gam, s0);
+            mark("pf hc mlp");
+
+            // Router (bf16 GEMM + top-8 + shared_expert_gate)
+            pf::gemm_bf16<<<dim3(256 / 32, (m + 31) / 32), 128, 0, st_>>>(
+                w->router, p->mixed, hc::NE, p->rlogits, 256, m, 256, hc::NE);
+            pf::router_topk_pf<<<m, 32, 0, st_>>>(p->rlogits, 256, w->sgate, p->mixed, hc::NE, p->ids + (size_t)s0 * 8,
+                                                  p->w + (size_t)s0 * 8, p->sgate + s0);
+            // the routed experts' input for the whole call: fp16 (what the grouped GEMM rounds the f32 rows to)
+            pf::f32_to_fp16_pf<<<(m * hc::NE + 255) / 256, 256, 0, st_>>>(
+                p->mixed, reinterpret_cast<uint16_t*>(p->mixed_h + (size_t)s0 * hc::NE), m * hc::NE);
+            mark("pf route+bucket");
+
+            // Shared expert (WMMA GEMMs) -> blk rows (moe_reduce_pf adds the routed experts in place)
+            gemm_pf(w->sh_gu, p->mixed, hc::NE, p->tmp, 2 * moe::F, m);
+            pf::shexp_silu_pf<<<dim3(moe::F / 256, m), 256, 0, st_>>>(p->tmp, 2 * moe::F, p->tmp2, moe::F);
+            gemm_pf(w->sh_d, p->tmp2, moe::F, blk_s, hc::NE, m);
+            mark("pf shexp");
         }
         pending = true;
+        if (!w->gdn) stage_prefetch(next_qsa(l + 1));
 
-        hc_mix_pf(n, pending, w->md_c, w->md_s, w->m_up, w->m_gam);
-        mark("pf hc mlp");
-
-        // Router (bf16 GEMM + top-8 + shared_expert_gate)
-        pf::gemm_bf16<<<dim3(256 / 32, (n + 31) / 32), 128, 0, st_>>>(
-            w->router, p->mixed, hc::NE, p->rlogits, 256, n, 256, hc::NE);
-        pf::router_topk_pf<<<n, 32, 0, st_>>>(p->rlogits, 256, w->sgate, p->mixed, hc::NE, p->ids, p->w, p->sgate);
-        pf::bucket_experts_pf<<<1, 256, 0, st_>>>(n, p->ids, p->w, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles);
+        // Routed experts: one grouped WMMA GEMM over all n tokens (128-token tiles from ~64 tokens per expert)
+        const bool t128 = n >= moe_t128_;
+        if (t128)
+            pf::bucket_experts_pf<128><<<1, 256, 0, st_>>>(n, p->ids, p->w, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles);
+        else
+            pf::bucket_experts_pf<64><<<1, 256, 0, st_>>>(n, p->ids, p->w, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles);
         mark("pf route+bucket");
-
-        // Shared expert (WMMA GEMMs)
-        gemm_pf(w->sh_gu, p->mixed, hc::NE, p->tmp, 2 * moe::F, n);
-        pf::shexp_silu_pf<<<dim3(moe::F / 256, n), 256, 0, st_>>>(p->tmp, 2 * moe::F, p->tmp2, moe::F);
-        gemm_pf(w->sh_d, p->tmp2, moe::F, p->tmp, hc::NE, n);
-        mark("pf shexp");
-
-        // Routed experts grouped WMMA GEMM
         moe2::gu_fmt(w->gf, w->uf, [&](auto G, auto U) {
-            pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 32, max_tiles), 256, 0, st_>>>(
-                w->ew_g, w->ew_u, p->mixed, hc::NE, p->sorted_tok, p->tiles, p->n_tiles, p->moe_eh);
+            if (t128)
+                pf::moe_gateup_pf128<decltype(G)::value, decltype(U)::value><<<dim3(moe::F / 64, max_tiles), 256, 0, st_>>>(
+                    w->ew_g, w->ew_u, reinterpret_cast<const _Float16*>(p->mixed_h), hc::NE, p->sorted_tok, p->tiles,
+                    p->n_tiles, p->moe_eh);
+            else
+                pf::moe_gateup_pf<decltype(G)::value, decltype(U)::value, true><<<dim3(moe::F / 32, max_tiles), 256, 0, st_>>>(
+                    w->ew_g, w->ew_u, p->mixed_h, hc::NE, p->sorted_tok, p->tiles, p->n_tiles, p->moe_eh);
         });
         mark("pf moe gateup");
-        __half* moe_y = reinterpret_cast<__half*>(p->scratch);
-        moe2::dn_fmt(w->df, [&](auto D) {
-            pf::moe_down_pf<decltype(D)::value><<<dim3(moe::H / 128, max_tiles), 256, 0, st_>>>(
-                w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, moe_y);
-        });
-        pf::moe_reduce_pf<<<dim3(moe::H / 256, n), 256, 0, st_>>>(moe_y, p->tmp, hc::NE, p->sgate, p->blk);
+        const int cw = moe::H / p->ks;
+        for (int c0 = 0; c0 < moe::H; c0 += cw) {
+            moe2::dn_fmt(w->df, [&](auto D) {
+                if (t128)
+                    pf::moe_down_pf128<decltype(D)::value><<<dim3(cw / 128, max_tiles), 256, 0, st_>>>(
+                        w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, p->moe_y, c0, cw);
+                else
+                    pf::moe_down_pf<decltype(D)::value><<<dim3(cw / 128, max_tiles), 256, 0, st_>>>(
+                        w->ew_d, p->moe_eh, p->sorted_tok, p->sorted_slot, p->sorted_w, p->tiles, p->n_tiles, p->moe_y, c0, cw);
+            });
+            pf::moe_reduce_pf<<<dim3(cw / 256, n), 256, 0, st_>>>(p->moe_y, p->blk, hc::NE, p->sgate, p->blk, c0, cw);
+        }
         mark("pf moe down");
-        pending = true;
     }
 
     // Apply final pending residual combine for all n tokens (so pf_.res holds final h for MTP)
@@ -2378,25 +2528,40 @@ void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
     HIPCHECK(hipEventRecord(p->ev_io, st_));
     p->io_pending = true;
 
+    // Per sub-chunk of up to S pairs (S-wide work buffers; res / emb / pos rows are macro-batch rows):
     // 1. MTP input projection: norm(emb), norm(res) -> fc_emb, fc_hidden -> join into p->res
-    mtp_norm_pf<<<n, 1024, 0, st_>>>(p->emb, p->res + (size_t)row0 * hc::HD, mtp_we_, mtp_wh_, p->mixed, p->xn);
-    gemm_pf(mtp_fe_, p->mixed, hc::NE, p->blk, hc::NE, n);
-    gemm_pf(mtp_fh_, p->xn, hc::NE, p->tmp2, hc::NE, 4 * n);
-    mtp_join<<<(int)((size_t)n * hc::HD / 256), 256, 0, st_>>>(p->blk, p->tmp2, p->res);
-
     // 2. Attention hyper-connection mix -> QSA qkvi projection -> populate mtp_->qc (K, V, Ik, tail).
     //    MTP has no GDN/PLE state and its prefill outputs/logits are never read, so attention/MoE/dhead are skipped.
-    bool pending = false;
-    hc_mix_pf(n, pending, mtp_->ad_c, mtp_->ad_s, mtp_->a_up, mtp_->a_gam);
     constexpr int TS = PrefillBuf::TS;
-    gemm_pf(mtp_->qkvi, p->mixed, hc::NE, p->tmp, TS, n);
-    float* q = p->tmp;
-    float* k = q + 8192;
-    float* v = k + 512;
-    float* ix = v + 512;
-    float* qf = p->xn;
-    float* qgate = p->xn + (size_t)n * qsa::NH * qsa::HD;
-    qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, n), 256, 0, st_>>>(q, k, v, ix, mtp_->qp, mtp_->qc, p->pos, qf, qgate, p->iq, TS);
+    for (int s0 = 0; s0 < n; s0 += p->sub) {
+        const int m = std::min(p->sub, n - s0);
+        mtp_norm_pf<<<m, 1024, 0, st_>>>(p->emb + (size_t)s0 * hc::NE, p->res + (size_t)(row0 + s0) * hc::HD, mtp_we_,
+                                         mtp_wh_, p->mixed, p->xn);
+        float* blk_s = p->blk + (size_t)s0 * hc::NE;
+        gemm_pf(mtp_fe_, p->mixed, hc::NE, blk_s, hc::NE, m);
+        gemm_pf(mtp_fh_, p->xn, hc::NE, p->tmp2, hc::NE, 4 * m);
+        mtp_join<<<(int)((size_t)m * hc::HD / 256), 256, 0, st_>>>(blk_s, p->tmp2, p->res + (size_t)s0 * hc::HD);
+
+        bool pending = false;
+        hc_mix_pf(m, pending, mtp_->ad_c, mtp_->ad_s, mtp_->a_up, mtp_->a_gam, s0);
+        gemm_pf(mtp_->qkvi, p->mixed, hc::NE, p->tmp, TS, m);
+        float* q = p->tmp;
+        float* k = q + 8192;
+        float* v = k + 512;
+        float* ix = v + 512;
+        float* qf = p->xn;
+        float* qgate = p->xn + (size_t)m * qsa::NH * qsa::HD;
+        const bool spill = kv_stream_ && p->stK;   // as in prefill_chunk: K/V rows via VRAM + one SDMA copy
+        const qsa::Cache pqc = spill ? kv_redirect(mtp_->qc, p->stK, p->stV, p->stKs, p->stVs, kv8_) : mtp_->qc;
+        qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(q, k, v, ix, mtp_->qp, pqc,
+                                                                                  p->pos + s0, qf, qgate, p->iq, TS);
+        const int sp0 = pos0 + s0;
+        if (spill)
+            kv_copy_rows(mtp_->hK, mtp_->hV, mtp_->hKs, mtp_->hVs, p->stK, p->stV, p->stKs, p->stVs, kv8_, sp0, sp0 + m,
+                         hipMemcpyDeviceToHost, st_);
+        qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(ix, mtp_->qp, mtp_->qc, p->pos + s0, m, TS);
+        qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, mtp_->qc, p->pos + s0, m, TS);
+    }
 }
 
 }  // namespace scoria
