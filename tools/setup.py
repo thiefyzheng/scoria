@@ -95,7 +95,9 @@ def find_hf_cli():
     return None
 
 
-def _read_ram_gib(meminfo_path="/proc/meminfo"):
+def _read_ram_gib(meminfo_path=None):
+    # SCORIA_MEMINFO: another meminfo file (tests/container simulates a machine with less RAM)
+    meminfo_path = meminfo_path or os.environ.get("SCORIA_MEMINFO") or "/proc/meminfo"
     try:
         with open(meminfo_path, "r", encoding="utf-8") as f:
             for line in f:
