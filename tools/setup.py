@@ -11,6 +11,7 @@ Pure Python stdlib (zero external dependencies).
 import argparse
 import glob
 import json
+import math
 import os
 import shlex
 import shutil
@@ -42,9 +43,56 @@ SUPPORT_FILES = (
     "video_preprocessor_config.json",
 )
 
-MIN_DISK_GIB = 48.0
+# Exact .scoria pack sizes in bytes (as published on Hugging Face). The support files
+# (tokenizer/config) add only a few MB on top.
+PACK_SIZE_BYTES = {
+    PACK_IQ5: 47_951_664_384,   # 47.95 GB / 44.7 GiB
+    PACK_Q5: 46_952_080_640,    # 46.95 GB / 43.7 GiB
+    PACK_Q4: 46_814_311_680,    # 46.81 GB / 43.6 GiB
+}
+DISK_HEADROOM_GIB = 5.0        # temp files during download + slack
+MIN_DISK_GIB = 50.0            # free space recommended for the default iq5 pack
 RAM_THRESHOLD_GIB = 44.0
 VRAM_DESKTOP_THRESHOLD_GIB = 22.8
+
+
+def pack_size_gb(pack):
+    """Approximate download size of `pack` in decimal GB (None if unknown)."""
+    size = PACK_SIZE_BYTES.get(pack)
+    return size / 1e9 if size is not None else None
+
+
+def min_disk_gib(pack):
+    """Recommended free disk space (GiB) before downloading `pack`."""
+    size = PACK_SIZE_BYTES.get(pack)
+    if size is None:
+        return MIN_DISK_GIB
+    return float(math.ceil(size / (1024.0 ** 3) + DISK_HEADROOM_GIB))
+
+
+def _fmt_download_size(pack):
+    gb = pack_size_gb(pack)
+    return f"~{gb:.0f} GB" if gb is not None else "size unknown"
+
+
+def find_hf_cli():
+    """Locate the Hugging Face CLI.
+
+    Looks next to the running interpreter first (e.g. .venv/bin when launched as
+    .venv/bin/python without the venv activated), then falls back to PATH.
+    """
+    bin_dir = os.path.dirname(sys.executable) if sys.executable else ""
+    names = ("hf", "huggingface-cli")
+    if bin_dir:
+        for name in names:
+            cand = os.path.join(bin_dir, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 
 def _read_ram_gib(meminfo_path="/proc/meminfo"):
@@ -278,15 +326,18 @@ def main(argv=None):
     print("Recommendation:")
     print(f"  Pack          : {rec['pack']}")
     print(f"  Profile       : {rec['profile']}")
+    print(f"  Download size : {_fmt_download_size(rec['pack'])} (needs {min_disk_gib(rec['pack']):.0f} GiB free)")
     print(f"  Why           : {rec['reason']}")
     print()
 
     warnings = []
     disk_free = hw.get("disk_free_gib")
-    if disk_free is not None and disk_free < MIN_DISK_GIB:
+    need_gib = min_disk_gib(rec["pack"])
+    dl_size = _fmt_download_size(rec["pack"])
+    if disk_free is not None and disk_free < need_gib:
         warnings.append(
             f"WARNING: Only {disk_free:.1f} GiB free at {args.dir}; "
-            f"at least {MIN_DISK_GIB:.0f} GiB is recommended (~44 GB download)."
+            f"at least {need_gib:.0f} GiB is recommended ({dl_size} download)."
         )
     if not hw.get("engine_built"):
         warnings.append(
@@ -309,7 +360,7 @@ def main(argv=None):
 
     if not args.yes:
         try:
-            reply = input("\nDownload now (~44 GB)? [y/N] ").strip().lower()
+            reply = input(f"\nDownload now ({dl_size})? [y/N] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print("\nAborted.")
             return 0
@@ -317,10 +368,11 @@ def main(argv=None):
             print("Skipped download.")
             return 0
 
-    cli = shutil.which("hf") or shutil.which("huggingface-cli")
+    cli = find_hf_cli()
     if not cli:
         print(
-            "Error: neither 'hf' nor 'huggingface-cli' was found in PATH.\n"
+            "Error: neither 'hf' nor 'huggingface-cli' was found next to "
+            f"{sys.executable} or in PATH.\n"
             "Install it with: pip install huggingface_hub",
             file=sys.stderr,
         )
