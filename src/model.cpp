@@ -1701,16 +1701,16 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
                 constexpr int R_ = GURF(MM, decltype(G)::value, decltype(U)::value); \
                 constexpr int W_ = GUWF(MM, decltype(G)::value, decltype(U)::value); \
                 if constexpr (MM >= 2 && moe2::uses_iq5<decltype(G)::value, decltype(U)::value>) if (guv_ && MM >= guv_) { \
-                    auto go = [&](auto PC, auto FC) { \
-                        constexpr int P_ = decltype(PC)::value; \
-                        moe2::gateup_v<MM, decltype(U)::value, decltype(G)::value, P_, 8, decltype(FC)::value><<<8 * MM * (moe::F / (8 * P_)) + moe2::GUM_SH_BLOCKS<8>, 256, 0, st_>>>( \
+                    auto go = [&](auto PC, auto FC, auto WC) { \
+                        constexpr int P_ = decltype(PC)::value, WV = decltype(WC)::value;   /* 4-wave blocks: no gain (M=3,4) */ \
+                        moe2::gateup_v<MM, decltype(U)::value, decltype(G)::value, P_, WV, decltype(FC)::value><<<8 * MM * (moe::F / (WV * P_)) + moe2::GUM_SH_BLOCKS<WV>, 32 * WV, 0, st_>>>( \
                             w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }; \
                     switch (guv_mode_ >= 0 ? guv_mode_ : MM >= 7 ? 0 : 2) { \
-                        case 1: go(moe2::IC<2>{}, std::false_type{}); break; \
-                        case 2: go(moe2::IC<2>{}, std::true_type{}); break; \
-                        case 3: go(moe2::IC<4>{}, std::true_type{}); break; \
-                        case 4: go(moe2::IC<1>{}, std::true_type{}); break; \
-                        default: go(moe2::IC<4>{}, std::false_type{}); } \
+                        case 1: go(moe2::IC<2>{}, std::false_type{}, moe2::IC<8>{}); break; \
+                        case 2: go(moe2::IC<2>{}, std::true_type{}, moe2::IC<8>{}); break; \
+                        case 3: go(moe2::IC<4>{}, std::true_type{}, moe2::IC<8>{}); break; \
+                        case 4: go(moe2::IC<1>{}, std::true_type{}, moe2::IC<8>{}); break; \
+                        default: go(moe2::IC<4>{}, std::false_type{}, moe2::IC<8>{}); } \
                     return; } \
                 moe2::gateup_m<MM, decltype(U)::value, R_, SPLIT(MM), W_, decltype(G)::value><<<8 * MM * (moe::F / (W_ * R_)) + (SPLIT(MM) ? 0 : moe2::GUM_SH_BLOCKS<W_>), 32 * W_, 0, st_>>>( \
                     w->ew_g, w->ew_u, B.ids, MX(0), hc::NE, B.eh, w->sh_gu.codes, w->sh_gu.scales, TMP(0), TS); }); \
