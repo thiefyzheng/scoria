@@ -183,7 +183,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
         <thead><tr><th>workload</th><th class="num">scoria</th><th class="num">llama.cpp vk (UD-Q4_K_XL)</th><th class="num">ratio / note</th></tr></thead>
         <tbody>
           <tr class="me"><td>plain decode (<code>iq5</code> stock / <code>g4u5d5</code> OC)</td><td class="num ok">~163 / ~174 tok/s</td><td class="num">~94 tok/s</td><td class="num ok">1.73&ndash;1.85&times;</td></tr>
-          <tr class="me"><td>mtp decode (<code>--mtp 3..6</code>)</td><td class="num ok">~209 bench &middot; 190&ndash;290 tok/s</td><td class="num">&mdash;</td><td class="num ok">2.0&ndash;3.1&times;</td></tr>
+          <tr class="me"><td>mtp decode (<code>--mtp 3</code>, 24-prompt bench)</td><td class="num ok">~209 bench &middot; 190&ndash;290 tok/s</td><td class="num">~114 tok/s (91&ndash;140, <code>draft-mtp</code>)</td><td class="num ok">1.83&times;</td></tr>
           <tr class="me"><td>prefill 512 / 2K / 8K (<code>iq5</code>, 262K ctx)</td><td class="num ok">3,394 / 5,334 / 5,760 tok/s</td><td class="num">2,791 / 3,514 / 3,455 tok/s</td><td class="num ok">+22%..+67%</td></tr>
           <tr class="me"><td>prefill 32K / 61K / 131K / 250K</td><td class="num ok">5,542 / 5,221 / 4,597 / 3,782 tok/s</td><td class="num">&mdash;</td><td class="num ok">MTP 3: 3,126 @ 250K</td></tr>
           <tr class="me"><td>1M ctx decode (kv stream)</td><td class="num ok">74.8 tok/s (22.3 GiB)</td><td class="num">&mdash;</td><td class="num">bit-exact</td></tr>

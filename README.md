@@ -9,7 +9,7 @@ Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for
 | Workload | scoria | Reference (`llama.cpp` Vulkan, same card) |
 |---|---:|---:|
 | Plain decode (`iq5` stock clock / `g4u5d5` OC) | **~163** / ~174 tok/s | ~94 tok/s (`UD-Q4_K_XL`) |
-| Speculative decode (MTP) | **~209** tok/s bench · **190–290** tok/s | — |
+| Speculative decode (MTP 3, 24-prompt bench) | **~209 tok/s** (190–290 tok/s range) | **~114 tok/s** (91–140 tok/s, `--spec-type draft-mtp`) |
 | Prefill — 512 / 2K / 8K / 32K (`--profile iq5`, 262K ctx) | **3,394 / 5,334 / 5,760 / 5,542** tok/s | 2,791 / 3,514 / 3,455 / — tok/s |
 | Long-context KV-stream prefill (61K / 131K / 250K) | **5,221 / 4,597 / 3,782** tok/s (MTP 3: 3,126 @ 250K) | — |
 | 1M context decode (Host-RAM KV stream) | **74.8 tok/s** (22.3 GiB VRAM, bit-exact) | — |
