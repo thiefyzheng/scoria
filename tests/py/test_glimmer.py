@@ -148,13 +148,21 @@ def test_glimmer_image_identity_and_cleanup(monkeypatch, tmp_path):
     create = gv.tempfile.NamedTemporaryFile
     monkeypatch.setattr(gv.tempfile, "NamedTemporaryFile",
                         lambda **opts: create(**{**opts, "dir": tmp_path}))
-    def prepare(value):
-        prompt, (name, key) = v.prepare([9], [value], 100)
-        assert prompt == [8, -1, -2, 10]
-        assert Path(name).read_bytes() == v.encode(value).tobytes()
+    def prepare(values, prompt=None):
+        prompt = [9] * len(values) if prompt is None else prompt
+        expanded, (name, key) = v.prepare(prompt, values, 100)
+        raw = b"".join(v.encode(x).tobytes() for x in values)
+        assert Path(name).read_bytes() == raw
         Path(name).unlink()
-        return key
-    assert prepare(1) == prepare(1) != prepare(2)
+        return expanded, key
+    exp1, key1 = prepare([1])
+    assert exp1 == [8, -1, -2, 10]
+    assert key1.startswith("2:") and key1 == prepare([1])[1] != prepare([2])[1]
+    exp2, key2 = prepare([1, 2], [9, 1, 9])
+    assert exp2 == [8, -1, -2, 10, 1, 8, -3, -4, 10]
+    assert key2.split(",")[0] == key1
+    assert key2.split(",")[1] == prepare([2])[1]
+    assert prepare([3, 2], [9, 1, 9])[1].split(",")[0] != key1
     with pytest.raises(ValueError):
         v.prepare([9], [1], 4)
     assert not list(tmp_path.iterdir())

@@ -665,7 +665,9 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
     int rewind_floor = 0;
     const char* depth_env = std::getenv("SCORIA_GLIMMER_VERIFY");
     const int fixed_depth = depth_env ? std::atoi(depth_env) : 0;
-    std::string pending_image, live_image_key;
+    struct ImageSpan { int end_row = 0; std::string hash; };
+    std::string pending_image;
+    std::vector<ImageSpan> live_images;
     std::vector<int> live_tokens;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -700,6 +702,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 continue;
             }
             std::string image_key;
+            std::vector<ImageSpan> req_images;
             std::vector<float> rows;
             int n_rows = 0;
             for (int id : prompt) {
@@ -709,6 +712,35 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 std::string path;
                 std::istringstream meta(image_request);
                 if (!n_rows || !(meta >> path >> image_key)) throw std::runtime_error("missing image data");
+                int end_row = 0;
+                if (image_key.find(',') == std::string::npos && image_key.find(':') == std::string::npos) {
+                    req_images.push_back({n_rows, image_key});
+                    end_row = n_rows;
+                } else {
+                    size_t pos = 0;
+                    while (pos <= image_key.size()) {
+                        const size_t comma = image_key.find(',', pos);
+                        const std::string item = image_key.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                        const size_t colon = item.find(':');
+                        if (colon == std::string::npos || colon == 0 || colon + 1 >= item.size())
+                            throw std::runtime_error("invalid image metadata");
+                        int len = 0;
+                        try {
+                            size_t used = 0;
+                            len = std::stoi(item.substr(0, colon), &used);
+                            if (used != colon) len = 0;
+                        } catch (...) {
+                            len = 0;
+                        }
+                        if (len <= 0 || len > n_rows - end_row)
+                            throw std::runtime_error("invalid image metadata");
+                        end_row += len;
+                        req_images.push_back({end_row, item.substr(colon + 1)});
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                }
+                if (end_row != n_rows) throw std::runtime_error("invalid image metadata");
                 std::ifstream in(path, std::ios::binary | std::ios::ate);
                 const size_t count = (size_t)n_rows * gm.hidden_size();
                 if (!in || in.tellg() != (std::streamoff)(count * sizeof(float)))
@@ -760,10 +792,23 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
             };
 
             // Replay at least the last prompt token to obtain fresh logits.
+            size_t live_img_i = 0, req_img_i = 0;
             int reused = 0;
             while (reused < n_prompt - 1 && reused < (int)live_tokens.size() &&
-                   live_tokens[reused] == prompt[reused] &&
-                   (prompt[reused] >= 0 || live_image_key == image_key)) ++reused;
+                   live_tokens[reused] == prompt[reused]) {
+                const int id = prompt[reused];
+                if (id < 0) {
+                    const int row = -1 - id;
+                    while (live_img_i < live_images.size() && row >= live_images[live_img_i].end_row) ++live_img_i;
+                    while (req_img_i < req_images.size() && row >= req_images[req_img_i].end_row) ++req_img_i;
+                    if (live_img_i >= live_images.size() || req_img_i >= req_images.size() ||
+                        live_images[live_img_i].end_row != req_images[req_img_i].end_row ||
+                        live_images[live_img_i].hash != req_images[req_img_i].hash) {
+                        break;
+                    }
+                }
+                ++reused;
+            }
             if (reused < rewind_floor) reused = 0;
             if (!reused) rewind_floor = 0;
 
@@ -787,7 +832,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                                          nullptr, 0, nullptr, 0, rows.data(), n_rows);
                 first = (temp > 0.f) ? sample_row(logits.data()) : argmax0;
             }
-            live_image_key = image_key;
+            live_images = std::move(req_images);
             live_tokens = prompt;
             printf("R %d %d %.1f\n", reused, to_pf, ms_since(t0));
             fflush(stdout);

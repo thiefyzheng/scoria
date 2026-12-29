@@ -68,14 +68,15 @@ class GlimmerVision:
             if not np.isfinite(rows).all():
                 raise ValueError("nonfinite Glimmer vision embeddings")
             self.cache[key] = rows
-            while sum(a.nbytes for a in self.cache.values()) > 256 * 1024**2:
+            while sum(a.nbytes for a in self.cache.values()) > 1024 * 1024**2:
                 self.cache.popitem(last=False)
             return rows
 
     def prepare(self, prompt, images, ctx):
-        # The worker treats negative IDs as row offsets. Hash the projected
-        # bytes so KV reuse remains safe when an image changes in place.
-        digest = hashlib.sha256()
+        # The worker treats negative IDs as row offsets. Emit per-image
+        # len:sha256 entries so appending a new image preserves KV reuse for
+        # earlier unchanged images.
+        parts = []
         sizes = []
         f = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="scoria_glimmer_", delete=False)
         try:
@@ -85,9 +86,9 @@ class GlimmerVision:
                     sizes.append(len(rows))
                     if len(prompt) + sum(sizes) + len(sizes) >= ctx:
                         raise ValueError("images exceed the context window")
-                    digest.update(rows)
+                    parts.append(f"{len(rows)}:{hashlib.sha256(rows).hexdigest()}")
                     f.write(rows)
-            return expand(prompt, sizes, self.tokens), (f.name, digest.hexdigest())
+            return expand(prompt, sizes, self.tokens), (f.name, ",".join(parts))
         except BaseException:
             os.unlink(f.name)
             raise
