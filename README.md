@@ -20,18 +20,22 @@ Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for
 
 3-run server medians (`bench/glimmer_engines.py`, `UD-Q4_K_XL` + `Q4_K_M` DFlash-2, 128 generated tokens, cold prefix, adaptive verification, `ctx=9216`):
 
-| Prompt | Engine | Prefill tok/s | Decode tok/s | Wall seconds |
-|---:|---|---:|---:|---:|
-| 512 | **scoria-draft** | **1,414.8** | **86.3** | **1.834** |
-| 512 | scoria-plain | **1,418.7** | 41.5 | 3.421 |
-| 512 | `rdna-boosts` (draft) | 1,056.5 | 78.2 | 2.111 |
-| 512 | `Avalon` (draft) | 860.3 | 81.6 | 2.154 |
-| 8192 | **scoria-draft** | **1,302.1** | **77.3** | **7.937** |
-| 8192 | scoria-plain | **1,304.5** | 39.0 | 9.535 |
-| 8192 | `rdna-boosts` (draft) | 1,086.9 | 65.1 | 9.491 |
-| 8192 | `Avalon` (draft) | 884.4 | 71.0 | 11.054 |
+| Prompt | Engine | Prefill tok/s | Decode tok/s | Wall seconds | Drafts / Acc |
+|---:|---|---:|---:|---:|---:|
+| 512 | **scoria-draft** | **1,414.8** | 86.3 | 1.834 | 224 / 89 |
+| 512 | scoria-plain | **1,418.7** | 41.5 | 3.421 | — |
+| 512 | `rdna-boosts r689` (draft) | 840.5 | **112.7** | **1.737** | 138 / 92 |
+| 512 | `rdna-boosts r689` (plain) | 855.6 | 48.5 | 3.221 | — |
+| 512 | `rdna-boosts r536` (draft) | 1,056.5 | 78.2 | 2.111 | 430 / 96 |
+| 512 | `Avalon` (draft) | 860.3 | 81.6 | 2.154 | 125 / 95 |
+| 8192 | **scoria-draft** | **1,302.1** | 77.3 | **7.937** | 231 / 94 |
+| 8192 | scoria-plain | **1,304.5** | 39.0 | 9.535 | — |
+| 8192 | `rdna-boosts r689` (draft) | 811.7 | **89.9** | 11.553 | 153 / 85 |
+| 8192 | `rdna-boosts r689` (plain) | 818.9 | 47.7 | 12.671 | — |
+| 8192 | `rdna-boosts r536` (draft) | 1,086.9 | 65.1 | 9.491 | 499 / 91 |
+| 8192 | `Avalon` (draft) | 884.4 | 71.0 | 11.054 | 138 / 84 |
 
-CLI 3-pair A/B medians at `C=256`: **1,310.4 tok/s** 8K prefill (**1.75×** over prior Scoria, 100% exact token parity across all 9 pairs), **111.8 tok/s** DFlash-2 decode on 512/256 (`AL=4.81`, `16.44 GiB` VRAM); `--prefill 512` hits **1,361.8 tok/s** at 8K. See [docs/GLIMMER-PERFORMANCE.md](docs/GLIMMER-PERFORMANCE.md) and [docs/glimmer-engines.csv](docs/glimmer-engines.csv).
+Scoria leads prefill by **+32–68%**, leads 8K wall time by **3.6 s** vs `r689` default (**1.8 s** vs `GGML_CUDA_MMB_KQUANT_I8=0`: 958/987 pp, 109.8/88.2 tg, 1.693/9.765 s wall, 1-run diag), and preserves 100% deterministic greedy parity across plain and draft modes; `rdna-boosts r689` (`v20-96585a55b-r689`, legacy pool `NO_VMM` on ROCm 7.2.53211) leads plain/DFlash-2 decode and 512p wall time. CLI 3-pair A/B medians at `C=256`: **1,310.4 tok/s** 8K prefill (**1.75×** over prior Scoria, 100% exact token parity across all 9 pairs), **111.8 tok/s** DFlash-2 decode on 512/256 (`AL=4.81`, `16.44 GiB` VRAM); `--prefill 512` hits **1,361.8 tok/s** at 8K. See [docs/GLIMMER-PERFORMANCE.md](docs/GLIMMER-PERFORMANCE.md) and [docs/glimmer-engines.csv](docs/glimmer-engines.csv).
 
 Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md) for the full breakdown):
 

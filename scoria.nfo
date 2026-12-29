@@ -50,7 +50,7 @@
     Qwen4 iq5    : ~163 tok/s stock (~174 OC) // ~209 tok/s MTP 3 (24-prompt bench)
     Qwen4 Long   : 5,221 / 4,597 / 3,782 tok/s @ 61K / 131K / 250K // 1M ctx: 74.8 tok/s (22.3 GiB)
     Glimmer 1.5  : 1,415 / 1,302 pp tok/s @ 512/8K // 86.3 / 77.3 tg tok/s DFlash-2 (UD-Q4_K_XL)
-    Glimmer Wall : 7.94 s 8K wall (128 gen) vs 9.49 s rdna-boosts // 512K ctx in 24 GiB
+    Glimmer Wall : 7.94 s 8K wall (128 gen) vs 11.55 s r689 (9.49 s r536) // 512K ctx in 24 GiB
 
   [ QUICK START ]
     $ git clone https://github.com/thiefyzheng/scoria.git && cd scoria

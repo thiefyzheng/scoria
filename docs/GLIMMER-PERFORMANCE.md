@@ -204,3 +204,39 @@ All 12 candidate server runs matched the baseline SHA-256 token hashes
   WMMA attention matches `gqa_attn_gated` across global causal and SWA
   ring-wrap cases (`max_abs_err=1.104e-4`).
 - `test_glimmer_gpu_rewind`: passed on candidate `scoria-serve`.
+
+### Latest `rdna-boosts` comparison (`v20-96585a55b-r689`, commit `236bc7c`)
+
+Built with `-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release`.
+On this host's ROCm 7.2.53211, `-DGGML_HIP_NO_VMM=OFF` aborted with
+`HipVMM Failure: invalid argument` (`hipMemSetAccess` in
+`ggml_cuda_pool_vmm::alloc`), so the benchmark ran with the legacy workspace
+pool (`ggml_cuda_pool_leg`, equivalent to `-DGGML_HIP_NO_VMM=ON`). Same
+`glimmer_engines.py` harness, prompts, `ctx=9216`, `gen=128`, `-ub 256`;
+`--spec-type draft-dflash` auto-dispatches to `draft-dflash2` in `r689`.
+
+| Prompt | Engine | Runs | Prefill tok/s | Decode tok/s | Wall seconds | Drafts / Acc |
+|---:|---|---:|---:|---:|---:|---:|
+| 512 | `scoria-draft` | 3 | **1414.8** | 86.3 | 1.834 | 224 / 89 |
+| 512 | `scoria-plain` | 3 | **1418.7** | 41.5 | 3.421 | — |
+| 512 | `rdna-r689` (draft) | 3 | 840.5 | **112.7** | **1.737** | 138 / 92 |
+| 512 | `rdna-r689` (plain) | 3 | 855.6 | **48.5** | 3.221 | — |
+| 512 | `rdna-r689` `KQUANT_I8=0` (draft) | 1 | 957.8 | 109.8 | 1.693 | 138 / 92 |
+| 512 | `rdna-r689` `KQUANT_I8=0` (plain) | 1 | 987.6 | 48.3 | 3.148 | — |
+| 512 | `rdna-r536` (draft) | 3 | 1056.5 | 78.2 | 2.111 | 430 / 96 |
+| 8192 | `scoria-draft` | 3 | **1302.1** | 77.3 | **7.937** | 231 / 94 |
+| 8192 | `scoria-plain` | 3 | **1304.5** | 39.0 | 9.535 | — |
+| 8192 | `rdna-r689` (draft) | 3 | 811.7 | **89.9** | 11.553 | 153 / 85 |
+| 8192 | `rdna-r689` (plain) | 3 | 818.9 | **47.7** | 12.671 | — |
+| 8192 | `rdna-r689` `KQUANT_I8=0` (draft) | 1 | 986.8 | 88.2 | 9.765 | 153 / 85 |
+| 8192 | `rdna-r689` `KQUANT_I8=0` (plain) | 1 | 995.2 | 47.6 | 10.914 | — |
+| 8192 | `rdna-r536` (draft) | 3 | 1086.9 | 65.1 | 9.491 | 499 / 91 |
+
+`r689` hashes differed between plain (`8b9fe672e633b0e3` / `0b01b389127f4728`)
+and draft (`0a26cf83906c82ae` / `3e37d6f80611ad48`). Disabling
+`GGML_CUDA_MMB_KQUANT_I8=0` recovered `r689`'s prefill regression on gfx1100
+(+14–22% prefill over default `r689`) while keeping ~88–110 tok/s decode.
+Trade-off: Scoria leads prefill by **+32–68%** and 8K wall time by
+**1.8–3.6 s** (with 100% deterministic greedy parity across modes), while
+`rdna-r689` leads plain decode (~17–22%), DFlash-2 decode (~16–31% via fewer
+wasted drafts), and 512-token wall time (~0.10–0.14 s).

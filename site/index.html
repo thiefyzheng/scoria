@@ -53,8 +53,19 @@ h1{margin:0 0 12px;font:600 24px/1.3 var(--sans);letter-spacing:-.015em;color:#f
 
 h2{margin:36px 0 10px;font:600 14px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--dim);border-bottom:1px solid var(--rule);padding-bottom:6px}
 h2::before{content:"// ";color:var(--red)}
+h3{margin:22px 0 8px;font:600 13.5px/1.3 var(--mono);color:#eef2f7;letter-spacing:.01em}
+h3 .tag{font-weight:400;font-size:11.5px;color:var(--dim);margin-left:8px}
 p{margin:0 0 14px}
 .note{font-size:13px;color:var(--dim)}
+
+.models{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin:14px 0 26px}
+.mcard{border:1px solid var(--rule);background:var(--bg2);padding:14px 16px}
+.mcard h3{margin:0 0 6px;font-size:14.5px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.mcard .arch{font:11.5px/1 var(--mono);color:var(--red)}
+.mcard .meta{margin:0 0 10px;font:12.5px/1.45 var(--sans);color:var(--dim)}
+.mcard dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font:12.5px/1.55 var(--mono)}
+.mcard dt{color:var(--dim)}
+.mcard dd{margin:0;color:#eef2f7;text-align:right}
 
 .tbl{overflow-x:auto;margin:12px 0 18px}
 table{width:100%;border-collapse:collapse;font:13.5px/1.45 var(--mono);font-variant-numeric:tabular-nums}
@@ -84,7 +95,7 @@ ul.plain li strong{color:var(--ink);font-weight:600}
 footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font:12.5px/1.5 var(--mono);color:var(--dim)}
 
 @media(max-width:720px){
-  .specs{grid-template-columns:1fr}
+  .specs,.models{grid-template-columns:1fr}
   .nfo-art,.nfo-logo{font-size:6.0px}
   .nfo-logo{display:none}
 }
@@ -98,7 +109,9 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
   <header>
     <div class="title"><img src="/favicon.svg?v=2" alt="" width="24" height="24">scoria<span class="ver">v0.2.2 &middot; gfx1100</span></div>
     <nav class="links">
-      <a href="#bench">benchmarks</a>
+      <a href="#models">models</a>
+      <a href="#qwen4">qwen4</a>
+      <a href="#glimmer">glimmer</a>
       <a href="#setup">setup</a>
       <a href="#quality">quality</a>
       <a href="#notes">notes</a>
@@ -108,7 +121,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
   </header>
 
   <main>
-    <h1>GGUF-first C++/HIP inference engine for RDNA 3 (single RX 7900 XTX).</h1>
+    <h1>GGUF-first C++/HIP inference engine for Qwen4-35B-A3B &amp; Muse Glimmer 1.5 30B on RX 7900 XTX.</h1>
     <p class="intro">
       Runs <strong>standard GGUFs directly</strong> &mdash; streamed &amp; repacked into VRAM on the fly with <strong>zero conversion and zero extra disk space</strong> &mdash; for both <strong>Qwen4-35B-A3B</strong> (MoE + MTP-3, up to <strong>1M context</strong>) and <strong>Muse Glimmer 1.5 30B</strong> (dense 30B GQA + DFlash-2, up to <strong>512K context</strong>), plus optional <strong>5.31 bpw <code>.scoria</code> IQ5 packs</strong> for Qwen4.
       No CUDA required on Linux + ROCm. <strong>eGPU / OCuLink / PCIe &times;4 ready:</strong> all layers stay 100% VRAM-resident (~16 KiB/tok over PCIe). Inspired by <a href="https://github.com/jesdga95/basalt">Basalt</a>, built specifically for RDNA 3's
@@ -168,15 +181,43 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
       <div><span>Qwen4 GGUF (UD-Q4_K_M)</span><span>5,933 prefill &middot; 256 tok/s MTP-3</span></div>
       <div><span>Qwen4 .scoria (<code>iq5</code>)</span><span>~163 plain &middot; ~209&ndash;290 tok/s MTP</span></div>
       <div><span>Glimmer 1.5 GGUF (8K / 512)</span><span>1,302 / 1,415 pp &middot; 77&ndash;86 tok/s DFlash-2</span></div>
-      <div><span>Glimmer 1.5 8K wall (128 gen)</span><span>7.94 s vs 9.49 s rdna-boosts</span></div>
+      <div><span>Glimmer 1.5 8K wall (128 gen)</span><span>7.94 s vs 11.55 s r689 (9.49 s r536)</span></div>
       <div><span>long context (24 GiB VRAM)</span><span>1M Qwen4 (KV stream) &middot; 512K Glimmer</span></div>
       <div><span>eGPU / PCIe 4.0 &times;4 ready</span><span>zero expert spill (~16 KiB/tok)</span></div>
       <div><span>optional .scoria packs</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">48 / 47 GB IQ5 packs on HF</a></span></div>
       <div><span>iq5 quality vs UD-Q4_K_XL</span><span>-13% code KLD &middot; -9% wiki KLD</span></div>
     </div>
 
+    <h2 id="models">Supported Models (GGUF-first, single 24 GiB RX 7900 XTX)</h2>
+    <div class="models">
+      <div class="mcard">
+        <h3>Qwen4-35B-A3B<span class="arch">qwen4exp &middot; MoE</span></h3>
+        <p class="meta">35B total / 3B active, hybrid GDN + sparse QSA + hyper-connections, PLE table in host RAM.</p>
+        <dl>
+          <dt>formats</dt><dd>direct GGUF + optional .scoria IQ5</dd>
+          <dt>speculative</dt><dd>MTP-3 (256 tok/s GGUF / ~209&ndash;290 iq5)</dd>
+          <dt>8K prefill</dt><dd>5,933 tok/s (GGUF) / 5,760 (iq5)</dd>
+          <dt>context</dt><dd>up to 1M (Host-RAM KV stream)</dd>
+          <dt>vision</dt><dd>CPU ViT built in (opt-in CUDA)</dd>
+        </dl>
+      </div>
+      <div class="mcard">
+        <h3>Muse Glimmer 1.5 30B<span class="arch">muse-glimmer &middot; Dense</span></h3>
+        <p class="meta">Dense 30B, 16:1 GQA + gated attn + 3:1 SWA/Global, Inkling2 tokenizer read from GGUF.</p>
+        <dl>
+          <dt>formats</dt><dd>direct GGUF (zero conversion)</dd>
+          <dt>speculative</dt><dd>DFlash-2 (86 / 77 tok/s srv &middot; 112 CLI)</dd>
+          <dt>512 / 8K pp</dt><dd>1,415 / 1,302 tok/s (1,362 @ C=512)</dd>
+          <dt>context</dt><dd>512K in 24 GiB VRAM + GPU rewind</dd>
+          <dt>vision</dt><dd>optional mtmd (CPU or 5060M)</dd>
+        </dl>
+      </div>
+    </div>
+
     <h2 id="bench">Benchmarks (single RX 7900 XTX, 24 GiB &mdash; PCIe 4.0 &times;4, no 2nd-GPU offload)</h2>
-    <p class="note"><strong>Qwen4-35B-A3B (MoE + MTP-3):</strong> measured on the same RX 7900 XTX (PCIe 4.0 &times;4 / OCuLink-class ~7 GB/s) against <code>llama.cpp</code> Vulkan and RDNA3-patched <code>llama.cpp</code> engines (<code>rdna-boosts</code>, <code>Avalon</code>). Because Scoria keeps all 40 layers + MTP 100% VRAM-resident, it avoids the PCIe expert-swapping cliff on narrow links.</p>
+
+    <h3 id="qwen4">Qwen4-35B-A3B<span class="tag">MoE + MTP-3</span></h3>
+    <p class="note">Measured on the same RX 7900 XTX (PCIe 4.0 &times;4 / OCuLink-class ~7 GB/s) against <code>llama.cpp</code> Vulkan and RDNA3-patched <code>llama.cpp</code> engines (<code>rdna-boosts</code>, <code>Avalon</code>). Because Scoria keeps all 40 layers + MTP 100% VRAM-resident, it avoids the PCIe expert-swapping cliff on narrow links.</p>
 
     <div class="tbl">
       <table>
@@ -191,24 +232,29 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
       </table>
     </div>
 
-    <p class="note"><strong>Muse Glimmer 1.5 30B (<code>UD-Q4_K_XL</code> + <code>Q4_K_M</code> DFlash-2, direct GGUF):</strong> 3-run server medians (<code>glimmer_engines.py</code>, 128 generated tokens, cold prefix, adaptive verification, <code>ctx=9216</code>) on the same RX 7900 XTX.</p>
+    <h3 id="glimmer">Muse Glimmer 1.5 30B<span class="tag">UD-Q4_K_XL + Q4_K_M DFlash-2, direct GGUF</span></h3>
+    <p class="note">3-run server medians (<code>glimmer_engines.py</code>, 128 generated tokens, cold prefix, adaptive verification, <code>ctx=9216</code>) on the same RX 7900 XTX. <code>rdna-boosts r689</code> (<code>v20-96585a55b-r689</code>) ran with the legacy workspace pool (<code>NO_VMM</code>) on ROCm 7.2.53211 because <code>hipMemSetAccess</code> returned <code>invalid argument</code>.</p>
 
     <div class="tbl">
       <table>
-        <thead><tr><th>prompt / engine</th><th class="num">prefill tok/s</th><th class="num">decode tok/s</th><th class="num">wall time</th></tr></thead>
+        <thead><tr><th>prompt / engine</th><th class="num">prefill tok/s</th><th class="num">decode tok/s</th><th class="num">wall time</th><th class="num">draft / acc</th></tr></thead>
         <tbody>
-          <tr class="me"><td>512p &middot; scoria-draft</td><td class="num ok">1,414.8</td><td class="num ok">86.3</td><td class="num ok">1.834 s</td></tr>
-          <tr class="me"><td>512p &middot; scoria-plain</td><td class="num ok">1,418.7</td><td class="num">41.5</td><td class="num">3.421 s</td></tr>
-          <tr><td>512p &middot; rdna-boosts (draft)</td><td class="num">1,056.5</td><td class="num">78.2</td><td class="num">2.111 s</td></tr>
-          <tr><td>512p &middot; Avalon (draft)</td><td class="num">860.3</td><td class="num">81.6</td><td class="num">2.154 s</td></tr>
-          <tr class="me"><td>8192p &middot; scoria-draft</td><td class="num ok">1,302.1</td><td class="num ok">77.3</td><td class="num ok">7.937 s</td></tr>
-          <tr class="me"><td>8192p &middot; scoria-plain</td><td class="num ok">1,304.5</td><td class="num">39.0</td><td class="num">9.535 s</td></tr>
-          <tr><td>8192p &middot; rdna-boosts (draft)</td><td class="num">1,086.9</td><td class="num">65.1</td><td class="num">9.491 s</td></tr>
-          <tr><td>8192p &middot; Avalon (draft)</td><td class="num">884.4</td><td class="num">71.0</td><td class="num">11.054 s</td></tr>
+          <tr class="me"><td>512p &middot; scoria-draft</td><td class="num ok">1,414.8</td><td class="num">86.3</td><td class="num">1.834 s</td><td class="num">224 / 89</td></tr>
+          <tr class="me"><td>512p &middot; scoria-plain</td><td class="num ok">1,418.7</td><td class="num">41.5</td><td class="num">3.421 s</td><td class="num">&mdash;</td></tr>
+          <tr><td>512p &middot; rdna-boosts r689 (draft)</td><td class="num">840.5</td><td class="num ok">112.7</td><td class="num ok">1.737 s</td><td class="num">138 / 92</td></tr>
+          <tr><td>512p &middot; rdna-boosts r689 (plain)</td><td class="num">855.6</td><td class="num">48.5</td><td class="num">3.221 s</td><td class="num">&mdash;</td></tr>
+          <tr><td>512p &middot; rdna-boosts r536 (draft)</td><td class="num">1,056.5</td><td class="num">78.2</td><td class="num">2.111 s</td><td class="num">430 / 96</td></tr>
+          <tr><td>512p &middot; Avalon (draft)</td><td class="num">860.3</td><td class="num">81.6</td><td class="num">2.154 s</td><td class="num">125 / 95</td></tr>
+          <tr class="me"><td>8192p &middot; scoria-draft</td><td class="num ok">1,302.1</td><td class="num">77.3</td><td class="num ok">7.937 s</td><td class="num">231 / 94</td></tr>
+          <tr class="me"><td>8192p &middot; scoria-plain</td><td class="num ok">1,304.5</td><td class="num">39.0</td><td class="num">9.535 s</td><td class="num">&mdash;</td></tr>
+          <tr><td>8192p &middot; rdna-boosts r689 (draft)</td><td class="num">811.7</td><td class="num ok">89.9</td><td class="num">11.553 s</td><td class="num">153 / 85</td></tr>
+          <tr><td>8192p &middot; rdna-boosts r689 (plain)</td><td class="num">818.9</td><td class="num">47.7</td><td class="num">12.671 s</td><td class="num">&mdash;</td></tr>
+          <tr><td>8192p &middot; rdna-boosts r536 (draft)</td><td class="num">1,086.9</td><td class="num">65.1</td><td class="num">9.491 s</td><td class="num">499 / 91</td></tr>
+          <tr><td>8192p &middot; Avalon (draft)</td><td class="num">884.4</td><td class="num">71.0</td><td class="num">11.054 s</td><td class="num">138 / 84</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">CLI 3-pair A/B medians at <code>C=256</code> hit <strong>1,310.4 tok/s</strong> 8K prefill (<strong>1.75&times;</strong> over prior Scoria, 100% exact token parity across all 9 pairs) and <strong>111.8 tok/s</strong> DFlash-2 decode on 512/256 (<code>AL=4.81</code>, 16.44 GiB VRAM); <code>--prefill 512</code> reaches <strong>1,361.8 tok/s</strong> at 8K. Full breakdown: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/GLIMMER-PERFORMANCE.md">docs/GLIMMER-PERFORMANCE.md</a> &amp; <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/glimmer-engines.csv">glimmer-engines.csv</a>.</p>
+    <p class="note"><strong>Honest trade-off:</strong> Scoria leads prefill by <strong>+32&ndash;68%</strong> (<code>1,415 / 1,302</code> tok/s), leads 8K wall time by <strong>3.6 s</strong> vs <code>r689</code> default (<strong>1.8 s</strong> vs <code>GGML_CUDA_MMB_KQUANT_I8=0</code>, 1-run diag: <code>957.8 / 986.8 pp</code>, <code>109.8 / 88.2 tg</code>, <code>1.693 / 9.765 s</code> wall), and maintains <strong>100% deterministic greedy parity</strong> across plain and draft modes. <code>rdna-boosts r689</code> wins plain decode (<code>48.5 / 47.7</code> vs <code>41.5 / 39.0</code>), DFlash-2 decode (<code>112.7 / 89.9</code> via fewer wasted drafts: 138&ndash;153 vs 224&ndash;231), and 512p wall time (<code>1.737 s</code> vs <code>1.834 s</code>). CLI 3-pair A/B medians at <code>C=256</code> hit <strong>1,310.4 tok/s</strong> 8K prefill (<strong>1.75&times;</strong> over prior Scoria, 9/9 exact token parity) and <strong>111.8 tok/s</strong> on 512/256 (<code>AL=4.81</code>, 16.44 GiB VRAM); <code>--prefill 512</code> hits <strong>1,361.8 tok/s</strong> at 8K. Full data: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/GLIMMER-PERFORMANCE.md">docs/GLIMMER-PERFORMANCE.md</a> &amp; <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/glimmer-engines.csv">glimmer-engines.csv</a>.</p>
 
     <p class="note"><strong>Older packs (whole pack vs BF16, 6 &times; 512 wiki tokens):</strong> <code>q5-stream</code> (<code>g5u5d5</code>, 5.25 bpw experts, deprecated) KLD 0.0460, top-1 92.0%; <code>g4u5d5</code> (5.00 bpw experts) KLD 0.0610, top-1 90.4%. <code>q5k-max</code> is built from a Q5_K GGUF (not a published pack).</p>
 
@@ -246,14 +292,24 @@ python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /p
 
     <div class="tui">
       <div class="tui-row">
+        <span class="tui-lbl">model:</span>
+        <button class="tui-btn on" data-model="qwen4">Qwen4-35B-A3B</button>
+        <button class="tui-btn" data-model="glimmer">Muse Glimmer 1.5 30B</button>
+      </div>
+      <div class="tui-row" data-qwen>
         <span class="tui-lbl">host ram:</span>
         <button class="tui-btn on" data-ram="64">48-64+ GiB</button>
         <button class="tui-btn" data-ram="32">32 GiB</button>
       </div>
-      <div class="tui-row">
+      <div class="tui-row" data-qwen>
         <span class="tui-lbl">xtx display:</span>
         <button class="tui-btn on" data-disp="igpu">igpu / headless</button>
         <button class="tui-btn" data-disp="desktop">single xtx desktop (no igpu)</button>
+      </div>
+      <div class="tui-row" data-glimmer style="display:none">
+        <span class="tui-lbl">mode:</span>
+        <button class="tui-btn on" data-gmode="draft">DFlash-2 (recommended)</button>
+        <button class="tui-btn" data-gmode="plain">Plain (target-only)</button>
       </div>
       <p class="tui-why" id="why"></p>
       <div class="code"><button class="cp" data-t="c1">copy</button><pre id="c1">git clone https://github.com/thiefyzheng/scoria.git && cd scoria
@@ -291,8 +347,21 @@ python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-q5k.
 </div>
 <script>
 const SUP = "LICENSE config.json generation_config.json tokenizer_config.json tiktoken.model tokenization_qwen4.py encoding_qwen4.py processing_qwen4.py preprocessor_config.json processor_config.json qwen4_detector.py video_preprocessor_config.json";
-const st = { ram: "64", disp: "igpu" };
+const st = { model: "qwen4", ram: "64", disp: "igpu", gmode: "draft" };
 function update() {
+  const isG = st.model === "glimmer";
+  document.querySelectorAll("[data-qwen]").forEach(el => el.style.display = isG ? "none" : "");
+  document.querySelectorAll("[data-glimmer]").forEach(el => el.style.display = isG ? "" : "none");
+  if (isG) {
+    const withDf = st.gmode === "draft";
+    document.getElementById("why").textContent = withDf
+      ? "-> direct GGUF + DFlash-2: zero conversion, built-in GGUF Inkling2 tokenizer, 512K ctx in 24 GiB VRAM (~16.4 GiB @ 9K ctx)."
+      : "-> direct GGUF (target-only): zero conversion, built-in GGUF Inkling2 tokenizer, 512K ctx in 24 GiB VRAM (~14.6 GiB @ 9K ctx).";
+    document.getElementById("c2").textContent = withDf
+      ? `python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \\\n  --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 524288 --port 8090`
+      : `python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --ctx 524288 --port 8090`;
+    return;
+  }
   let pack, prof, why;
   if (st.ram === "32") {
     pack = "qwen4-35b-a3b-g4u5d5-i8g64.scoria"; prof = "ram32";
@@ -306,10 +375,19 @@ function update() {
   }
   document.getElementById("why").textContent = "-> " + prof + " (" + pack + "): " + why;
   document.getElementById("c2").textContent =
-    `hf download thiefyzheng/Qwen4-35B-A3B-scoria ${pack} ${SUP} --local-dir ./Qwen4-35B-A3B-scoria
-` +
+    `hf download thiefyzheng/Qwen4-35B-A3B-scoria ${pack} ${SUP} --local-dir ./Qwen4-35B-A3B-scoria\n` +
     `python3 tools/serve.py ./Qwen4-35B-A3B-scoria/${pack} --model-dir ./Qwen4-35B-A3B-scoria --profile ${prof} --port 8090`;
 }
+document.querySelectorAll("[data-model]").forEach(b => b.onclick = () => {
+  st.model = b.dataset.model;
+  document.querySelectorAll("[data-model]").forEach(x => x.classList.toggle("on", x === b));
+  update();
+});
+document.querySelectorAll("[data-gmode]").forEach(b => b.onclick = () => {
+  st.gmode = b.dataset.gmode;
+  document.querySelectorAll("[data-gmode]").forEach(x => x.classList.toggle("on", x === b));
+  update();
+});
 document.querySelectorAll("[data-ram]").forEach(b => b.onclick = () => {
   st.ram = b.dataset.ram;
   document.querySelectorAll("[data-ram]").forEach(x => x.classList.toggle("on", x === b));
