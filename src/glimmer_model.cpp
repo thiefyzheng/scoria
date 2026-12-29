@@ -115,6 +115,7 @@ struct GlimmerModel::Impl {
 
     // Device scratch buffers (sized for max_batch = max(opt.prefill_chunk, 16))
     int max_M = 256;
+    _Float16* packed_d = nullptr;
     float* h_emb_pinned = nullptr;
     float* res_d = nullptr;        // [max_M, H]
     float* norm_d = nullptr;       // [max_M, H]
@@ -241,6 +242,8 @@ struct GlimmerModel::Impl {
         const int max_logits_M = std::max(opt.max_slots, 16);
         HIPCHECK(hipMalloc(&logits_d,   (size_t)max_logits_M * vocab * sizeof(float)));
         const int maxK = std::max(H, FF);
+        if (max_M >= 64)
+            HIPCHECK(hipMalloc(&packed_d, (size_t)max_M * std::max(maxK, q_dim) * sizeof(_Float16)));
         HIPCHECK(hipMalloc(&xh_d,       (size_t)(maxK / 2) * sizeof(glimmer::h2_t)));
         HIPCHECK(hipMalloc(&xs_d,       (size_t)(maxK / 32) * sizeof(float)));
         HIPCHECK(hipMalloc(&part_m_d,   (size_t)n_head * 32 * sizeof(float)));
@@ -255,6 +258,7 @@ struct GlimmerModel::Impl {
         if (st) (void)hipStreamSynchronize(st);
         if (kv_pool_d) (void)hipFree(kv_pool_d);
         if (h_emb_pinned) (void)hipHostFree(h_emb_pinned);
+        if (packed_d) (void)hipFree(packed_d);
         if (res_d) (void)hipFree(res_d);
         if (norm_d) (void)hipFree(norm_d);
         if (qkvg_d) (void)hipFree(qkvg_d);
@@ -284,12 +288,17 @@ struct GlimmerModel::Impl {
     }
 
     void forward_layers(const int* tokens, int M, int pos0,
-                        const int* capture_layers, int n_capture, float* capture_out) {
+                        const int* capture_layers, int n_capture, float* capture_out,
+                        const float* image_rows = nullptr, int n_rows = 0) {
         // Wait for any previous chunk's H2D copy from h_emb_pinned before overwriting it on CPU
         HIPCHECK(hipStreamSynchronize(st));
         // 1. Host-RAM token_embd lookup -> pinned -> GPU
         for (int t = 0; t < M; ++t) {
             const int id = tokens[t];
+            if (id < 0 && image_rows && id >= -n_rows) {
+                std::copy_n(image_rows + (size_t)(-1 - id) * H, H, h_emb_pinned + (size_t)t * H);
+                continue;
+            }
             if (id < 0 || id >= vocab) throw std::runtime_error("token id out of range");
             gguf_dequant_row(emb_host + (size_t)id * emb_row_bytes, emb_ggml_type, H, h_emb_pinned + (size_t)t * H);
         }
@@ -337,12 +346,12 @@ struct GlimmerModel::Impl {
                 }
             } else {
                 if (L.fused_qkvg) {
-                    glimmer::launch_gemm(L.qkvg, norm_d, H, qkvg_d, qkvg_dim, M, st);
+                    glimmer::launch_gemm(L.qkvg, norm_d, H, qkvg_d, qkvg_dim, M, st, packed_d);
                 } else {
-                    glimmer::launch_gemm(L.q,    norm_d, H, qkvg_d, qkvg_dim, M, st);
-                    glimmer::launch_gemm(L.k,    norm_d, H, qkvg_d + q_dim, qkvg_dim, M, st);
-                    glimmer::launch_gemm(L.v,    norm_d, H, qkvg_d + q_dim + kv_dim, qkvg_dim, M, st);
-                    glimmer::launch_gemm(L.gate, norm_d, H, qkvg_d + q_dim + 2 * kv_dim, qkvg_dim, M, st);
+                    glimmer::launch_gemm(L.q,    norm_d, H, qkvg_d, qkvg_dim, M, st, packed_d);
+                    glimmer::launch_gemm(L.k,    norm_d, H, qkvg_d + q_dim, qkvg_dim, M, st, packed_d);
+                    glimmer::launch_gemm(L.v,    norm_d, H, qkvg_d + q_dim + kv_dim, qkvg_dim, M, st, packed_d);
+                    glimmer::launch_gemm(L.gate, norm_d, H, qkvg_d + q_dim + 2 * kv_dim, qkvg_dim, M, st, packed_d);
                 }
             }
 
@@ -368,7 +377,7 @@ struct GlimmerModel::Impl {
 
             // O projection
             if (M == 1) gemv_f32(L.o, attn_out_d, o_out_d);
-            else        glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, M, st);
+            else        glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, M, st, packed_d);
 
             // Post-attention RMSNorm (eps = 1e-8) + residual add
             glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.attn_post_norm, H, post_norm_eps);
@@ -388,10 +397,10 @@ struct GlimmerModel::Impl {
                 }
             } else {
                 if (L.fused_gu) {
-                    glimmer::launch_gemm(L.gu, norm_d, H, ffn_gu_d, 2 * FF, M, st);
+                    glimmer::launch_gemm(L.gu, norm_d, H, ffn_gu_d, 2 * FF, M, st, packed_d);
                 } else {
-                    glimmer::launch_gemm(L.ffn_gate, norm_d, H, ffn_gu_d, 2 * FF, M, st);
-                    glimmer::launch_gemm(L.ffn_up,   norm_d, H, ffn_gu_d + FF, 2 * FF, M, st);
+                    glimmer::launch_gemm(L.ffn_gate, norm_d, H, ffn_gu_d, 2 * FF, M, st, packed_d);
+                    glimmer::launch_gemm(L.ffn_up,   norm_d, H, ffn_gu_d + FF, 2 * FF, M, st, packed_d);
                 }
             }
 
@@ -401,7 +410,7 @@ struct GlimmerModel::Impl {
 
             // FFN down
             if (M == 1) gemv_f32(L.ffn_down, ffn_mid_d, o_out_d);
-            else        glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, M, st);
+            else        glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, M, st, packed_d);
 
             // Post-FFN RMSNorm (eps = 1e-8) + residual add
             glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.ffn_post_norm, H, post_norm_eps);
@@ -527,7 +536,8 @@ int GlimmerModel::step(int token, int pos, float* logits_out) {
 
 int GlimmerModel::prefill(const int* tokens, int n, int pos0, float* last_logits_out,
                           const int* capture_layers, int n_capture,
-                          float* capture_out, int max_tail) {
+                          float* capture_out, int max_tail,
+                          const float* image_rows, int n_rows) {
     const int cap_start = (capture_layers && n_capture > 0 && capture_out && max_tail > 0)
                               ? std::max(0, n - max_tail) : n;
     int done = 0;
@@ -539,7 +549,7 @@ int GlimmerModel::prefill(const int* tokens, int n, int pos0, float* last_logits
                              ? (capture_out + (size_t)(done - cap_start) * n_capture * impl_->H)
                              : nullptr;
         impl_->forward_layers(tokens + done, c, pos0 + done,
-                              cap_ptr ? capture_layers : nullptr, cap_ptr ? n_capture : 0, cap_ptr);
+                              cap_ptr ? capture_layers : nullptr, cap_ptr ? n_capture : 0, cap_ptr, image_rows, n_rows);
         done += c;
     }
     const int last_len = (done > 0) ? ((n - cap_start > 0 && cap_start > 0)

@@ -38,7 +38,9 @@ public:
     // (device pointer laid out as [n_captured, n_capture * H]).
     int prefill(const int* tokens, int n, int pos0, float* last_logits_out = nullptr,
                 const int* capture_layers = nullptr, int n_capture = 0,
-                float* capture_out = nullptr, int max_tail = 0);
+                float* capture_out = nullptr, int max_tail = 0,
+                // Negative token -1-i selects projected image row i.
+                const float* image_rows = nullptr, int n_rows = 0);
 
     // Batched step (e.g. DFlash-2 verify of M tokens). Returns argmax per token in argmax_out[M].
     // capture_out (device pointer) is laid out as [M, n_capture * H].

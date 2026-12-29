@@ -1,0 +1,9 @@
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 889efe10..c9a8b233 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -149,3 +149,4 @@ struct mtmd_model_loader {
+             }
+
++            if (proj_type == "muse-glimmer-1.5") proj_type = "muse-glimmer";
+             model.proj_type = projector_type_from_string(proj_type);

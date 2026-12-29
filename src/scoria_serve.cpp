@@ -12,6 +12,7 @@
 // recurrent + QSA/MTP KV snapshots for harness prefixes and multi-session/branching prompts.
 // usage: scoria-serve PACK [--ctx N] [--kv 8|16] [--mtp K] [--draft-vocab FILE] [--cache-mb N] [--cache-ttl SEC]
 //   --mtp K: speculative decoding with up to K MTP drafts per step (adaptive)
+#include <fstream>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -639,7 +640,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
 
     const int V = gm.vocab_size();
     std::vector<float> logits(V);
-    std::vector<int> v_ids(df ? df->block_size() * 64 : 0);
+    std::vector<int> v_ids((df ? df->block_size() : 1) * 64);
     std::vector<float> v_logits;
     if (df) v_logits.resize((size_t)df->block_size() * V);
 
@@ -664,6 +665,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
     int rewind_floor = 0;
     const char* depth_env = std::getenv("SCORIA_GLIMMER_VERIFY");
     const int fixed_depth = depth_env ? std::atoi(depth_env) : 0;
+    std::string pending_image, live_image_key;
     std::vector<int> live_tokens;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -674,7 +676,13 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
             fflush(stdout);
             continue;
         }
+        if (line[0] == 'V') {
+            pending_image = line.substr(1);
+            continue;
+        }
         if (line[0] != 'G') continue;
+        std::string image_request;
+        image_request.swap(pending_image);
         try {
             std::istringstream ss(line.substr(1));
             int max_new = 0, top_k = 0, n_stop = 0, n_prompt = 0;
@@ -691,7 +699,27 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 fflush(stdout);
                 continue;
             }
+            std::string image_key;
+            std::vector<float> rows;
+            int n_rows = 0;
+            for (int id : prompt) {
+                if (id < 0 && id != -(++n_rows)) throw std::runtime_error("invalid image row index");
+            }
+            if (n_rows || !image_request.empty()) {
+                std::string path;
+                std::istringstream meta(image_request);
+                if (!n_rows || !(meta >> path >> image_key)) throw std::runtime_error("missing image data");
+                std::ifstream in(path, std::ios::binary | std::ios::ate);
+                const size_t count = (size_t)n_rows * gm.hidden_size();
+                if (!in || in.tellg() != (std::streamoff)(count * sizeof(float)))
+                    throw std::runtime_error("invalid image embedding size");
+                rows.resize(count);
+                in.seekg(0);
+                if (!in.read(reinterpret_cast<char*>(rows.data()), count * sizeof(float)))
+                    throw std::runtime_error("cannot read image embeddings");
+            }
             std::mt19937_64 rng(seed);
+            const bool compact = temp > 0 && top_k > 0 && top_k <= 64 && V <= 262144;
             auto sample_row = [&](const float* lg, const int* ids = nullptr) -> int {
                 const int tk = (top_k > 0 && top_k < V) ? top_k : std::min(V, 256);
                 std::vector<std::pair<float, int>> cand(ids ? tk : V);
@@ -734,7 +762,8 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
             // Replay at least the last prompt token to obtain fresh logits.
             int reused = 0;
             while (reused < n_prompt - 1 && reused < (int)live_tokens.size() &&
-                   live_tokens[reused] == prompt[reused]) ++reused;
+                   live_tokens[reused] == prompt[reused] &&
+                   (prompt[reused] >= 0 || live_image_key == image_key)) ++reused;
             if (reused < rewind_floor) reused = 0;
             if (!reused) rewind_floor = 0;
 
@@ -746,7 +775,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 const int max_tail = std::min(to_pf, df->capture_buf_cap());
                 int argmax0 = gm.prefill(prompt.data() + reused, to_pf, reused,
                                          temp > 0.f ? logits.data() : nullptr,
-                                         tl.data(), (int)tl.size(), df->capture_buf(), max_tail);
+                                         tl.data(), (int)tl.size(), df->capture_buf(), max_tail, rows.data(), n_rows);
                 df->inject(max_tail, n_prompt - max_tail);
                 // Only the captured tail was injected into the drafter.
                 if (max_tail < to_pf)
@@ -754,9 +783,11 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 first = (temp > 0.f) ? sample_row(logits.data()) : argmax0;
             } else {
                 int argmax0 = gm.prefill(prompt.data() + reused, to_pf, reused,
-                                         temp > 0.f ? logits.data() : nullptr);
+                                         temp > 0.f ? logits.data() : nullptr,
+                                         nullptr, 0, nullptr, 0, rows.data(), n_rows);
                 first = (temp > 0.f) ? sample_row(logits.data()) : argmax0;
             }
+            live_image_key = image_key;
             live_tokens = prompt;
             printf("R %d %d %.1f\n", reused, to_pf, ms_since(t0));
             fflush(stdout);
@@ -795,7 +826,6 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                     // change width after several rounds of evidence.
                     int adaptive = 8, plain_left = 0, samples = 0;
                     double kept = 2.0, spec_ms = 0, plain_ms = 0;
-                    const bool compact = temp > 0 && top_k > 0 && top_k <= 64 && V <= 262144;
                     auto sample_verified = [&](int row) {
                         return compact ? sample_row(v_logits.data() + row * 64, v_ids.data() + row * 64)
                                        : sample_row(v_logits.data() + (size_t)row * V);
@@ -874,11 +904,15 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 } else {
                     int next = first;
                     while (!stopped && !cancelled && n_gen < max_new && pos < max_ctx - 1) {
-                        int argmax_t = gm.step(next, pos, temp > 0.f ? logits.data() : nullptr);
+                        int argmax_t = -1;
+                        if (compact)
+                            gm.step_batch(&next, 1, pos, logits.data(), nullptr, nullptr, 0, nullptr, v_ids.data());
+                        else
+                            argmax_t = gm.step(next, pos, temp > 0.f ? logits.data() : nullptr);
                         live_tokens.push_back(next);
                         ++pos;
                         ++rounds;
-                        int tok = (temp > 0.f) ? sample_row(logits.data()) : argmax_t;
+                        int tok = (temp > 0.f) ? sample_row(logits.data(), compact ? v_ids.data() : nullptr) : argmax_t;
                         ++n_gen;
                         if (is_stop(tok)) stopped = true;
                         if (!emit(&tok, 1)) break;

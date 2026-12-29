@@ -69,8 +69,9 @@ def build_parser():
                     help="start HTTP server immediately without loading weights until the first request or POST /load")
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
                     help="enable vision encoder (CPU by default; pass --vision-device cuda for an auxiliary CUDA GPU)")
-    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda"],
-                    help="vision encoder device: cpu (recommended for single-GPU RX 7900 XTX) or cuda (auxiliary NVIDIA GPU)")
+    ap.add_argument("--mmproj", help="Glimmer vision projector GGUF (default: single sibling mmproj-Muse-Glimmer*.gguf)")
+    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda", "5060m"],
+                    help="vision encoder device: cpu (recommended for single-GPU RX 7900 XTX) or cuda (Qwen), 5060m (Glimmer via ggml)")
     ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
                     help="CUDA vision encoder precision (when --vision-device cuda)")
     ap.add_argument("--vision-lib", default="",
@@ -464,6 +465,8 @@ def extract_content_and_images(content, images_out):
             u = c.get("image_url")
             if isinstance(u, dict):
                 u = u.get("url", "")
+            if MODEL_ARCH == "muse-glimmer" and (not u or VISION is None):
+                raise ValueError("Glimmer requires an image URL and an enabled --mmproj")
             if u and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
                 images_out.append(u)
                 out_parts.append({"type": "image"})
@@ -951,11 +954,26 @@ def init(argv=None):
         THINK_O = THINK_C = TOOL_O = -1
         if A.model_id in ("qwen4-35b-a3b", "scoria-qwen4-35b-a3b"):
             A.model_id = "muse-glimmer-1.5-30b"
-        ENGINE = Engine()
         VISION = None
         VISION_LIB = ""
         VISION_SWAP = 0
+        if A.vision:
+            from pathlib import Path
+            matches = list(Path(A.pack).parent.glob("mmproj-Muse-Glimmer*.gguf"))
+            if not A.mmproj and len(matches) > 1:
+                raise ValueError("multiple Glimmer projectors found, select one with --mmproj")
+            projector = A.mmproj or (matches[0] if matches else None)
+            if projector:
+                if A.vision_device == "cuda":
+                    raise ValueError("use --vision-device 5060m for Glimmer GPU offload")
+                from glimmer_vision import GlimmerVision
+                lib = A.vision_lib or Path(A.engine_bin).with_name("libscoria_glimmer_vision.so")
+                VISION = GlimmerVision(lib, A.pack, projector, A.vision_device, TOK)
+                print(f"Glimmer vision enabled on {A.vision_device} ({projector})", flush=True)
+        ENGINE = Engine()
         return
+    if A.vision_device == "5060m" or A.mmproj:
+        raise ValueError("--mmproj and --vision-device 5060m require Glimmer")
     from transformers import AutoTokenizer
     allow_optional_tokenizer_imports()
     TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
@@ -1080,7 +1098,12 @@ class H(BaseHTTPRequestHandler):
                                                  return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
                 if prompt and isinstance(prompt[0], list):
                     prompt = prompt[0]
-                if images and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
+                if images and MODEL_ARCH == "muse-glimmer":
+                    tv0 = time.time()
+                    prompt, vision_arg = VISION.prepare(prompt, (load_pil_image(u) for u in images), ENGINE.ctx)
+                    shm_path = vision_arg[0]
+                    vision_ms = (time.time() - tv0) * 1000.0
+                elif images and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
                     ENGINE.set_phase("vision", {"images": len(images)})
                     tv0 = time.time()
                     try:

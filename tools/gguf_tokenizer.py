@@ -7,7 +7,7 @@ a separate Hugging Face checkpoint directory.
 import json
 import struct
 from jinja2.sandbox import ImmutableSandboxedEnvironment
-from tokenizers import Tokenizer, models, pre_tokenizers, decoders
+from tokenizers import Regex, Tokenizer, models, pre_tokenizers, decoders
 
 
 def peek_gguf_arch(path: str) -> str:
@@ -67,11 +67,20 @@ def _read_val(f, vt):
     raise ValueError(f"unknown GGUF type {vt}")
 
 
+# Inkling2 uses the GPT-4o split pattern before byte encoding.
+_INKLING2_SPLIT = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
 class GgufTokenizer:
     def __init__(self, gguf_path: str):
         want = {
             "general.architecture",
             "general.name",
+            "tokenizer.ggml.pre",
             "tokenizer.ggml.tokens",
             "tokenizer.ggml.merges",
             "tokenizer.ggml.token_type",
@@ -116,8 +125,15 @@ class GgufTokenizer:
         vocab = {tok: idx for idx, tok in enumerate(tokens)}
         merges = [tuple(m.split(" ", 1)) for m in merges_raw]
 
-        tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_fallback=False))
-        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+        inkling = meta.get("tokenizer.ggml.pre") == "inkling2"
+        tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_fallback=False, ignore_merges=inkling))
+        byte_level = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=not inkling)
+        if inkling:
+            tok.pre_tokenizer = pre_tokenizers.Sequence([
+                pre_tokenizers.Split(Regex(_INKLING2_SPLIT), behavior="isolated"), byte_level,
+            ])
+        else:
+            tok.pre_tokenizer = byte_level
         tok.decoder = decoders.ByteLevel()
 
         # Register control/special tokens so `<|start|>`, `<|message|>`, `<|eot|>`, `<|eom|>` tokenize atomically
