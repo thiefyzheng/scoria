@@ -63,6 +63,7 @@ python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
 > **One-liner setup (Linux + ROCm, zero `sudo`):** `curl -fsSL https://scoria.wzh.ng/install.sh | bash` ([inspect script](site/install.sh))
 > — or run `python3 tools/serve.py --setup` (`--dry-run` to preview) to scan your RAM/VRAM and pull the matching `.scoria` pack from Hugging Face.
 > Using an AI coding agent (Claude Code, Pi, Codex, Cursor)? Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+> Adding a model architecture? Follow the [model integration playbook](docs/ADDING-A-MODEL.md).
 
 ```bash
 # Download the optional tuned iq5 pack + tokenizer files from Hugging Face

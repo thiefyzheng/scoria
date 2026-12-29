@@ -1,0 +1,605 @@
+#include "glimmer_model.h"
+#include "gguf_loader.h"
+#include "kernels/gemv.h"
+#include "kernels/gemv_m.h"
+#include "kernels/glimmer.h"
+#include "kernels/sample.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+#include "nlohmann/json.hpp"
+
+namespace scoria {
+
+#define HIPCHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) \
+    throw std::runtime_error(std::string(#x) + ": " + hipGetErrorString(e_)); } while (0)
+
+void glimmer_top64(float* logits, int rows, int vocab, float* scratch, int ff,
+                   float* values, int* ids, hipStream_t stream) {
+    using namespace sample;
+    if (vocab > TK_PARTS * TK_SORT || vocab < 2 * TK || ff < TK_SORT || !values)
+        throw std::runtime_error("invalid Glimmer top-64 dimensions");
+    int* partial_ids = reinterpret_cast<int*>(scratch + (size_t)rows * TK_SORT);
+    int* final_ids = reinterpret_cast<int*>(logits + (size_t)rows * TK);
+    topk_part<<<dim3(TK_PARTS, rows), 1024, 0, stream>>>(logits, vocab, vocab, scratch, partial_ids);
+    topk_merge<<<rows, 1024, 0, stream>>>(scratch, partial_ids, logits, final_ids);
+    HIPCHECK(hipMemcpyAsync(values, logits, rows * TK * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIPCHECK(hipMemcpyAsync(ids, final_ids, rows * TK * sizeof(int), hipMemcpyDeviceToHost, stream));
+}
+
+namespace {
+
+glimmer::Mat make_mat(const Pack& pk, const std::string& name) {
+    const Tensor& t = pk.t(name);
+    glimmer::Mat m;
+    m.N = (int)t.shape[0];
+    m.K = (int)t.shape[1];
+    m.c = static_cast<const uint8_t*>(t.part("codes").dev);
+    if (t.enc == "q4k") {
+        m.fmt = glimmer::MF_Q4K;
+        m.hd = static_cast<const uint8_t*>(t.part("hdr").dev);
+    } else if (t.enc == "q5k") {
+        m.fmt = glimmer::MF_Q5K;
+        m.hd = static_cast<const uint8_t*>(t.part("hdr").dev);
+        m.hb = static_cast<const uint8_t*>(t.part("hbits").dev);
+    } else if (t.enc == "q6k") {
+        m.fmt = glimmer::MF_Q6K;
+        m.hd = static_cast<const uint8_t*>(t.part("hdr").dev);
+        m.hb = static_cast<const uint8_t*>(t.part("hbits").dev);
+        m.d  = static_cast<const __half*>(t.part("d").dev);
+    } else if (t.enc == "i8g64") {
+        m.fmt = glimmer::MF_I8G64;
+        m.d  = static_cast<const __half*>(t.part("scales").dev);
+    } else {
+        throw std::runtime_error("GlimmerModel: unsupported matrix enc " + t.enc + " for " + name);
+    }
+    return m;
+}
+
+glimmer::Mat make_fused_mat(const Pack& pk, const std::vector<std::string>& names) {
+    glimmer::Mat m = make_mat(pk, names[0]);
+    for (size_t i = 1; i < names.size(); ++i) {
+        const Tensor& t = pk.t(names[i]);
+        m.N += (int)t.shape[0];
+    }
+    return m;
+}
+
+}  // namespace
+
+struct GlimmerModel::Impl {
+    Pack pack;
+    GlimmerOptions opt;
+    hipStream_t st = nullptr;
+    hipEvent_t emb_uploaded = nullptr;
+    bool upload_pending = false;
+
+    int n_layers = 52, H = 6656, FF = 19968, n_head = 32, n_kv = 2, hd = 128;
+    int swa = 2048, vocab = 202048, emb_ggml_type = 12;
+    float rope_theta = 500000.f, rms_eps = 1e-5f, post_norm_eps = 1e-8f;
+    float logit_scale = 1.f, softcap = 20.f;
+    std::vector<bool> is_swa;
+
+    const uint8_t* emb_host = nullptr;
+    size_t emb_row_bytes = 0;
+
+    struct Layer {
+        const float* attn_norm = nullptr;
+        const float* attn_post_norm = nullptr;
+        const float* q_norm = nullptr;
+        const float* k_norm = nullptr;
+        const float* ffn_norm = nullptr;
+        const float* ffn_post_norm = nullptr;
+
+        bool fused_qkvg = false;
+        glimmer::Mat qkvg;
+        glimmer::Mat q, k, v, gate;
+        glimmer::Mat o;
+
+        bool fused_gu = false;
+        glimmer::Mat gu;
+        glimmer::Mat ffn_gate, ffn_up;
+        glimmer::Mat ffn_down;
+
+        __half* k_cache = nullptr;
+        __half* v_cache = nullptr;
+        int kv_slots = 0;
+        size_t slot_kv_stride = 0;
+    };
+    std::vector<Layer> layers;
+    const float* output_norm = nullptr;
+    glimmer::Mat lm_head;
+
+    // Device scratch buffers (sized for max_batch = max(opt.prefill_chunk, 16))
+    int max_M = 256;
+    _Float16* packed_d = nullptr;
+    float* h_emb_pinned = nullptr;
+    float* res_d = nullptr;        // [max_M, H]
+    float* norm_d = nullptr;       // [max_M, H]
+    float* qkvg_d = nullptr;       // [max_M, 2*n_head*hd + 2*n_kv*hd]
+    float* q_rot_d = nullptr;      // [max_M, n_head*hd]
+    float* attn_out_d = nullptr;   // [max_M, n_head*hd]
+    float* o_out_d = nullptr;      // [max_M, H]
+    float* ffn_gu_d = nullptr;     // [max_M, 2*FF]
+    float* ffn_mid_d = nullptr;    // [max_M, FF]
+    float* logits_d = nullptr;     // [16, vocab] (1 for decode/prefill, up to 16 for verify)
+    glimmer::h2_t* xh_d = nullptr; // [max(H, FF)/2]
+    float* xs_d = nullptr;         // [max(H, FF)/32]
+    float* part_m_d = nullptr;     // [n_head * 32]
+    float* part_l_d = nullptr;     // [n_head * 32]
+    float* part_o_d = nullptr;     // [n_head * 32 * hd]
+    int* argmax_d = nullptr;       // [max_M]
+    int* slot_ids_d = nullptr;     // [max_M]
+    int* positions_d = nullptr;    // [max_M]
+    __half* kv_pool_d = nullptr;
+
+    Impl(const std::string& path, const GlimmerOptions& o) : pack(path), opt(o) {
+        HIPCHECK(hipStreamCreate(&st));
+        HIPCHECK(hipEventCreateWithFlags(&emb_uploaded, hipEventDisableTiming));
+        auto cfg = nlohmann::json::parse(pack.config_json());
+        auto tc = cfg.at("text_config");
+        n_layers      = tc.at("num_hidden_layers").get<int>();
+        H             = tc.at("hidden_size").get<int>();
+        FF            = tc.at("intermediate_size").get<int>();
+        n_head        = tc.at("num_attention_heads").get<int>();
+        n_kv          = tc.at("num_key_value_heads").get<int>();
+        hd            = tc.at("head_dim").get<int>();
+        swa           = tc.at("sliding_window").get<int>();
+        vocab         = tc.at("vocab_size").get<int>();
+        rope_theta    = (float)tc.at("rope_theta").get<double>();
+        rms_eps       = (float)tc.at("rms_norm_eps").get<double>();
+        logit_scale   = (float)tc.at("logit_scale").get<double>();
+        softcap       = (float)tc.at("final_logit_softcapping").get<double>();
+        emb_ggml_type = tc.at("emb_ggml_type").get<int>();
+        is_swa        = tc.at("swa_pattern").get<std::vector<bool>>();
+
+        // Build fuse groups for layers where Q/K/V/gate or ffn_gate/ffn_up share the same enc
+        std::vector<std::vector<std::string>> fuse;
+        layers.resize(n_layers);
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string P = "layers." + std::to_string(l) + ".";
+            const std::string e_q = pack.t(P + "q_proj").enc;
+            if (e_q == pack.t(P + "k_proj").enc && e_q == pack.t(P + "v_proj").enc && e_q == pack.t(P + "gate_proj").enc) {
+                layers[l].fused_qkvg = true;
+                fuse.push_back({P + "q_proj", P + "k_proj", P + "v_proj", P + "gate_proj"});
+            }
+            if (pack.t(P + "ffn_gate").enc == pack.t(P + "ffn_up").enc) {
+                layers[l].fused_gu = true;
+                fuse.push_back({P + "ffn_gate", P + "ffn_up"});
+            }
+        }
+
+        upload_s = pack.upload(nullptr, fuse);
+        size_t dropped = pack.pageout_gpu_files();
+        fprintf(stderr, "Glimmer 1.5: %d layers (H=%d, FF=%d, %dQ/%dKV, SWA=%d), token_embd on host RAM (paged out %.1f GiB)\n",
+                n_layers, H, FF, n_head, n_kv, swa, dropped / 1073741824.0);
+
+        emb_host = pack.t("embed_tokens.weight").part("data").host;
+        emb_row_bytes = gguf_row_bytes(emb_ggml_type, H);
+
+        // The entire batch writes KV before the first query reads its window.
+        max_M = std::max({opt.prefill_chunk, opt.max_slots, 16});
+        const int capacity = swa + max_M + (opt.max_slots == 1 ? glimmer::rewind_guard : 0);
+        // Bind layer pointers
+        size_t total_kv_elems = 0;
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string P = "layers." + std::to_string(l) + ".";
+            auto& L = layers[l];
+            L.attn_norm      = static_cast<const float*>(pack.t(P + "attn_norm").part("data").dev);
+            L.attn_post_norm = static_cast<const float*>(pack.t(P + "attn_post_norm").part("data").dev);
+            L.q_norm         = static_cast<const float*>(pack.t(P + "q_norm").part("data").dev);
+            L.k_norm         = static_cast<const float*>(pack.t(P + "k_norm").part("data").dev);
+            L.ffn_norm       = static_cast<const float*>(pack.t(P + "ffn_norm").part("data").dev);
+            L.ffn_post_norm  = static_cast<const float*>(pack.t(P + "ffn_post_norm").part("data").dev);
+            if (L.fused_qkvg) {
+                L.qkvg = make_fused_mat(pack, {P + "q_proj", P + "k_proj", P + "v_proj", P + "gate_proj"});
+            } else {
+                L.q    = make_mat(pack, P + "q_proj");
+                L.k    = make_mat(pack, P + "k_proj");
+                L.v    = make_mat(pack, P + "v_proj");
+                L.gate = make_mat(pack, P + "gate_proj");
+            }
+            L.o = make_mat(pack, P + "o_proj");
+            if (L.fused_gu) {
+                L.gu = make_fused_mat(pack, {P + "ffn_gate", P + "ffn_up"});
+            } else {
+                L.ffn_gate = make_mat(pack, P + "ffn_gate");
+                L.ffn_up   = make_mat(pack, P + "ffn_up");
+            }
+            L.ffn_down = make_mat(pack, P + "ffn_down");
+            L.kv_slots = is_swa[l] ? capacity : opt.max_ctx;
+            L.slot_kv_stride = (size_t)L.kv_slots * n_kv * hd;
+            total_kv_elems += (size_t)opt.max_slots * L.slot_kv_stride * 2;
+        }
+        output_norm = static_cast<const float*>(pack.t("output_norm").part("data").dev);
+        lm_head     = make_mat(pack, "lm_head");
+
+        // Allocate unified KV pool (FP16, sized for opt.max_slots concurrent agents)
+        HIPCHECK(hipMalloc(&kv_pool_d, total_kv_elems * sizeof(__half)));
+        HIPCHECK(hipMemset(kv_pool_d, 0, total_kv_elems * sizeof(__half)));
+        __half* p = kv_pool_d;
+        for (int l = 0; l < n_layers; ++l) {
+            const size_t one = (size_t)opt.max_slots * layers[l].slot_kv_stride;
+            layers[l].k_cache = p; p += one;
+            layers[l].v_cache = p; p += one;
+        }
+
+        // Scratch buffers
+        const int q_dim = n_head * hd;
+        const int kv_dim = n_kv * hd;
+        const int qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        HIPCHECK(hipHostMalloc(&h_emb_pinned, (size_t)max_M * H * sizeof(float)));
+        HIPCHECK(hipMalloc(&res_d,      (size_t)max_M * H * sizeof(float)));
+        HIPCHECK(hipMalloc(&norm_d,     (size_t)max_M * H * sizeof(float)));
+        HIPCHECK(hipMalloc(&qkvg_d,     (size_t)max_M * qkvg_dim * sizeof(float)));
+        HIPCHECK(hipMalloc(&q_rot_d,    (size_t)max_M * q_dim * sizeof(float)));
+        HIPCHECK(hipMalloc(&attn_out_d, (size_t)max_M * q_dim * sizeof(float)));
+        HIPCHECK(hipMalloc(&o_out_d,    (size_t)max_M * H * sizeof(float)));
+        HIPCHECK(hipMalloc(&ffn_gu_d,   (size_t)max_M * 2 * FF * sizeof(float)));
+        HIPCHECK(hipMalloc(&ffn_mid_d,  (size_t)max_M * FF * sizeof(float)));
+        const int max_logits_M = std::max(opt.max_slots, 16);
+        HIPCHECK(hipMalloc(&logits_d,   (size_t)max_logits_M * vocab * sizeof(float)));
+        const int maxK = std::max(H, FF);
+        if (max_M >= 64)
+            HIPCHECK(hipMalloc(&packed_d, (size_t)max_M * std::max(maxK, q_dim) * sizeof(_Float16)));
+        HIPCHECK(hipMalloc(&xh_d,       (size_t)(maxK / 2) * sizeof(glimmer::h2_t)));
+        HIPCHECK(hipMalloc(&xs_d,       (size_t)(maxK / 32) * sizeof(float)));
+        HIPCHECK(hipMalloc(&part_m_d,   (size_t)n_head * 32 * sizeof(float)));
+        HIPCHECK(hipMalloc(&part_l_d,   (size_t)n_head * 32 * sizeof(float)));
+        HIPCHECK(hipMalloc(&part_o_d,   (size_t)n_head * 32 * hd * sizeof(float)));
+        HIPCHECK(hipMalloc(&argmax_d,   (size_t)max_logits_M * sizeof(int)));
+        HIPCHECK(hipMalloc(&slot_ids_d, (size_t)max_M * sizeof(int)));
+        HIPCHECK(hipMalloc(&positions_d,(size_t)max_M * sizeof(int)));
+    }
+
+    ~Impl() {
+        if (st) (void)hipStreamSynchronize(st);
+        if (kv_pool_d) (void)hipFree(kv_pool_d);
+        if (h_emb_pinned) (void)hipHostFree(h_emb_pinned);
+        if (packed_d) (void)hipFree(packed_d);
+        if (res_d) (void)hipFree(res_d);
+        if (norm_d) (void)hipFree(norm_d);
+        if (qkvg_d) (void)hipFree(qkvg_d);
+        if (q_rot_d) (void)hipFree(q_rot_d);
+        if (attn_out_d) (void)hipFree(attn_out_d);
+        if (o_out_d) (void)hipFree(o_out_d);
+        if (ffn_gu_d) (void)hipFree(ffn_gu_d);
+        if (ffn_mid_d) (void)hipFree(ffn_mid_d);
+        if (logits_d) (void)hipFree(logits_d);
+        if (xh_d) (void)hipFree(xh_d);
+        if (xs_d) (void)hipFree(xs_d);
+        if (part_m_d) (void)hipFree(part_m_d);
+        if (part_l_d) (void)hipFree(part_l_d);
+        if (part_o_d) (void)hipFree(part_o_d);
+        if (argmax_d) (void)hipFree(argmax_d);
+        if (slot_ids_d) (void)hipFree(slot_ids_d);
+        if (positions_d) (void)hipFree(positions_d);
+        if (emb_uploaded) (void)hipEventDestroy(emb_uploaded);
+        if (st) (void)hipStreamDestroy(st);
+    }
+
+    double upload_s = 0.0;
+
+    void gemv_f32(const glimmer::Mat& m, const float* x, float* y) {
+        const int ng = m.K >> 5;
+        glimmer::prep_x_h2<<<(ng + 7) / 8, 256, 0, st>>>(x, xh_d, xs_d, m.K);
+        glimmer::launch_gemv(m, xh_d, xs_d, y, st);
+    }
+
+    void forward_layers(const int* tokens, int M, int pos0,
+                        const int* capture_layers, int n_capture, float* capture_out,
+                        const float* image_rows = nullptr, int n_rows = 0, bool more_chunks = false) {
+        // Only intermediate prefill chunks return before compute_head drains
+        // the stream. Prepare the next chunk while the previous layers run.
+        if (upload_pending) {
+            HIPCHECK(hipEventSynchronize(emb_uploaded));
+            upload_pending = false;
+        }
+        // 1. Host-RAM token_embd lookup -> pinned -> GPU
+        for (int t = 0; t < M; ++t) {
+            const int id = tokens[t];
+            if (id < 0 && image_rows && id >= -n_rows) {
+                std::copy_n(image_rows + (size_t)(-1 - id) * H, H, h_emb_pinned + (size_t)t * H);
+                continue;
+            }
+            if (id < 0 || id >= vocab) throw std::runtime_error("token id out of range");
+            gguf_dequant_row(emb_host + (size_t)id * emb_row_bytes, emb_ggml_type, H, h_emb_pinned + (size_t)t * H);
+        }
+        HIPCHECK(hipMemcpyAsync(res_d, h_emb_pinned, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, st));
+
+        if (more_chunks) {
+            HIPCHECK(hipEventRecord(emb_uploaded, st));
+            upload_pending = true;
+        }
+
+        // 2. Unweighted embedding RMSNorm (muse-glimmer.cpp:66)
+        glimmer::rms_norm_f32<<<M, 256, 0, st>>>(res_d, res_d, nullptr, H, rms_eps);
+
+        const int q_dim = n_head * hd;
+        const int kv_dim = n_kv * hd;
+        const int qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        const float kq_scale = 1.f / std::sqrt((float)hd);
+
+        // 3. 52 transformer layers
+        for (int l = 0; l < n_layers; ++l) {
+            // Optional capture of layer input residual (res->t_layer_inp[il] for DFlash-2)
+            // Laid out token-major as [M, n_capture * H] for direct fc @ capture_out!
+            if (capture_layers && n_capture > 0 && capture_out) {
+                for (int ci = 0; ci < n_capture; ++ci) {
+                    if (capture_layers[ci] == l) {
+                        HIPCHECK(hipMemcpy2DAsync(
+                            capture_out + (size_t)ci * H, (size_t)n_capture * H * sizeof(float),
+                            res_d,                        (size_t)H * sizeof(float),
+                            (size_t)H * sizeof(float),    (size_t)M,
+                            hipMemcpyDeviceToDevice, st));
+                    }
+                }
+            }
+
+            const auto& L = layers[l];
+            // Pre-attention RMSNorm
+            glimmer::rms_norm_f32<<<M, 256, 0, st>>>(norm_d, res_d, L.attn_norm, H, rms_eps);
+
+            // Q, K, V, gate projections
+            if (M == 1) {
+                if (L.fused_qkvg) {
+                    gemv_f32(L.qkvg, norm_d, qkvg_d);
+                } else {
+                    const int ng = H >> 5;
+                    glimmer::prep_x_h2<<<(ng + 7) / 8, 256, 0, st>>>(norm_d, xh_d, xs_d, H);
+                    glimmer::launch_gemv(L.q,    xh_d, xs_d, qkvg_d, st);
+                    glimmer::launch_gemv(L.k,    xh_d, xs_d, qkvg_d + q_dim, st);
+                    glimmer::launch_gemv(L.v,    xh_d, xs_d, qkvg_d + q_dim + kv_dim, st);
+                    glimmer::launch_gemv(L.gate, xh_d, xs_d, qkvg_d + q_dim + 2 * kv_dim, st);
+                }
+            } else {
+                if (L.fused_qkvg) {
+                    glimmer::launch_gemm(L.qkvg, norm_d, H, qkvg_d, qkvg_dim, M, st, packed_d);
+                } else {
+                    glimmer::launch_gemm(L.q,    norm_d, H, qkvg_d, qkvg_dim, M, st, packed_d);
+                    glimmer::launch_gemm(L.k,    norm_d, H, qkvg_d + q_dim, qkvg_dim, M, st, packed_d);
+                    glimmer::launch_gemm(L.v,    norm_d, H, qkvg_d + q_dim + kv_dim, qkvg_dim, M, st, packed_d);
+                    glimmer::launch_gemm(L.gate, norm_d, H, qkvg_d + q_dim + 2 * kv_dim, qkvg_dim, M, st, packed_d);
+                }
+            }
+
+            // QK-Norm + NORM RoPE + KV Cache write
+            glimmer::qk_norm_rope_kv<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
+                qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
+                L.k_cache, L.v_cache, n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
+
+            // GQA Attention + Fused Output Gate (sigmoid(gate) * attn_out)
+            const int kv_len = is_swa[l] ? std::min(pos0 + 1, swa) : (pos0 + 1);
+            // Keep rows * splits within the existing 32 partials per head.
+            // Short windows already have enough parallelism at full draft width.
+            if ((M == 1 && kv_len > 1024) || (M > 1 && M <= 16 && kv_len >= 8192 && !is_swa[l])) {
+                const int n_splits = std::min(32 / M, std::max(2, (kv_len + 255) / 256));
+                glimmer::gqa_decode_splitk<<<dim3(n_head, n_splits, M), hd, 0, st>>>(
+                    q_rot_d, L.k_cache, L.v_cache, part_m_d, part_l_d, part_o_d,
+                    n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale, n_splits);
+                glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
+                    part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
+            } else {
+                glimmer::gqa_attn_gated<<<dim3(n_head, M), hd, 0, st>>>(
+                    q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
+                    n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale);
+            }
+
+            // O projection
+            if (M == 1) gemv_f32(L.o, attn_out_d, o_out_d);
+            else        glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, M, st, packed_d);
+
+            // Post-attention RMSNorm (eps = 1e-8) + residual add
+            glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.attn_post_norm, H, post_norm_eps);
+
+            // Pre-FFN RMSNorm
+            glimmer::rms_norm_f32<<<M, 256, 0, st>>>(norm_d, res_d, L.ffn_norm, H, rms_eps);
+
+            // FFN gate + up
+            if (M == 1) {
+                if (L.fused_gu) {
+                    gemv_f32(L.gu, norm_d, ffn_gu_d);
+                } else {
+                    const int ng = H >> 5;
+                    glimmer::prep_x_h2<<<(ng + 7) / 8, 256, 0, st>>>(norm_d, xh_d, xs_d, H);
+                    glimmer::launch_gemv(L.ffn_gate, xh_d, xs_d, ffn_gu_d, st);
+                    glimmer::launch_gemv(L.ffn_up,   xh_d, xs_d, ffn_gu_d + FF, st);
+                }
+            } else {
+                if (L.fused_gu) {
+                    glimmer::launch_gemm(L.gu, norm_d, H, ffn_gu_d, 2 * FF, M, st, packed_d);
+                } else {
+                    glimmer::launch_gemm(L.ffn_gate, norm_d, H, ffn_gu_d, 2 * FF, M, st, packed_d);
+                    glimmer::launch_gemm(L.ffn_up,   norm_d, H, ffn_gu_d + FF, 2 * FF, M, st, packed_d);
+                }
+            }
+
+            // SwiGLU
+            const int total_ff = M * FF;
+            glimmer::swiglu_fused<<<(total_ff + 255) / 256, 256, 0, st>>>(ffn_mid_d, ffn_gu_d, M, FF);
+
+            // FFN down
+            if (M == 1) gemv_f32(L.ffn_down, ffn_mid_d, o_out_d);
+            else        glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, M, st, packed_d);
+
+            // Post-FFN RMSNorm (eps = 1e-8) + residual add
+            glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.ffn_post_norm, H, post_norm_eps);
+        }
+    }
+
+    void forward_layers_slots(const int* slot_ids, const int* tokens, const int* positions, int M) {
+        for (int t = 0; t < M; ++t) {
+            const int id = tokens[t];
+            if (id < 0 || id >= vocab) throw std::runtime_error("token id out of range");
+            gguf_dequant_row(emb_host + (size_t)id * emb_row_bytes, emb_ggml_type, H, h_emb_pinned + (size_t)t * H);
+        }
+        HIPCHECK(hipMemcpyAsync(res_d,       h_emb_pinned, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, st));
+        HIPCHECK(hipMemcpyAsync(slot_ids_d,  slot_ids,     (size_t)M * sizeof(int),       hipMemcpyHostToDevice, st));
+        HIPCHECK(hipMemcpyAsync(positions_d, positions,    (size_t)M * sizeof(int),       hipMemcpyHostToDevice, st));
+        glimmer::rms_norm_f32<<<M, 256, 0, st>>>(res_d, res_d, nullptr, H, rms_eps);
+
+        const int q_dim = n_head * hd;
+        const int kv_dim = n_kv * hd;
+        const int qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        const float kq_scale = 1.f / std::sqrt((float)hd);
+
+        for (int l = 0; l < n_layers; ++l) {
+            const auto& L = layers[l];
+            glimmer::rms_norm_f32<<<M, 256, 0, st>>>(norm_d, res_d, L.attn_norm, H, rms_eps);
+            if (M == 1) {
+                if (L.fused_qkvg) gemv_f32(L.qkvg, norm_d, qkvg_d);
+                else {
+                    glimmer::prep_x_h2<<<((H >> 5) + 7) / 8, 256, 0, st>>>(norm_d, xh_d, xs_d, H);
+                    glimmer::launch_gemv(L.q, xh_d, xs_d, qkvg_d, st);
+                    glimmer::launch_gemv(L.k, xh_d, xs_d, qkvg_d + q_dim, st);
+                    glimmer::launch_gemv(L.v, xh_d, xs_d, qkvg_d + q_dim + kv_dim, st);
+                    glimmer::launch_gemv(L.gate, xh_d, xs_d, qkvg_d + q_dim + 2 * kv_dim, st);
+                }
+            } else {
+                if (L.fused_qkvg) glimmer::launch_gemm(L.qkvg, norm_d, H, qkvg_d, qkvg_dim, M, st);
+                else {
+                    glimmer::launch_gemm(L.q, norm_d, H, qkvg_d, qkvg_dim, M, st);
+                    glimmer::launch_gemm(L.k, norm_d, H, qkvg_d + q_dim, qkvg_dim, M, st);
+                    glimmer::launch_gemm(L.v, norm_d, H, qkvg_d + q_dim + kv_dim, qkvg_dim, M, st);
+                    glimmer::launch_gemm(L.gate, norm_d, H, qkvg_d + q_dim + 2 * kv_dim, qkvg_dim, M, st);
+                }
+            }
+            glimmer::qk_norm_rope_kv_slots<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
+                qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
+                L.k_cache, L.v_cache, L.slot_kv_stride, slot_ids_d, positions_d,
+                n_head, n_kv, hd, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
+            glimmer::gqa_attn_gated_slots<<<dim3(n_head, M), hd, 0, st>>>(
+                q_rot_d, L.k_cache, L.v_cache, L.slot_kv_stride, slot_ids_d, positions_d,
+                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, swa, L.kv_slots, is_swa[l], kq_scale);
+            if (M == 1) gemv_f32(L.o, attn_out_d, o_out_d);
+            else        glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, M, st);
+            glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.attn_post_norm, H, post_norm_eps);
+            glimmer::rms_norm_f32<<<M, 256, 0, st>>>(norm_d, res_d, L.ffn_norm, H, rms_eps);
+            if (M == 1) {
+                if (L.fused_gu) gemv_f32(L.gu, norm_d, ffn_gu_d);
+                else {
+                    glimmer::prep_x_h2<<<((H >> 5) + 7) / 8, 256, 0, st>>>(norm_d, xh_d, xs_d, H);
+                    glimmer::launch_gemv(L.ffn_gate, xh_d, xs_d, ffn_gu_d, st);
+                    glimmer::launch_gemv(L.ffn_up, xh_d, xs_d, ffn_gu_d + FF, st);
+                }
+            } else {
+                if (L.fused_gu) glimmer::launch_gemm(L.gu, norm_d, H, ffn_gu_d, 2 * FF, M, st);
+                else {
+                    glimmer::launch_gemm(L.ffn_gate, norm_d, H, ffn_gu_d, 2 * FF, M, st);
+                    glimmer::launch_gemm(L.ffn_up, norm_d, H, ffn_gu_d + FF, 2 * FF, M, st);
+                }
+            }
+            const int total_ff = M * FF;
+            glimmer::swiglu_fused<<<(total_ff + 255) / 256, 256, 0, st>>>(ffn_mid_d, ffn_gu_d, M, FF);
+            if (M == 1) gemv_f32(L.ffn_down, ffn_mid_d, o_out_d);
+            else        glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, M, st);
+            glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.ffn_post_norm, H, post_norm_eps);
+        }
+    }
+
+    void compute_head(const float* h_in, int M_logits, float* logits_out, int* argmax_out, int* top64_ids = nullptr) {
+        glimmer::rms_norm_f32<<<M_logits, 256, 0, st>>>(norm_d, h_in, output_norm, H, rms_eps);
+        if (M_logits == 1) {
+            gemv_f32(lm_head, norm_d, logits_d);
+        } else {
+            glimmer::launch_gemm(lm_head, norm_d, H, logits_d, vocab, M_logits, st);
+        }
+        const int total = M_logits * vocab;
+        glimmer::logit_scale_softcap<<<(total + 255) / 256, 256, 0, st>>>(logits_d, total, logit_scale, softcap);
+        if (argmax_out) {
+            if (M_logits == 1) {
+                gemv::argmax<<<1, 1024, 0, st>>>(logits_d, vocab, argmax_d, nullptr);
+            } else {
+                gemv::argmax_m<<<M_logits, 1024, 0, st>>>(logits_d, (size_t)vocab, vocab, argmax_d);
+            }
+            HIPCHECK(hipMemcpyAsync(argmax_out, argmax_d, M_logits * sizeof(int), hipMemcpyDeviceToHost, st));
+        }
+        if (top64_ids) {
+            glimmer_top64(logits_d, M_logits, vocab, ffn_gu_d, FF, logits_out, top64_ids, st);
+        } else if (logits_out) {
+            HIPCHECK(hipMemcpyAsync(logits_out, logits_d, (size_t)M_logits * vocab * sizeof(float), hipMemcpyDeviceToHost, st));
+        }
+        HIPCHECK(hipStreamSynchronize(st));
+    }
+};
+
+GlimmerModel::GlimmerModel(const std::string& path, const GlimmerOptions& opt)
+    : impl_(std::make_unique<Impl>(path, opt)) {
+    vocab_    = impl_->vocab;
+    n_layers_ = impl_->n_layers;
+    H_        = impl_->H;
+    max_ctx_  = opt.max_ctx;
+    upload_s_ = impl_->upload_s;
+    auto cfg = nlohmann::json::parse(impl_->pack.config_json());
+    bos_id_ = cfg["text_config"].value("bos_token_id", 200000);
+    eos_id_ = cfg["text_config"].value("eos_token_id", 200001);
+}
+
+GlimmerModel::~GlimmerModel() = default;
+
+int GlimmerModel::step(int token, int pos, float* logits_out) {
+    impl_->forward_layers(&token, 1, pos, nullptr, 0, nullptr);
+    int tok = -1;
+    impl_->compute_head(impl_->res_d, 1, logits_out, &tok);
+    return tok;
+}
+
+int GlimmerModel::prefill(const int* tokens, int n, int pos0, float* last_logits_out,
+                          const int* capture_layers, int n_capture,
+                          float* capture_out, int max_tail,
+                          const float* image_rows, int n_rows) {
+    const int cap_start = (capture_layers && n_capture > 0 && capture_out && max_tail > 0)
+                              ? std::max(0, n - max_tail) : n;
+    int done = 0;
+    while (done < n) {
+        int c = std::min(impl_->max_M, n - done);
+        // Split chunk cleanly at cap_start so we only capture [cap_start .. n)
+        if (done < cap_start && done + c > cap_start) c = cap_start - done;
+        float* cap_ptr = (done >= cap_start)
+                             ? (capture_out + (size_t)(done - cap_start) * n_capture * impl_->H)
+                             : nullptr;
+        impl_->forward_layers(tokens + done, c, pos0 + done,
+                              cap_ptr ? capture_layers : nullptr, cap_ptr ? n_capture : 0, cap_ptr, image_rows, n_rows, done + c < n);
+        done += c;
+    }
+    const int last_len = (done > 0) ? ((n - cap_start > 0 && cap_start > 0)
+                                           ? (((n - cap_start) % impl_->max_M == 0) ? impl_->max_M : (n - cap_start) % impl_->max_M)
+                                           : ((n % impl_->max_M == 0) ? impl_->max_M : n % impl_->max_M))
+                                    : 1;
+    int tok = -1;
+    impl_->compute_head(impl_->res_d + (size_t)(last_len - 1) * impl_->H, 1, last_logits_out, &tok);
+    return tok;
+}
+
+void GlimmerModel::step_batch(const int* tokens, int M, int pos0,
+                              float* logits_out, int* argmax_out,
+                              const int* capture_layers, int n_capture,
+                              float* capture_out, int* top64_ids) {
+    if (M > 16) throw std::runtime_error("GlimmerModel::step_batch supports M <= 16");
+    impl_->forward_layers(tokens, M, pos0, capture_layers, n_capture, capture_out);
+    impl_->compute_head(impl_->res_d, M, logits_out, argmax_out, top64_ids);
+}
+
+void GlimmerModel::step_slots(const int* slot_ids, const int* tokens, const int* positions, int M, int* argmax_out) {
+    impl_->forward_layers_slots(slot_ids, tokens, positions, M);
+    impl_->compute_head(impl_->res_d, M, nullptr, argmax_out);
+}
+
+void GlimmerModel::reset() {
+    // Nothing persistent besides KV cache which is overwritten as pos advances from 0
+}
+
+glimmer::Mat GlimmerModel::lm_head_mat() const { return impl_->lm_head; }
+const uint8_t* GlimmerModel::emb_host() const { return impl_->emb_host; }
+int GlimmerModel::emb_ggml_type() const { return impl_->emb_ggml_type; }
+size_t GlimmerModel::emb_row_bytes() const { return impl_->emb_row_bytes; }
+float GlimmerModel::logit_scale() const { return impl_->logit_scale; }
+float GlimmerModel::softcap() const { return impl_->softcap; }
+hipStream_t GlimmerModel::stream() const { return impl_->st; }
+
+}  // namespace scoria
