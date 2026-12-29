@@ -4,10 +4,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace scoria {
+
+struct GgufState;
 
 struct Part {
     uint64_t off = 0, bytes = 0;     // relative to the data start
@@ -43,6 +46,8 @@ public:
     double upload(const std::function<bool(const Tensor&)>& want = nullptr,
                   const std::vector<std::vector<std::string>>& fuse = {});
     void* device_base() const { return dev_base_; }
+    bool is_gguf() const { return gguf_ != nullptr; }
+    size_t pageout_gpu_files() const;
 
 private:
     int fd_ = -1;
@@ -52,6 +57,7 @@ private:
     std::string config_;
     std::map<std::string, Tensor> tensors_;
     void* dev_base_ = nullptr;
+    std::unique_ptr<GgufState> gguf_;
 };
 
 }  // namespace scoria

@@ -7,6 +7,7 @@
 #include "model.h"
 #ifdef SCORIA_CUDA
 #include "cuda_stage.h"
+#include "dflash_5060m.h"
 #else
 namespace scoria {
 class CudaStage {
@@ -20,6 +21,13 @@ public:
     void finish_and_get_last_res(float*) {}
     void export_gdn_state(int, float*, float*) {}
     void export_qsa_cache(int, int, uint16_t*, uint16_t*, uint16_t*, float*) {}
+};
+class DFlash5060M {
+public:
+    const std::vector<int>& tap_layers() const { static std::vector<int> e; return e; }
+    void reset() {}
+    void feed_context(const uint16_t*, int, int) {}
+    void draft_round(const uint16_t*, int, int, int, int, const uint16_t*, int*, float*) {}
 };
 }  // namespace scoria
 #endif
@@ -538,14 +546,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             uint8_t* lo = (uint8_t*)((uintptr_t)p.host & ~(uintptr_t)(pg - 1));
             *a = lo; *n = (size_t)(p.host + p.bytes - lo);
         };
-        size_t dropped = 0;
-        for (auto& [name, t] : pack_.tensors())
-            if (t.res == "gpu")
-                for (auto& [pn, p] : t.parts) {
-                    uint8_t* a; size_t n;
-                    range(p, &a, &n);
-                    if (madvise(a, n, MADV_PAGEOUT) == 0) dropped += n;
-                }
+        const size_t dropped = pack_.pageout_gpu_files();
         const Part& tp = pack_.t("layers.1.ple.ple_embedding.table").part("data");
         uint8_t* a; size_t n;
         range(tp, &a, &n);
@@ -634,6 +635,37 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     logits_h_.resize(vocab_);
     alloc_batch(b_);
     if (mtp_) alloc_batch(mb_);
+    for (int i = 0; i < 64; ++i) df_tap_map_[i] = -1;
+    if (!opt_.dflash_dir.empty()) {
+#ifdef SCORIA_CUDA
+        std::vector<int> dv;
+        if (!opt_.draft_vocab.empty()) {
+            FILE* f = fopen(opt_.draft_vocab.c_str(), "r");
+            if (!f) throw std::runtime_error("dflash draft vocab: cannot open " + opt_.draft_vocab);
+            int prev = -1, id;
+            char c;
+            while (fscanf(f, " %c", &c) == 1) {
+                if (c == '#') { while ((c = (char)fgetc(f)) != '\n' && c != (char)EOF) {} continue; }
+                ungetc(c, f);
+                if (fscanf(f, "%d", &id) != 1) break;
+                if (id <= prev) break;
+                if (id < vocab_) dv.push_back(id);
+                prev = id;
+            }
+            fclose(f);
+        }
+        dflash_ = std::make_unique<DFlash5060M>(opt_.dflash_dir, pack_, dv);
+        const auto& tl = dflash_->tap_layers();
+        for (size_t i = 0; i < tl.size(); ++i)
+            if (tl[i] >= 0 && tl[i] < 64) df_tap_map_[tl[i]] = (int)i;
+        df_taps_dev_ = dalloc<uint16_t>((size_t)MMAX * 5 * hc::NE);
+        HIPCHECK(hipHostMalloc(&df_taps_pin_, (size_t)MMAX * 5 * hc::NE * 2));
+        df_pf_dev_ = dalloc<uint16_t>((size_t)PMAX * hc::NE);
+        df_pf_taps_.resize((size_t)2048 * 5 * hc::NE);
+#else
+        throw std::runtime_error("--dflash requires a build with -DSCORIA_CUDA=ON");
+#endif
+    }
     if (const char* env_nl = getenv("SCORIA_5060M_LAYERS")) {
         int nl = atoi(env_nl);
         if (nl > 0 && nl < n_layers_) {
@@ -659,8 +691,43 @@ void Model::join_commit() const {
 }
 
 Model::~Model() {
-    if (cst_) hipStreamSynchronize(cst_);
+    if (cst_) (void)hipStreamSynchronize(cst_);
+    if (df_taps_pin_) (void)hipHostFree(df_taps_pin_);
     for (auto* w : L_) delete w;  // device buffers are released with the process (prototype)
+}
+
+__global__ void pack_tap_f16(const float* __restrict__ mixed, uint16_t* __restrict__ dst, int tap_idx) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float* src = mixed + (size_t)t * hc::NE;
+    __half* out = reinterpret_cast<__half*>(dst) + ((size_t)t * 5 + tap_idx) * hc::NE;
+    for (int i = tid; i < hc::NE; i += 256) out[i] = __float2half(src[i]);
+}
+
+__global__ void pack_rows_f16(const float* __restrict__ mixed, uint16_t* __restrict__ dst, int M) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    if (t >= M) return;
+    const float* src = mixed + (size_t)t * hc::NE;
+    __half* out = reinterpret_cast<__half*>(dst) + (size_t)t * hc::NE;
+    for (int i = tid; i < hc::NE; i += 256) out[i] = __float2half(src[i]);
+}
+
+void Model::dflash_reset() {
+    df_pf_pos0_ = 0;
+    df_pf_count_ = 0;
+    if (dflash_) dflash_->reset();
+}
+
+void Model::dflash_feed_prefill() {
+    if (!dflash_ || df_pf_count_ <= 0) return;
+    dflash_->feed_context(df_pf_taps_.data(), df_pf_count_, df_pf_pos0_);
+    df_pf_count_ = 0;
+}
+
+void Model::dflash_draft(int n_ctx, int ctx_pos0, int anchor_tok, int anchor_pos, int* out_tok, float* out_prob) {
+    if (!dflash_) throw std::runtime_error("dflash_draft: DFlash2 not loaded");
+    const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
+    dflash_->draft_round(df_taps_pin_, n_ctx, ctx_pos0, anchor_tok, anchor_pos,
+                         E + (size_t)anchor_tok * hc::NE, out_tok, out_prob);
 }
 
 // GDN input projections in one launch: blocks [0, nq) the fused qkv|z i8 GEMV (K = 2048, 2 rows per wave),
@@ -1065,16 +1132,65 @@ void Model::ple_embed_to(int pos, float* dst, int seg) {
     const Tensor& tab = pack_.t("layers.1.ple.ple_embedding.table");
     const uint8_t* base = tab.part("data").host;
     const int D = (int)tab.shape[1], nb = D / 32;
+    static constexpr int8_t kIQ4NL[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    const bool is_q8 = (tab.enc == "q8_0");
+    const bool is_iq4nl = (tab.enc == "iq4_nl");
+    const bool is_q5_1 = (tab.enc == "q5_1");
+    const bool is_f16 = (tab.enc == "f16");
     for (int h = 0; h < 16; ++h) {
         const int64_t mixed = h < 8 ? m2 : m3;
         const int64_t row = mixed % ple_size_[h] + ple_off_[h];
-        const uint8_t* r = base + (size_t)row * nb * 34;
-        for (int b = 0; b < nb; ++b) {
-            uint16_t dh;
-            std::memcpy(&dh, r + b * 34, 2);
-            const float d = (float)*reinterpret_cast<const _Float16*>(&dh);
-            const int8_t* q = reinterpret_cast<const int8_t*>(r + b * 34 + 2);
-            for (int j = 0; j < 32; ++j) dst[h * D + b * 32 + j] = d * q[j];
+        float* out = dst + h * D;
+        if (is_q8) {
+            const uint8_t* r = base + (size_t)row * nb * 34;
+            for (int b = 0; b < nb; ++b) {
+                uint16_t dh;
+                std::memcpy(&dh, r + b * 34, 2);
+                const float d = (float)*reinterpret_cast<const _Float16*>(&dh);
+                const int8_t* q = reinterpret_cast<const int8_t*>(r + b * 34 + 2);
+                for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * q[j];
+            }
+        } else if (is_iq4nl) {
+            const uint8_t* r = base + (size_t)row * nb * 18;
+            for (int b = 0; b < nb; ++b) {
+                uint16_t dh;
+                std::memcpy(&dh, r + b * 18, 2);
+                const float d = (float)*reinterpret_cast<const _Float16*>(&dh);
+                const uint8_t* qs = r + b * 18 + 2;
+                for (int j = 0; j < 16; ++j) {
+                    out[b * 32 + j]      = d * kIQ4NL[qs[j] & 0xF];
+                    out[b * 32 + j + 16] = d * kIQ4NL[qs[j] >> 4];
+                }
+            }
+        } else if (is_q5_1) {
+            const uint8_t* r = base + (size_t)row * nb * 24;
+            for (int b = 0; b < nb; ++b) {
+                uint16_t dh, mh;
+                uint32_t qh;
+                std::memcpy(&dh, r + b * 24, 2);
+                std::memcpy(&mh, r + b * 24 + 2, 2);
+                std::memcpy(&qh, r + b * 24 + 4, 4);
+                const float d = (float)*reinterpret_cast<const _Float16*>(&dh);
+                const float m = (float)*reinterpret_cast<const _Float16*>(&mh);
+                const uint8_t* qs = r + b * 24 + 8;
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = (qs[j] & 0xF) | (((qh >> j) & 1) << 4);
+                    const int x1 = (qs[j] >> 4)  | (((qh >> (j + 16)) & 1) << 4);
+                    out[b * 32 + j]      = d * x0 + m;
+                    out[b * 32 + j + 16] = d * x1 + m;
+                }
+            }
+        } else if (is_f16) {
+            const uint16_t* r = reinterpret_cast<const uint16_t*>(base) + (size_t)row * D;
+            for (int j = 0; j < D; ++j) out[j] = (float)*reinterpret_cast<const _Float16*>(&r[j]);
+        } else {   // bf16
+            const uint16_t* r = reinterpret_cast<const uint16_t*>(base) + (size_t)row * D;
+            for (int j = 0; j < D; ++j) {
+                uint32_t u = (uint32_t)r[j] << 16;
+                std::memcpy(&out[j], &u, 4);
+            }
         }
     }
 }
@@ -1409,6 +1525,11 @@ void Model::step_batch(const int* tokens, int M, int pos0, int* out) {
     const bool keep = vM_ < 0;   // set by step_verify
     run_graph(bgraph_, (M * 2 + parity0) * 2 + keep, [&] { enqueue_batch(M, parity0, keep); });
     HIPCHECK(hipStreamSynchronize(st_));
+    if (dflash_ && !keep && df_pf_count_ + M <= 2048) {
+        if (df_pf_count_ == 0) df_pf_pos0_ = pos0;
+        std::memcpy(df_pf_taps_.data() + (size_t)df_pf_count_ * 5 * hc::NE, df_taps_pin_, (size_t)M * 5 * hc::NE * 2);
+        df_pf_count_ += M;
+    }
     static const int prof_from = getenv("SCORIA_PROF_FROM") ? atoi(getenv("SCORIA_PROF_FROM")) : 8;
     if (prof_ && pos0 >= prof_from) {
         for (int i = 1; i < pn_; ++i) {
@@ -1514,7 +1635,7 @@ void Model::hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, cons
 // One decoder layer over M tokens. Weight-streaming stages run once for all M; stages that carry state from token to
 // token (PLE conv, GDN recurrence + conv, QSA caches) run per token in order. keep: token t's GDN state / conv go to
 // slot t (gi = the layer's GDN ordinal) and the PLE state is copied to its slot after token t.
-void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi) {
+void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi, int tap_idx) {
     constexpr int TS = 16384;
     const int score_blocks = (opt_.max_ctx / qsa::GS + 7) / 8;
     auto R = [&](int t) { return B.res + (size_t)t * hc::HD; };
@@ -1538,6 +1659,11 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         mark("ple");
     }
     hc_mix_b(B, M, n_mix, mix_i, pending, w->ad_c, w->ad_s, w->a_up, w->a_gam);
+    if (tap_idx >= 0 && df_taps_dev_) {
+        pack_tap_f16<<<M, 256, 0, st_>>>(B.mixed, df_taps_dev_, tap_idx);
+        if (tap_idx == 4)
+            HIPCHECK(hipMemcpyAsync(df_taps_pin_, df_taps_dev_, (size_t)M * 5 * hc::NE * 2, hipMemcpyDeviceToHost, st_));
+    }
     mark("hc mix");
     if (w->gdn) {
         // per token: qkv = tmp, z = tmp + CONV, ab = tmp2 + 8192, core = tmp2, o = tmp2 + 4096
@@ -1662,7 +1788,7 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     if (has_ple_) HIPCHECK(hipMemcpyAsync(B.ple_dev, B.ple_pin, (size_t)M * hc::NE * 4, hipMemcpyHostToDevice, st_));
     for (int t = 0; t < M; ++t) bcast4<<<hc::HD / 256, 256, 0, st_>>>(B.emb + (size_t)t * hc::NE, B.res + (size_t)t * hc::HD);
     mark("io/embed");
-    for (int l = 0; l < n_layers_; ++l) layer_b(L_[l], B, M, parity0, n_mix, mix_i, pending, keep, gdn_index_[l]);
+    for (int l = 0; l < n_layers_; ++l) layer_b(L_[l], B, M, parity0, n_mix, mix_i, pending, keep, gdn_index_[l], df_tap_map_[l]);
     if (mix_i != n_mix) throw std::runtime_error("hc mix count");
     const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
     if (hc_old() || M > 1) {
@@ -2337,6 +2463,28 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                 mark("pf ple");
             }
             hc_mix_pf(m, pend_s, w->ad_c, w->ad_s, w->a_up, w->a_gam, s0);
+            if (dflash_ && df_tap_map_[l] >= 0) {
+                const int plen = prompt_len > 0 ? prompt_len : (pos0 + n);
+                const int keep_from = std::max(0, plen - 2048);
+                const int r_lo = std::max(sp0, keep_from);
+                const int r_hi = sp0 + m;
+                if (r_hi > r_lo) {
+                    const int cnt = r_hi - r_lo;
+                    const int local0 = r_lo - sp0;
+                    pack_rows_f16<<<cnt, 256, 0, st_>>>(p->mixed + (size_t)local0 * hc::NE, df_pf_dev_, cnt);
+                    std::vector<uint16_t> tmp((size_t)cnt * hc::NE);
+                    HIPCHECK(hipMemcpyAsync(tmp.data(), df_pf_dev_, tmp.size() * 2, hipMemcpyDeviceToHost, st_));
+                    HIPCHECK(hipStreamSynchronize(st_));
+                    const int tidx = df_tap_map_[l];
+                    if (df_pf_count_ == 0) df_pf_pos0_ = keep_from;
+                    for (int r = 0; r < cnt; ++r) {
+                        const int dst_row = (r_lo + r) - keep_from;
+                        std::memcpy(df_pf_taps_.data() + ((size_t)dst_row * 5 + tidx) * hc::NE,
+                                    tmp.data() + (size_t)r * hc::NE, hc::NE * 2);
+                    }
+                    df_pf_count_ = std::max(df_pf_count_, r_hi - keep_from);
+                }
+            }
             mark("pf hc attn");
 
             if (w->gdn) {

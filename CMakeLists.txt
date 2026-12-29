@@ -14,14 +14,14 @@ option(SCORIA_CUDA "Enable optional CUDA (RTX 5060M) prefill offload and vision 
 
 find_package(hip REQUIRED)
 
-set(SCORIA_CORE_SRCS src/pack.cpp src/model.cpp)
+set(SCORIA_CORE_SRCS src/pack.cpp src/gguf_loader.cpp src/model.cpp)
 if(SCORIA_CUDA)
-  list(APPEND SCORIA_CORE_SRCS src/cuda_stage.cpp)
+  list(APPEND SCORIA_CORE_SRCS src/cuda_stage.cpp src/dflash_5060m.cpp)
 endif()
 
 add_library(scoria_core STATIC ${SCORIA_CORE_SRCS})
 set_target_properties(scoria_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-set_source_files_properties(src/pack.cpp src/model.cpp PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/pack.cpp src/gguf_loader.cpp src/model.cpp PROPERTIES LANGUAGE HIP)
 set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS -munsafe-fp-atomics)
 target_include_directories(scoria_core PUBLIC src third_party)
 target_link_libraries(scoria_core PUBLIC hip::host)

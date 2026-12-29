@@ -619,7 +619,7 @@ static void print_usage(FILE* f) {
     fprintf(f,
             "usage: scoria-serve PACK [--profile iq5|q5-stream|q5k-max|desktop|ram32] [--ctx N] [--kv 8|16]\n"
             "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
-            "                    [--mtp K] [--draft-vocab FILE]\n"
+            "                    [--mtp K] [--dflash DIR] [--draft-vocab FILE]\n"
             "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n"
             "                    [--no-lock] [-h|--help]\n");
 }
@@ -660,6 +660,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--kv-cache-g")) { opt.kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
         else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
         else if (!strcmp(argv[i], "--mtp")) kmax = atoi(need_arg(i, "--mtp"));
+        else if (!strcmp(argv[i], "--dflash")) opt.dflash_dir = need_arg(i, "--dflash");
         else if (!strcmp(argv[i], "--draft-vocab")) opt.draft_vocab = need_arg(i, "--draft-vocab");
         else if (!strcmp(argv[i], "--cache-mb")) cache.budget_bytes = (size_t)std::max(0, atoi(need_arg(i, "--cache-mb"))) << 20;
         else if (!strcmp(argv[i], "--cache-ttl")) cache.ttl_sec = std::max(0, atoi(need_arg(i, "--cache-ttl")));
@@ -686,8 +687,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (kv_stream_arg >= 0) opt.kv_stream = kv_stream_arg;
-    opt.mtp = kmax > 0;
-    opt.spec_max = kmax > 0 ? kmax + 1 : 0;
+    if (!opt.dflash_dir.empty()) {
+        if (kmax <= 0) kmax = 7;
+        opt.mtp = false;   // DFlash2 on 5060M replaces XTX MTP (reclaims ~737 MiB XTX VRAM)
+        opt.spec_max = std::min(kmax, 7) + 1;
+    } else {
+        opt.mtp = kmax > 0;
+        opt.spec_max = kmax > 0 ? kmax + 1 : 0;
+    }
     scoria::Model m(pack, opt);
     if (!cache_dir.empty()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
     scoria::Generator gen(m, kmax);
@@ -945,6 +952,9 @@ int main(int argc, char** argv) {
             }, st);
             const bool stopped = st.n_gen > 0 && std::find(stop.begin(), stop.end(), last_tok) != stop.end();
             const char* reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
+            if (getenv("SCORIA_DF_STATS"))
+                fprintf(stderr, "df_stats: rounds=%d verify=%.1fms commit=%.1fms draft=%.1fms (%.2fms/rd)\n",
+                        st.rounds, st.t_verify, st.t_commit, st.t_chain, st.rounds ? st.t_chain / st.rounds : 0.0);
             printf("D %s %d %.1f %d %d %d\n", reason, st.n_gen, st.decode_ms, st.rounds, st.drafted, st.accepted);
             fflush(stdout);
             if (save_prompt && m.snapshot_pos(0) == n_prompt) cache.put(m.save_host(0));
