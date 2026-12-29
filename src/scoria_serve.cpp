@@ -12,6 +12,7 @@
 // recurrent + QSA/MTP KV snapshots for harness prefixes and multi-session/branching prompts.
 // usage: scoria-serve PACK [--ctx N] [--kv 8|16] [--mtp K] [--draft-vocab FILE] [--cache-mb N] [--cache-ttl SEC]
 //   --mtp K: speculative decoding with up to K MTP drafts per step (adaptive)
+#include <fstream>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -31,6 +32,9 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include "gguf_loader.h"
+#include "glimmer_dflash2.h"
+#include "glimmer_model.h"
 #include "model.h"
 #include "spec.h"
 
@@ -624,6 +628,312 @@ static void print_usage(FILE* f) {
             "                    [--no-lock] [-h|--help]\n");
 }
 
+static int serve_glimmer(const std::string& pack, int max_ctx, const std::string& dflash_path) {
+    scoria::GlimmerOptions gopt;
+    gopt.max_ctx = max_ctx;
+    scoria::GlimmerModel gm(pack, gopt);
+    std::unique_ptr<scoria::GlimmerDFlash2> df;
+    if (!dflash_path.empty()) df = std::make_unique<scoria::GlimmerDFlash2>(dflash_path, gm);
+
+    printf("READY %d\n", max_ctx);
+    fflush(stdout);
+
+    const int V = gm.vocab_size();
+    std::vector<float> logits(V);
+    std::vector<int> v_ids((df ? df->block_size() : 1) * 64);
+    std::vector<float> v_logits;
+    if (df) v_logits.resize((size_t)df->block_size() * V);
+
+    auto poll_cancel = []() -> bool {
+        if (std::cin.rdbuf()->in_avail() <= 0) {
+            struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
+            if (poll(&pfd, 1, 0) <= 0) return false;
+            if ((pfd.revents & (POLLHUP | POLLERR)) && !(pfd.revents & POLLIN)) return true;
+            if (!(pfd.revents & POLLIN)) return false;
+        }
+        const int ch = std::cin.peek();
+        if (ch == std::char_traits<char>::eof()) return true;
+        if (ch == 'C') {
+            std::string dummy;
+            std::getline(std::cin, dummy);
+            return true;
+        }
+        return false;
+    };
+
+    // Lower bound on safe rewind, including older, longer branches.
+    int rewind_floor = 0;
+    const char* depth_env = std::getenv("SCORIA_GLIMMER_VERIFY");
+    const int fixed_depth = depth_env ? std::atoi(depth_env) : 0;
+    std::string pending_image, live_image_key;
+    std::vector<int> live_tokens;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line[0] == 'P' || line[0] == 'C') continue;
+        if (line[0] == 'S') {
+            printf("S 0 0 0 0 0 0\n");
+            fflush(stdout);
+            continue;
+        }
+        if (line[0] == 'V') {
+            pending_image = line.substr(1);
+            continue;
+        }
+        if (line[0] != 'G') continue;
+        std::string image_request;
+        image_request.swap(pending_image);
+        try {
+            std::istringstream ss(line.substr(1));
+            int max_new = 0, top_k = 0, n_stop = 0, n_prompt = 0;
+            float temp = 0.f, top_p = 1.f;
+            uint64_t seed = 0;
+            ss >> max_new >> temp >> top_p >> top_k >> seed >> n_stop;
+            std::vector<int> stop(n_stop);
+            for (int i = 0; i < n_stop; ++i) ss >> stop[i];
+            ss >> n_prompt;
+            std::vector<int> prompt(n_prompt);
+            for (int i = 0; i < n_prompt; ++i) ss >> prompt[i];
+            if (n_prompt <= 0 || n_prompt >= max_ctx) {
+                printf("E prompt length %d out of range [1, %d)\n", n_prompt, max_ctx);
+                fflush(stdout);
+                continue;
+            }
+            std::string image_key;
+            std::vector<float> rows;
+            int n_rows = 0;
+            for (int id : prompt) {
+                if (id < 0 && id != -(++n_rows)) throw std::runtime_error("invalid image row index");
+            }
+            if (n_rows || !image_request.empty()) {
+                std::string path;
+                std::istringstream meta(image_request);
+                if (!n_rows || !(meta >> path >> image_key)) throw std::runtime_error("missing image data");
+                std::ifstream in(path, std::ios::binary | std::ios::ate);
+                const size_t count = (size_t)n_rows * gm.hidden_size();
+                if (!in || in.tellg() != (std::streamoff)(count * sizeof(float)))
+                    throw std::runtime_error("invalid image embedding size");
+                rows.resize(count);
+                in.seekg(0);
+                if (!in.read(reinterpret_cast<char*>(rows.data()), count * sizeof(float)))
+                    throw std::runtime_error("cannot read image embeddings");
+            }
+            std::mt19937_64 rng(seed);
+            const bool compact = temp > 0 && top_k > 0 && top_k <= 64 && V <= 262144;
+            auto sample_row = [&](const float* lg, const int* ids = nullptr) -> int {
+                const int tk = (top_k > 0 && top_k < V) ? top_k : std::min(V, 256);
+                std::vector<std::pair<float, int>> cand(ids ? tk : V);
+                if (ids) {
+                    for (int i = 0; i < tk; ++i) cand[i] = {lg[i], ids[i]};
+                } else {
+                    for (int i = 0; i < V; ++i) cand[i] = {lg[i], i};
+                    auto higher = [](const auto& a, const auto& b) {
+                        return a.first > b.first || (a.first == b.first && a.second < b.second);
+                    };
+                    std::nth_element(cand.begin(), cand.begin() + tk, cand.end(), higher);
+                    cand.resize(tk);
+                    std::sort(cand.begin(), cand.end(), higher);
+                }
+                const float mx = cand[0].first;
+                const float inv_t = 1.f / temp;
+                std::vector<float> p(tk);
+                float sum = 0.f;
+                for (int i = 0; i < tk; ++i) { p[i] = std::exp((cand[i].first - mx) * inv_t); sum += p[i]; }
+                for (int i = 0; i < tk; ++i) p[i] /= sum;
+                int cut = tk;
+                if (top_p > 0.f && top_p < 1.f) {
+                    float acc = 0.f;
+                    for (int i = 0; i < tk; ++i) {
+                        acc += p[i];
+                        if (acc >= top_p) { cut = i + 1; break; }
+                    }
+                }
+                float psum = 0.f;
+                for (int i = 0; i < cut; ++i) psum += p[i];
+                std::uniform_real_distribution<float> U(0.f, psum);
+                float r = U(rng), acc = 0.f;
+                for (int i = 0; i < cut; ++i) {
+                    acc += p[i];
+                    if (r <= acc) return cand[i].second;
+                }
+                return cand[0].second;
+            };
+
+            // Replay at least the last prompt token to obtain fresh logits.
+            int reused = 0;
+            while (reused < n_prompt - 1 && reused < (int)live_tokens.size() &&
+                   live_tokens[reused] == prompt[reused] &&
+                   (prompt[reused] >= 0 || live_image_key == image_key)) ++reused;
+            if (reused < rewind_floor) reused = 0;
+            if (!reused) rewind_floor = 0;
+
+            auto t0 = clk::now();
+            const int to_pf = n_prompt - reused;
+            int first = -1;
+            if (df) {
+                const auto& tl = df->target_layers();
+                const int max_tail = std::min(to_pf, df->capture_buf_cap());
+                int argmax0 = gm.prefill(prompt.data() + reused, to_pf, reused,
+                                         temp > 0.f ? logits.data() : nullptr,
+                                         tl.data(), (int)tl.size(), df->capture_buf(), max_tail, rows.data(), n_rows);
+                df->inject(max_tail, n_prompt - max_tail);
+                // Only the captured tail was injected into the drafter.
+                if (max_tail < to_pf)
+                    rewind_floor = std::max(rewind_floor, n_prompt - max_tail + df->swa());
+                first = (temp > 0.f) ? sample_row(logits.data()) : argmax0;
+            } else {
+                int argmax0 = gm.prefill(prompt.data() + reused, to_pf, reused,
+                                         temp > 0.f ? logits.data() : nullptr,
+                                         nullptr, 0, nullptr, 0, rows.data(), n_rows);
+                first = (temp > 0.f) ? sample_row(logits.data()) : argmax0;
+            }
+            live_image_key = image_key;
+            live_tokens = prompt;
+            printf("R %d %d %.1f\n", reused, to_pf, ms_since(t0));
+            fflush(stdout);
+
+            auto td0 = clk::now();
+            int pos = n_prompt;
+            int n_gen = 0, rounds = 0, drafted = 0, accepted = 0;
+            bool stopped = false, cancelled = false;
+            auto is_stop = [&](int tok) {
+                return std::find(stop.begin(), stop.end(), tok) != stop.end();
+            };
+
+            auto emit = [&](const int* toks, int n) -> bool {
+                printf("T");
+                for (int i = 0; i < n; ++i) printf(" %d", toks[i]);
+                printf("\n");
+                fflush(stdout);
+                if (poll_cancel()) { cancelled = true; return false; }
+                return true;
+            };
+
+            // Emit first token from prefill
+            if (max_new > 0) {
+                ++n_gen;
+                emit(&first, 1);
+                if (is_stop(first)) stopped = true;
+            }
+
+            if (!stopped && !cancelled && n_gen < max_new) {
+                if (df) {
+                    const int B = df->block_size();
+                    const auto& tl = df->target_layers();
+                    std::vector<int> block(B), v_argmax(B), batch_out;
+                    int next = first;
+                    // Widths 2..16 share a tiled GEMM. Start halfway and only
+                    // change width after several rounds of evidence.
+                    int adaptive = 8, plain_left = 0, samples = 0;
+                    double kept = 2.0, spec_ms = 0, plain_ms = 0;
+                    auto sample_verified = [&](int row) {
+                        return compact ? sample_row(v_logits.data() + row * 64, v_ids.data() + row * 64)
+                                       : sample_row(v_logits.data() + (size_t)row * V);
+                    };
+                    while (!stopped && !cancelled && n_gen < max_new && pos < max_ctx - 1) {
+                        const auto round_start = clk::now();
+                        const int depth = fixed_depth > 0 ? fixed_depth : (plain_left ? 1 : adaptive);
+                        const int width = std::min({B, depth, max_new - n_gen, max_ctx - pos - 1});
+                        if (width > 1) df->draft(next, pos, block.data());
+                        else block[0] = next;
+                        gm.step_batch(block.data(), width, pos,
+                                      temp > 0.f ? v_logits.data() : nullptr,
+                                      temp > 0.f ? nullptr : v_argmax.data(),
+                                      tl.data(), (int)tl.size(), df->capture_buf(),
+                                      compact ? v_ids.data() : nullptr);
+                        int k = 0;
+                        int bonus = -1;
+                        if (temp <= 0.f) {
+                            while (k < width - 1 && v_argmax[k] == block[k + 1]) ++k;
+                            bonus = v_argmax[k];
+                        } else {
+                            // Sample sequentially from target logits at each position; accept while sampled == drafted
+                            while (k < width - 1) {
+                                int st_tok = sample_verified(k);
+                                if (st_tok == block[k + 1]) {
+                                    ++k;
+                                } else {
+                                    bonus = st_tok;
+                                    break;
+                                }
+                            }
+                            if (bonus < 0) bonus = sample_verified(k);
+                        }
+                        const int n_commit = k + 1;
+                        df->inject(n_commit, pos);
+                        for (int j = 0; j < n_commit; ++j) live_tokens.push_back(block[j]);
+                        pos += n_commit;
+                        ++rounds;
+                        drafted += (width - 1);
+                        accepted += k;
+
+                        if (fixed_depth <= 0 && width == depth) {
+                            const double ms = ms_since(round_start);
+                            if (depth == 1) {
+                                plain_ms = plain_ms ? 0.8 * plain_ms + 0.2 * ms : ms;
+                                --plain_left;
+                            } else {
+                                kept = 0.85 * kept + 0.15 * k;
+                                spec_ms = spec_ms ? 0.85 * spec_ms + 0.15 * ms : ms;
+                                if (++samples >= 8) {
+                                    adaptive = kept >= 4 ? 16 : kept < 1.3 ? 4 : 8;
+                                    // Probe direct decode when few drafts match. Periodically
+                                    // retry speculation even if direct decode wins.
+                                    if (kept < 1.3 && (!plain_ms || spec_ms > plain_ms * (1 + kept))) {
+                                        plain_left = plain_ms ? 12 : 4;
+                                        samples = 0;
+                                    }
+                                }
+                            }
+                        }
+
+                        batch_out.clear();
+                        for (int j = 1; j <= k && n_gen < max_new; ++j) {
+                            batch_out.push_back(block[j]);
+                            ++n_gen;
+                            if (is_stop(block[j])) { stopped = true; break; }
+                        }
+                        if (!stopped && n_gen < max_new) {
+                            batch_out.push_back(bonus);
+                            ++n_gen;
+                            if (is_stop(bonus)) stopped = true;
+                        }
+                        if (!batch_out.empty() && !emit(batch_out.data(), (int)batch_out.size())) break;
+                        next = bonus;
+                    }
+                } else {
+                    int next = first;
+                    while (!stopped && !cancelled && n_gen < max_new && pos < max_ctx - 1) {
+                        int argmax_t = -1;
+                        if (compact)
+                            gm.step_batch(&next, 1, pos, logits.data(), nullptr, nullptr, 0, nullptr, v_ids.data());
+                        else
+                            argmax_t = gm.step(next, pos, temp > 0.f ? logits.data() : nullptr);
+                        live_tokens.push_back(next);
+                        ++pos;
+                        ++rounds;
+                        int tok = (temp > 0.f) ? sample_row(logits.data(), compact ? v_ids.data() : nullptr) : argmax_t;
+                        ++n_gen;
+                        if (is_stop(tok)) stopped = true;
+                        if (!emit(&tok, 1)) break;
+                        next = tok;
+                    }
+                }
+            }
+            // Extra target batch space covers even rejected speculative writes.
+            rewind_floor = std::max(rewind_floor, pos - scoria::glimmer::rewind_guard);
+            const char* reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
+            printf("D %s %d %.1f %d %d %d\n", reason, n_gen, ms_since(td0), rounds, drafted, accepted);
+            fflush(stdout);
+        } catch (const std::exception& e) {
+            printf("E %s\n", e.what());
+            fflush(stdout);
+            live_tokens.clear();
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -681,6 +991,9 @@ int main(int argc, char** argv) {
     if (!pack) {
         print_usage(stderr);
         return 2;
+    }
+    if (scoria::peek_arch(pack) == "muse-glimmer") {
+        return serve_glimmer(pack, opt.max_ctx, opt.dflash_dir);
     }
     if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
         fprintf(stderr, "unknown --profile '%s' (expected: iq5 | q5-stream | q5k-max | desktop | ram32)\n", profile.c_str());

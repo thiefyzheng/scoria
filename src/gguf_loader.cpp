@@ -962,6 +962,7 @@ std::unique_ptr<GgufState> gguf_load(const std::string& path,
 
     static const std::set<std::string> kWantMeta = {
         "general.architecture",
+        "general.alignment",
         "qwen4exp.block_count",
         "qwen4exp.nextn_predict_layers",
         "qwen4exp.attention.recurrent_layers",
@@ -969,8 +970,37 @@ std::unique_ptr<GgufState> gguf_load(const std::string& path,
         "qwen4exp.ple.layer_multipliers",
         "qwen4exp.ple.head_offsets",
         "qwen4exp.ple.head_vocab_sizes",
+        "muse-glimmer.block_count",
+        "muse-glimmer.embedding_length",
+        "muse-glimmer.feed_forward_length",
+        "muse-glimmer.attention.head_count",
+        "muse-glimmer.attention.head_count_kv",
+        "muse-glimmer.attention.key_length",
+        "muse-glimmer.attention.sliding_window",
+        "muse-glimmer.attention.sliding_window_pattern",
+        "muse-glimmer.rope.freq_base",
+        "muse-glimmer.attention.layer_norm_rms_epsilon",
+        "muse-glimmer.logit_scale",
+        "muse-glimmer.final_logit_softcapping",
+        "dflash.block_count",
+        "dflash.embedding_length",
+        "dflash.feed_forward_length",
+        "dflash.attention.head_count",
+        "dflash.attention.head_count_kv",
+        "dflash.attention.key_length",
+        "dflash.attention.sliding_window",
+        "dflash.rope.freq_base",
+        "dflash.attention.layer_norm_rms_epsilon",
+        "dflash.block_size",
+        "dflash.conv_kernel_size",
+        "dflash.conv_group_size",
+        "dflash.selector_rank",
+        "dflash.selector_top_k",
+        "dflash.target_layers",
+        "tokenizer.ggml.bos_token_id",
         "tokenizer.ggml.eos_token_id",
-        "general.alignment",
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.mask_token_id",
     };
 
     for (size_t si = 0; si < shard_paths.size(); ++si) {
@@ -1036,9 +1066,270 @@ std::unique_ptr<GgufState> gguf_load(const std::string& path,
         st->shards.push_back(std::move(sh));
     }
 
-    // Verify architecture
-    if (meta.count("general.architecture") && meta["general.architecture"].str != "qwen4exp")
-        throw std::runtime_error("Scoria GGUF loader only supports qwen4exp (got " + meta["general.architecture"].str + ")");
+    // Detect architecture
+    const std::string arch = meta.count("general.architecture") ? meta["general.architecture"].str : "qwen4exp";
+    if (arch == "muse-glimmer") {
+        const int n_layers = (int)meta.at("muse-glimmer.block_count").i64;
+        const int n_embd   = (int)meta.at("muse-glimmer.embedding_length").i64;
+        const int n_ff     = (int)meta.at("muse-glimmer.feed_forward_length").i64;
+        const int n_head   = (int)meta.at("muse-glimmer.attention.head_count").i64;
+        const int n_kv     = (int)meta.at("muse-glimmer.attention.head_count_kv").i64;
+        const int head_dim = (int)meta.at("muse-glimmer.attention.key_length").i64;
+        const int swa      = meta.count("muse-glimmer.attention.sliding_window")
+                                 ? (int)meta.at("muse-glimmer.attention.sliding_window").i64 : 2048;
+        const double rope_theta = meta.count("muse-glimmer.rope.freq_base")
+                                      ? meta.at("muse-glimmer.rope.freq_base").f64 : 500000.0;
+        const double rms_eps    = meta.count("muse-glimmer.attention.layer_norm_rms_epsilon")
+                                      ? meta.at("muse-glimmer.attention.layer_norm_rms_epsilon").f64 : 1e-5;
+        const double logit_scale = meta.count("muse-glimmer.logit_scale")
+                                       ? meta.at("muse-glimmer.logit_scale").f64 : 1.0;
+        const double softcap    = meta.count("muse-glimmer.final_logit_softcapping")
+                                      ? meta.at("muse-glimmer.final_logit_softcapping").f64 : 0.0;
+        const auto& emb_rt = st->raw.at("token_embd.weight");
+        const int vocab = (int)emb_rt.ne[1];
+        const int bos = meta.count("tokenizer.ggml.bos_token_id") ? (int)meta.at("tokenizer.ggml.bos_token_id").i64 : 200000;
+        const int eos = meta.count("tokenizer.ggml.eos_token_id") ? (int)meta.at("tokenizer.ggml.eos_token_id").i64 : 200001;
+        const int eot = meta.count("tokenizer.ggml.eot_token_id") ? (int)meta.at("tokenizer.ggml.eot_token_id").i64 : eos;
+
+        std::vector<bool> swa_pat(n_layers, false);
+        if (meta.count("muse-glimmer.attention.sliding_window_pattern") &&
+            (int)meta["muse-glimmer.attention.sliding_window_pattern"].bv.size() == n_layers) {
+            for (int l = 0; l < n_layers; ++l)
+                swa_pat[l] = meta["muse-glimmer.attention.sliding_window_pattern"].bv[l] != 0;
+        } else {
+            for (int l = 0; l < n_layers; ++l) swa_pat[l] = (l % 4 != 3);
+        }
+
+        nlohmann::json cfg;
+        cfg["arch"] = "muse-glimmer";
+        cfg["text_config"] = {
+            {"vocab_size", vocab},
+            {"num_hidden_layers", n_layers},
+            {"hidden_size", n_embd},
+            {"intermediate_size", n_ff},
+            {"num_attention_heads", n_head},
+            {"num_key_value_heads", n_kv},
+            {"head_dim", head_dim},
+            {"sliding_window", swa},
+            {"rope_theta", rope_theta},
+            {"rms_norm_eps", rms_eps},
+            {"logit_scale", logit_scale},
+            {"final_logit_softcapping", softcap},
+            {"bos_token_id", bos},
+            {"eos_token_id", eos},
+            {"eot_token_id", eot},
+            {"swa_pattern", swa_pat},
+            {"emb_ggml_type", emb_rt.type},
+        };
+        config_json = cfg.dump();
+
+        // Keep token_embd.weight in host RAM (zero-copy mmap of the GGUF shard — 0 bytes VRAM!)
+        {
+            Tensor t;
+            t.name = "embed_tokens.weight";
+            t.enc = "ggml_raw";
+            t.res = "host";
+            t.shape = {vocab, n_embd};
+            Part p; p.bytes = emb_rt.nbytes; p.host = emb_rt.data;
+            t.parts["data"] = p;
+            tensors[t.name] = std::move(t);
+        }
+
+        auto add_f32 = [&](const std::string& sc_name, const std::string& gg_name) {
+            const auto& rt = st->raw.at(gg_name);
+            uint64_t nelem = 1;
+            for (auto d : rt.ne) nelem *= d;
+            std::vector<float> v(nelem);
+            dequant_row(rt.data, rt.type, (int)nelem, v.data());
+            std::vector<uint8_t> bytes(nelem * 4);
+            std::memcpy(bytes.data(), v.data(), bytes.size());
+            const uint8_t* ptr = keep_buf(*st, std::move(bytes));
+            Tensor t;
+            t.name = sc_name; t.enc = "f32"; t.res = "gpu";
+            for (auto it = rt.ne.rbegin(); it != rt.ne.rend(); ++it) t.shape.push_back((int64_t)*it);
+            Part p; p.bytes = nelem * 4; p.host = ptr;
+            t.parts["data"] = p;
+            tensors[sc_name] = std::move(t);
+            GgufState::Job j; j.scoria_name = sc_name; j.enc = "f32"; j.kind = GgufState::Job::OWNED_HOST_COPY;
+            st->jobs[sc_name] = std::move(j);
+        };
+
+        auto reg_mat = [&](const std::string& sc_name, const std::string& gg_name) {
+            const auto& rt = st->raw.at(gg_name);
+            const int K = (int)rt.ne[0], N = (int)rt.ne[1];
+            GgufState::Job j;
+            j.scoria_name = sc_name; j.src1 = gg_name; j.E = 1; j.N = N; j.K = K;
+            if (rt.type == GGML_Q4_K) {
+                j.enc = "q4k"; j.kind = GgufState::Job::EXPERT_KQ;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * (K / 2)}, {"hdr", (uint64_t)N * (K / 256) * 16}});
+            } else if (rt.type == GGML_Q5_K) {
+                j.enc = "q5k"; j.kind = GgufState::Job::EXPERT_KQ;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * (K / 2)}, {"hbits", (uint64_t)N * (K / 8)},
+                             {"hdr", (uint64_t)N * (K / 256) * 16}});
+            } else if (rt.type == GGML_Q6_K) {
+                j.enc = "q6k"; j.kind = GgufState::Job::EXPERT_KQ;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * (K / 2)}, {"hbits", (uint64_t)N * (K / 4)},
+                             {"hdr", (uint64_t)N * (K / 256) * 16}, {"d", (uint64_t)N * (K / 256) * 2}});
+            } else {
+                j.enc = "i8g64"; j.kind = GgufState::Job::DENSE_I8G64;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * K}, {"scales", (uint64_t)N * (K / 64) * 2}});
+            }
+        };
+
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string B = "blk." + std::to_string(l) + ".";
+            const std::string P = "layers." + std::to_string(l) + ".";
+            add_f32(P + "attn_norm",      B + "attn_norm.weight");
+            add_f32(P + "attn_post_norm", B + "post_attention_norm.weight");
+            add_f32(P + "q_norm",         B + "attn_q_norm.weight");
+            add_f32(P + "k_norm",         B + "attn_k_norm.weight");
+            add_f32(P + "ffn_norm",       B + "ffn_norm.weight");
+            add_f32(P + "ffn_post_norm",  B + "post_ffw_norm.weight");
+            reg_mat(P + "q_proj",    B + "attn_q.weight");
+            reg_mat(P + "k_proj",    B + "attn_k.weight");
+            reg_mat(P + "v_proj",    B + "attn_v.weight");
+            reg_mat(P + "gate_proj", B + "attn_gate.weight");
+            reg_mat(P + "o_proj",    B + "attn_output.weight");
+            reg_mat(P + "ffn_gate",  B + "ffn_gate.weight");
+            reg_mat(P + "ffn_up",    B + "ffn_up.weight");
+            reg_mat(P + "ffn_down",  B + "ffn_down.weight");
+        }
+        add_f32("output_norm", "output_norm.weight");
+        reg_mat("lm_head",     "output.weight");
+        return st;
+    }
+
+    if (arch == "dflash") {
+        const int n_layers   = (int)meta.at("dflash.block_count").i64;
+        const int n_embd     = (int)meta.at("dflash.embedding_length").i64;
+        const int n_ff       = (int)meta.at("dflash.feed_forward_length").i64;
+        const int n_head     = (int)meta.at("dflash.attention.head_count").i64;
+        const int n_kv       = (int)meta.at("dflash.attention.head_count_kv").i64;
+        const int head_dim   = (int)meta.at("dflash.attention.key_length").i64;
+        const int swa        = meta.count("dflash.attention.sliding_window") ? (int)meta.at("dflash.attention.sliding_window").i64 : 2048;
+        const double rope_theta = meta.count("dflash.rope.freq_base") ? meta.at("dflash.rope.freq_base").f64 : 500000.0;
+        const double rms_eps    = meta.count("dflash.attention.layer_norm_rms_epsilon") ? meta.at("dflash.attention.layer_norm_rms_epsilon").f64 : 1e-5;
+        const int block_size = meta.count("dflash.block_size") ? (int)meta.at("dflash.block_size").i64 : 16;
+        const int conv_k     = meta.count("dflash.conv_kernel_size") ? (int)meta.at("dflash.conv_kernel_size").i64 : 2;
+        const int conv_g     = meta.count("dflash.conv_group_size") ? (int)meta.at("dflash.conv_group_size").i64 : 16;
+        const int sel_rank   = meta.count("dflash.selector_rank") ? (int)meta.at("dflash.selector_rank").i64 : 256;
+        const int sel_topk   = meta.count("dflash.selector_top_k") ? (int)meta.at("dflash.selector_top_k").i64 : 16;
+        const int mask_id    = meta.count("tokenizer.ggml.mask_token_id") ? (int)meta.at("tokenizer.ggml.mask_token_id").i64 : 201818;
+        const auto& tlayers  = meta.at("dflash.target_layers").iv;
+
+        nlohmann::json cfg;
+        cfg["arch"] = "dflash";
+        cfg["dflash"] = {
+            {"num_hidden_layers", n_layers},
+            {"hidden_size", n_embd},
+            {"intermediate_size", n_ff},
+            {"num_attention_heads", n_head},
+            {"num_key_value_heads", n_kv},
+            {"head_dim", head_dim},
+            {"sliding_window", swa},
+            {"rope_theta", rope_theta},
+            {"rms_norm_eps", rms_eps},
+            {"block_size", block_size},
+            {"conv_kernel_size", conv_k},
+            {"conv_group_size", conv_g},
+            {"selector_rank", sel_rank},
+            {"selector_top_k", sel_topk},
+            {"mask_token_id", mask_id},
+            {"target_layers", tlayers},
+        };
+        config_json = cfg.dump();
+
+        auto add_f32 = [&](const std::string& sc_name, const std::string& gg_name) {
+            const auto& rt = st->raw.at(gg_name);
+            uint64_t nelem = 1;
+            for (auto d : rt.ne) nelem *= d;
+            std::vector<float> v(nelem);
+            dequant_row(rt.data, rt.type, (int)nelem, v.data());
+            std::vector<uint8_t> bytes(nelem * 4);
+            std::memcpy(bytes.data(), v.data(), bytes.size());
+            const uint8_t* ptr = keep_buf(*st, std::move(bytes));
+            Tensor t;
+            t.name = sc_name; t.enc = "f32"; t.res = "gpu";
+            for (auto it = rt.ne.rbegin(); it != rt.ne.rend(); ++it) t.shape.push_back((int64_t)*it);
+            Part p; p.bytes = nelem * 4; p.host = ptr;
+            t.parts["data"] = p;
+            tensors[sc_name] = std::move(t);
+            GgufState::Job j; j.scoria_name = sc_name; j.enc = "f32"; j.kind = GgufState::Job::OWNED_HOST_COPY;
+            st->jobs[sc_name] = std::move(j);
+        };
+
+        auto reg_mat = [&](const std::string& sc_name, const std::string& gg_name) {
+            const auto& rt = st->raw.at(gg_name);
+            const int K = (int)rt.ne[0], N = (int)rt.ne[1];
+            GgufState::Job j;
+            j.scoria_name = sc_name; j.src1 = gg_name; j.E = 1; j.N = N; j.K = K;
+            if (rt.type == GGML_Q4_K) {
+                j.enc = "q4k"; j.kind = GgufState::Job::EXPERT_KQ;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * (K / 2)}, {"hdr", (uint64_t)N * (K / 256) * 16}});
+            } else if (rt.type == GGML_Q5_K) {
+                j.enc = "q5k"; j.kind = GgufState::Job::EXPERT_KQ;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * (K / 2)}, {"hbits", (uint64_t)N * (K / 8)},
+                             {"hdr", (uint64_t)N * (K / 256) * 16}});
+            } else if (rt.type == GGML_Q6_K) {
+                j.enc = "q6k"; j.kind = GgufState::Job::EXPERT_KQ;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * (K / 2)}, {"hbits", (uint64_t)N * (K / 4)},
+                             {"hdr", (uint64_t)N * (K / 256) * 16}, {"d", (uint64_t)N * (K / 256) * 2}});
+            } else {
+                j.enc = "i8g64"; j.kind = GgufState::Job::DENSE_I8G64;
+                add_gpu_job(*st, tensors, std::move(j), {N, K},
+                            {{"codes", (uint64_t)N * K}, {"scales", (uint64_t)N * (K / 64) * 2}});
+            }
+        };
+
+        auto reg_host_raw = [&](const std::string& sc_name, const std::string& gg_name) {
+            const auto& rt = st->raw.at(gg_name);
+            Tensor t;
+            t.name = sc_name; t.enc = "bf16"; t.res = "host";
+            for (auto it = rt.ne.rbegin(); it != rt.ne.rend(); ++it) t.shape.push_back((int64_t)*it);
+            Part p; p.bytes = rt.nbytes; p.host = rt.data;
+            t.parts["data"] = p;
+            tensors[sc_name] = std::move(t);
+        };
+
+        reg_mat("fc", "fc.weight");
+        add_f32("enc_output_norm", "enc.output_norm.weight");
+        add_f32("output_norm", "output_norm.weight");
+        // Selector: hidden on GPU (i8g64, 1.7 MB), predecessor/successor on host mmap (206 MB saved!)
+        reg_mat("selector_hidden", "selector_hidden.weight");
+        reg_host_raw("selector_prev", "selector_predecessor.weight");
+        reg_host_raw("selector_next", "selector_successor.weight");
+
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string B = "blk." + std::to_string(l) + ".";
+            const std::string P = "layers." + std::to_string(l) + ".";
+            add_f32(P + "attn_norm",      B + "attn_norm.weight");
+            add_f32(P + "q_norm",         B + "attn_q_norm.weight");
+            add_f32(P + "k_norm",         B + "attn_k_norm.weight");
+            add_f32(P + "ffn_norm",       B + "ffn_norm.weight");
+            add_f32(P + "attn_conv_base", B + "attn_conv_base");
+            add_f32(P + "ffn_conv_base",  B + "ffn_conv_base");
+            reg_mat(P + "attn_conv_proj", B + "attn_conv_proj.weight");
+            reg_mat(P + "ffn_conv_proj",  B + "ffn_conv_proj.weight");
+            reg_mat(P + "q_proj",         B + "attn_q.weight");
+            reg_mat(P + "k_proj",         B + "attn_k.weight");
+            reg_mat(P + "v_proj",         B + "attn_v.weight");
+            reg_mat(P + "o_proj",         B + "attn_output.weight");
+            reg_mat(P + "ffn_gate",       B + "ffn_gate.weight");
+            reg_mat(P + "ffn_up",         B + "ffn_up.weight");
+            reg_mat(P + "ffn_down",       B + "ffn_down.weight");
+        }
+        return st;
+    }
+
+    if (arch != "qwen4exp")
+        throw std::runtime_error("Scoria GGUF loader supports qwen4exp, muse-glimmer, and dflash (got " + arch + ")");
 
     const int n_blocks = (int)meta.at("qwen4exp.block_count").i64;
     const int n_nextn = meta.count("qwen4exp.nextn_predict_layers") ? (int)meta["qwen4exp.nextn_predict_layers"].i64 : 0;
@@ -1489,24 +1780,75 @@ double gguf_upload(GgufState& st,
 
 size_t gguf_pageout_non_ple(const GgufState& st, const std::map<std::string, Tensor>& tensors) {
     size_t dropped = 0;
-    const uint8_t* ple_lo = nullptr;
-    const uint8_t* ple_hi = nullptr;
+    const uint8_t* keep_lo = nullptr;
+    const uint8_t* keep_hi = nullptr;
     auto it = tensors.find("layers.1.ple.ple_embedding.table");
-    if (it != tensors.end()) {
+    if (it == tensors.end()) it = tensors.find("embed_tokens.weight");
+    if (it != tensors.end() && it->second.res == "host") {
         const Part& p = it->second.part("data");
-        ple_lo = p.host;
-        ple_hi = p.host + p.bytes;
+        keep_lo = p.host;
+        keep_hi = p.host + p.bytes;
     }
     const long pg = sysconf(_SC_PAGESIZE);
+    auto pageout_range = [&](const uint8_t* lo, const uint8_t* hi) {
+        if (hi <= lo) return;
+        uintptr_t a = ((uintptr_t)lo + pg - 1) & ~(uintptr_t)(pg - 1);
+        uintptr_t b = (uintptr_t)hi & ~(uintptr_t)(pg - 1);
+        if (b > a && madvise((void*)a, b - a, MADV_PAGEOUT) == 0) dropped += (b - a);
+    };
     for (auto& sh : st.shards) {
         const uint8_t* s_lo = sh->map;
         const uint8_t* s_hi = sh->map + sh->len;
-        if (ple_lo && ple_lo >= s_lo && ple_hi <= s_hi) continue;   // skip the PLE shard
-        uint8_t* a = (uint8_t*)((uintptr_t)s_lo & ~(uintptr_t)(pg - 1));
-        size_t n = (size_t)(s_hi - a);
-        if (madvise(a, n, MADV_PAGEOUT) == 0) dropped += n;
+        if (keep_lo && keep_lo >= s_lo && keep_hi <= s_hi) {
+            // Keep only the host-resident table (PLE or token_embd) in page cache; evict GPU-uploaded weights
+            pageout_range(s_lo, keep_lo);
+            pageout_range(keep_hi, s_hi);
+            continue;
+        }
+        pageout_range(s_lo, s_hi);
     }
     return dropped;
+}
+
+std::string peek_arch(const std::string& path) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return "qwen4exp";
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 24) { ::close(fd); return "qwen4exp"; }
+    // Map only the first 64 MiB (enough for any GGUF header)
+    const size_t map_len = std::min<size_t>((size_t)st.st_size, 64ull << 20);
+    auto* m = static_cast<uint8_t*>(mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0));
+    ::close(fd);
+    if (m == MAP_FAILED) return "qwen4exp";
+    std::string arch = "qwen4exp";
+    if (std::memcmp(m, "GGUF", 4) == 0) {
+        try {
+            BufReader br{m + 4, m + map_len};
+            (void)br.read<uint32_t>(); // ver
+            (void)br.read<uint64_t>(); // n_tensors
+            const uint64_t n_kv = br.read<uint64_t>();
+            for (uint64_t i = 0; i < n_kv; ++i) {
+                std::string k = br.read_str();
+                uint32_t vt = br.read<uint32_t>();
+                if (k == "general.architecture" && vt == GT_STRING) {
+                    arch = br.read_str();
+                    break;
+                }
+                skip_val(br, vt);
+            }
+        } catch (...) {}
+    }
+    munmap(m, map_len);
+    return arch;
+}
+
+void gguf_dequant_row(const uint8_t* src, int32_t ggml_type, int K, float* dst) {
+    dequant_row(src, ggml_type, K, dst);
+}
+
+size_t gguf_row_bytes(int32_t ggml_type, int K) {
+    auto ti = ggml_type_info(ggml_type);
+    return (size_t)(K / ti.blck) * ti.bytes;
 }
 
 }  // namespace scoria

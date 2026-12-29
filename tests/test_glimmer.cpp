@@ -103,4 +103,78 @@ int main() {
     CHECK(hipFree(scores));
     CHECK(hipFree(scratch));
     std::puts("Glimmer draft top-16 matches CPU sort");
+
+    // Verify Flash Attention WMMA prefill against gqa_attn_gated (global causal + SWA ring wrap).
+    {
+        constexpr int NH = 32, NKV = 2, HD = 128, QDIM = NH * HD, KVDIM = NKV * HD;
+        constexpr int STRIDE = 2 * QDIM + 2 * KVDIM;
+        constexpr int SWA = 2048, MAX_M = 256, CAP = SWA + MAX_M + rewind_guard;
+        std::vector<float> hq(MAX_M * QDIM), hg(MAX_M * STRIDE);
+        std::vector<__half> hk(CAP * KVDIM), hv(CAP * KVDIM);
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        for (auto& v : hq) v = dist(rng);
+        for (auto& v : hg) v = dist(rng);
+        for (auto& v : hk) v = __float2half(dist(rng));
+        for (auto& v : hv) v = __float2half(dist(rng));
+        float *dq, *dg, *dout_ref, *dout_wmma;
+        __half *dk, *dv;
+        CHECK(hipMalloc(&dq, hq.size() * sizeof(float)));
+        CHECK(hipMalloc(&dg, hg.size() * sizeof(float)));
+        CHECK(hipMalloc(&dk, hk.size() * sizeof(__half)));
+        CHECK(hipMalloc(&dv, hv.size() * sizeof(__half)));
+        CHECK(hipMalloc(&dout_ref, MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&dout_wmma, MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMemcpy(dq, hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dg, hg.data(), hg.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dk, hk.data(), hk.size() * sizeof(__half), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dv, hv.data(), hv.size() * sizeof(__half), hipMemcpyHostToDevice));
+        const float scale = 1.f / std::sqrt((float)HD);
+        std::vector<float> ref_o(MAX_M * QDIM), wmma_o(MAX_M * QDIM);
+        float global_max_err = 0.f;
+        auto check_case = [&](bool is_swa, int m, int pos0, int cap) -> bool {
+            gqa_attn_gated<<<dim3(NH, m), HD>>>(dq, dk, dv, dg, STRIDE, dout_ref,
+                                                NH, NKV, HD, pos0, SWA, cap, is_swa, scale);
+            gqa_attn_pf_wmma<2, true><<<dim3(NKV, (m + 1) / 2), HD>>>(dq, dk, dv, dg, STRIDE, dout_wmma,
+                                                                      NH, NKV, HD, pos0, SWA, cap, is_swa, scale, m);
+            auto e = hipGetLastError();
+            if (e != hipSuccess) { std::fprintf(stderr, "kernel error: %s\n", hipGetErrorString(e)); return false; }
+            e = hipMemcpy(ref_o.data(), dout_ref, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost);
+            if (e != hipSuccess) { std::fprintf(stderr, "memcpy ref error: %s\n", hipGetErrorString(e)); return false; }
+            e = hipMemcpy(wmma_o.data(), dout_wmma, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost);
+            if (e != hipSuccess) { std::fprintf(stderr, "memcpy wmma error: %s\n", hipGetErrorString(e)); return false; }
+            float max_err = 0.f;
+            for (int i = 0; i < m * QDIM; ++i) {
+                if (!std::isfinite(wmma_o[i])) {
+                    std::fprintf(stderr, "PF WMMA non-finite swa=%d M=%d pos0=%d idx=%d\n", is_swa, m, pos0, i);
+                    return false;
+                }
+                max_err = std::max(max_err, std::fabs(ref_o[i] - wmma_o[i]));
+            }
+            if (max_err >= 5e-3f) {
+                std::fprintf(stderr, "PF WMMA mismatch swa=%d M=%d pos0=%d max_err=%g\n", is_swa, m, pos0, max_err);
+                return false;
+            }
+            global_max_err = std::max(global_max_err, max_err);
+            return true;
+        };
+        // Global causal (cap large enough to cover pos0 + m without wrap)
+        for (int m : {17, 64, 127, 256}) {
+            for (int pos0 : {0, 1024, 4096}) {
+                if (!check_case(false, m, pos0, CAP)) return 1;
+            }
+        }
+        // SWA causal including mid-tile ring wrap and post-wrap positions
+        for (int m : {17, 64, 127, 256}) {
+            for (int pos0 : {0, 2000, CAP - 70, CAP + 500}) {
+                if (!check_case(true, m, pos0, CAP)) return 1;
+            }
+        }
+        CHECK(hipFree(dout_wmma));
+        CHECK(hipFree(dout_ref));
+        CHECK(hipFree(dv));
+        CHECK(hipFree(dk));
+        CHECK(hipFree(dg));
+        CHECK(hipFree(dq));
+        std::printf("Glimmer prefill WMMA attention matches reference (max_abs_err=%.4g)\n", global_max_err);
+    }
 }

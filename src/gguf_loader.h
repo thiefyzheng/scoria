@@ -77,7 +77,14 @@ double gguf_upload(GgufState& st,
                    const std::function<bool(const Tensor&)>& want,
                    const std::vector<std::vector<std::string>>& fuse);
 
-// Advise the OS to page out non-PLE GGUF shard pages after upload.
+// Advise the OS to page out non-PLE / non-host-embed GGUF shard pages after upload.
 size_t gguf_pageout_non_ple(const GgufState& st, const std::map<std::string, Tensor>& tensors);
+
+// Quickly inspect a .gguf or .scoria file header and return its architecture (e.g. "qwen4exp", "muse-glimmer").
+std::string peek_arch(const std::string& path);
+
+// Dequantize a single GGML row of length K into f32 (for host-RAM token_embd lookup).
+void gguf_dequant_row(const uint8_t* src, int32_t ggml_type, int K, float* dst);
+size_t gguf_row_bytes(int32_t ggml_type, int K);
 
 }  // namespace scoria

@@ -33,7 +33,7 @@ __device__ __forceinline__ void bitonic(float* v, int* id, int n) {
 }
 
 // grid (TK_PARTS, M), block 1024. Row m at x + m * xs, n values; out[m][part][TK].
-__global__ void __launch_bounds__(1024) topk_part(const float* __restrict__ x, size_t xs, int n,
+static __global__ void __launch_bounds__(1024) topk_part(const float* __restrict__ x, size_t xs, int n,
                                                   float* __restrict__ pv, int* __restrict__ pi) {
     __shared__ float v[TK_SORT];
     __shared__ int id[TK_SORT];
@@ -54,7 +54,7 @@ __global__ void __launch_bounds__(1024) topk_part(const float* __restrict__ x, s
 }
 
 // grid M, block 1024: merge a row's TK_PARTS * TK candidates into its top TK (sorted).
-__global__ void __launch_bounds__(1024) topk_merge(const float* __restrict__ pv, const int* __restrict__ pi,
+static __global__ void __launch_bounds__(1024) topk_merge(const float* __restrict__ pv, const int* __restrict__ pi,
                                                    float* __restrict__ ov, int* __restrict__ oi) {
     __shared__ float v[TK_PARTS * TK];
     __shared__ int id[TK_PARTS * TK];

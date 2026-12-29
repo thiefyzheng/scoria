@@ -14,14 +14,14 @@ option(SCORIA_CUDA "Enable optional CUDA (RTX 5060M) prefill offload and vision 
 
 find_package(hip REQUIRED)
 
-set(SCORIA_CORE_SRCS src/pack.cpp src/gguf_loader.cpp src/model.cpp)
+set(SCORIA_CORE_SRCS src/pack.cpp src/gguf_loader.cpp src/model.cpp src/glimmer_model.cpp src/glimmer_dflash2.cpp)
 if(SCORIA_CUDA)
   list(APPEND SCORIA_CORE_SRCS src/cuda_stage.cpp src/dflash_5060m.cpp)
 endif()
 
 add_library(scoria_core STATIC ${SCORIA_CORE_SRCS})
 set_target_properties(scoria_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-set_source_files_properties(src/pack.cpp src/gguf_loader.cpp src/model.cpp PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/pack.cpp src/gguf_loader.cpp src/model.cpp src/glimmer_model.cpp src/glimmer_dflash2.cpp PROPERTIES LANGUAGE HIP)
 set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS -munsafe-fp-atomics)
 target_include_directories(scoria_core PUBLIC src third_party)
 target_link_libraries(scoria_core PUBLIC hip::host)
@@ -62,6 +62,10 @@ target_link_libraries(test_qsa PRIVATE scoria_core)
 add_executable(test_gemv tests/test_gemv.cpp)
 set_source_files_properties(tests/test_gemv.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_gemv PRIVATE scoria_core)
+
+add_executable(test_glimmer tests/test_glimmer.cpp)
+set_source_files_properties(tests/test_glimmer.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_glimmer PRIVATE scoria_core)
 
 add_executable(test_hc tests/test_hc.cpp)
 set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)
@@ -136,3 +140,15 @@ target_link_libraries(scoria-serve PRIVATE scoria_core)
 add_executable(mtp_resid bench/mtp_resid.cpp)
 set_source_files_properties(bench/mtp_resid.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(mtp_resid PRIVATE scoria_core)
+
+# Optional Glimmer vision adapter, independent of SCORIA_CUDA.
+set(SCORIA_LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp" CACHE PATH "llama.cpp source with Glimmer mtmd support")
+set(SCORIA_MTMD_LIB_DIR "${SCORIA_LLAMA_DIR}/build-vk/bin" CACHE PATH "Directory of built mtmd and llama shared libraries")
+if(EXISTS "${SCORIA_MTMD_LIB_DIR}/libmtmd.so" AND EXISTS "${SCORIA_LLAMA_DIR}/tools/mtmd/mtmd.h")
+  add_library(scoria_glimmer_vision SHARED src/glimmer_vision.cpp)
+  target_include_directories(scoria_glimmer_vision PRIVATE
+    ${SCORIA_LLAMA_DIR}/include ${SCORIA_LLAMA_DIR}/ggml/include ${SCORIA_LLAMA_DIR}/tools/mtmd)
+  foreach(lib mtmd llama ggml ggml-base)
+    target_link_libraries(scoria_glimmer_vision PRIVATE "${SCORIA_MTMD_LIB_DIR}/lib${lib}.so")
+  endforeach()
+endif()

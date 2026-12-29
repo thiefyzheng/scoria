@@ -2,6 +2,8 @@
 #include "kernels/glimmer.h"
 #include <vector>
 #include <random>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 using namespace scoria::glimmer;
@@ -60,5 +62,58 @@ int main() {
             error=std::max(error,diff);
         }
         printf("len=%d rows=%d baseline=%.2fus split=%.2fus max_abs=%g\n",len,rows,us[0],us[1],error);
+    }
+
+    // Prefill WMMA microbenchmark (baseline vs BQT=1/2 x 2-pass/1-pass)
+    constexpr int maxM = 512, swa = 2048, pf_cap = 9216;
+    auto qp = buffer<float>(maxM * Q, true);
+    auto gp = buffer<float>(maxM * S, true);
+    auto kp = buffer<__half>(pf_cap * K * D, true);
+    auto vp = buffer<__half>(pf_cap * K * D, true);
+    auto yp = buffer<float>(maxM * Q);
+    printf("\n--- Prefill attention (SWA=2048 and Global) ---\n");
+    for (bool is_swa : {true, false}) {
+        for (int M : {128, 256, 512}) {
+            for (int pos0 : {0, 2048, 4096, 7936}) {
+                if (pos0 + M > pf_cap) continue;
+                const float scale = 1.f / sqrtf(D);
+                std::vector<float> ref(M * Q), out(M * Q);
+                auto bench = [&](int mode, float& us, float& max_err) {
+                    auto call = [&]() {
+                        if (mode == 0) gqa_attn_gated<<<dim3(H, M), D>>>(qp, kp, vp, gp, S, yp, H, K, D, pos0, swa, pf_cap, is_swa, scale);
+                        else if (mode == 1) gqa_attn_pf_wmma<1, false><<<dim3(K, M), D>>>(qp, kp, vp, gp, S, yp, H, K, D, pos0, swa, pf_cap, is_swa, scale, M);
+                        else if (mode == 2) gqa_attn_pf_wmma<1, true><<<dim3(K, M), D>>>(qp, kp, vp, gp, S, yp, H, K, D, pos0, swa, pf_cap, is_swa, scale, M);
+                        else if (mode == 3) gqa_attn_pf_wmma<2, false><<<dim3(K, (M + 1) / 2), D>>>(qp, kp, vp, gp, S, yp, H, K, D, pos0, swa, pf_cap, is_swa, scale, M);
+                        else gqa_attn_pf_wmma<2, true><<<dim3(K, (M + 1) / 2), D>>>(qp, kp, vp, gp, S, yp, H, K, D, pos0, swa, pf_cap, is_swa, scale, M);
+                    };
+                    call();
+                    CHECK(hipGetLastError());
+                    CHECK(hipMemcpy((mode == 0 ? ref : out).data(), yp, M * Q * sizeof(float), hipMemcpyDeviceToHost));
+                    max_err = 0.f;
+                    if (mode > 0) {
+                        for (int j = 0; j < M * Q; ++j) {
+                            float d = fabsf(ref[j] - out[j]);
+                            if (!std::isfinite(out[j]) || d > 1e-2f) {
+                                fprintf(stderr, "PF mismatch mode=%d swa=%d M=%d pos0=%d j=%d: ref=%g out=%g\n",
+                                        mode, is_swa, M, pos0, j, ref[j], out[j]);
+                                exit(1);
+                            }
+                            if (d > max_err) max_err = d;
+                        }
+                    }
+                    CHECK(hipEventRecord(start));
+                    for (int j = 0; j < 10; ++j) call();
+                    CHECK(hipEventRecord(stop));
+                    CHECK(hipEventSynchronize(stop));
+                    float ms = 0.f;
+                    CHECK(hipEventElapsedTime(&ms, start, stop));
+                    us = ms * 100.f;
+                };
+                float t[5], e[5];
+                for (int mode = 0; mode < 5; ++mode) bench(mode, t[mode], e[mode]);
+                printf("swa=%d M=%3d pos0=%4d | base=%7.1fus | b1_2p=%6.1fus b1_1p=%6.1fus b2_2p=%6.1fus b2_1p=%6.1fus | err=%.4g\n",
+                       is_swa, M, pos0, t[0], t[1], t[2], t[3], t[4], std::max({e[1], e[2], e[3], e[4]}));
+            }
+        }
     }
 }

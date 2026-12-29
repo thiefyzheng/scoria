@@ -138,3 +138,69 @@ Keep adaptive verification for mixed workloads. Fixed 16 was marginally
 faster at 512 but slower at 8192. RDNA had the lowest total time at 8192
 despite Scoria's faster speculative generation. Long-prompt processing
 is the clearest next optimization target for this workload.
+
+## 8K prefill follow-up
+
+Added opt-in HIP event profiling (`SCORIA_GLIMMER_PROFILE=1`), a 16:1 GQA
+FP16 WMMA Flash Attention prefill kernel (`gqa_attn_pf_wmma<2, true>`,
+dispatching for `M > 16`), and Q4_K prefill GEMM optimizations
+(all-256-thread dequantization with `v_perm_b32` and `(M_tile, N_tile)`
+grid swizzling for L2/MALL weight reuse). Decode and DFlash verification
+paths (`M <= 16`) remain unchanged. The prior baseline binaries are
+preserved in `build/pre-8k-prefill-tune/`.
+
+### Profiling breakdown (8192 prompt tokens, GPU ms)
+
+| Stage | Baseline (`C=256`) | + WMMA Attn (`C=256`) | + Q4_K GEMM (`C=256`) | Candidate (`C=512`) |
+|---|---:|---:|---:|---:|
+| `attn_swa` | 2722.8 | 418.5 | 419.6 | 367.0 |
+| `attn_global` | 2051.2 | 303.9 | 305.7 | 269.4 |
+| GEMMs (`qkvg`, `o_post`, `ffn_gu`, `ffn_down_post`) | 5983.8 | 5712.8 | 5433.0 | 5232.2 |
+| **TOTAL_GPU** | **10960.7** | **6634.5** | **6346.9** | **6060.7** |
+
+### CLI A/B medians (3 alternating pairs, `C=256`, 100% exact parity)
+
+| Suite | Metric | Baseline | Candidate | Ratio |
+|---|---|---:|---:|---:|
+| 8K + DFlash (`gen=128`) | Prefill tok/s | 750.6 | 1310.4 | 1.7458× |
+| 8K + DFlash (`gen=128`) | Decode tok/s (AL) | 69.3 (3.97) | 69.4 (3.97) | 1.0014× |
+| 8K plain (`gen=128`) | Prefill tok/s | 749.4 | 1309.7 | 1.7477× |
+| 8K plain (`gen=128`) | Decode tok/s | 39.0 | 39.0 | 1.0000× |
+| 512 + DFlash (`gen=256`) | Prefill tok/s | 1213.6 | 1350.4 | 1.1127× |
+| 512 + DFlash (`gen=256`) | Decode tok/s (AL) | 111.7 (4.81) | 111.8 (4.81) | 1.0009× |
+
+All 9 pairs matched bit-for-bit on generated token IDs. VRAM remained
+16.44 GiB (with DFlash) and 14.55 GiB (plain) at `ctx=9216`.
+
+### `--prefill` chunk sweep (8K / 512 with DFlash, `gen=128`)
+
+| Chunk `C` | Baseline 512 tok/s | Candidate 512 tok/s | Baseline 8K tok/s | Candidate 8K tok/s | VRAM GiB |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 1132.7 | 1235.8 | 721.9 | 1194.6 | 16.38 |
+| 256 | 1208.4 | 1350.0 | 750.4 | 1309.1 | 16.44 |
+| 512 | 1254.2 | 1399.9 | 767.2 | 1361.8 | 16.55 |
+
+`prefill_chunk=256` remains the default to preserve VRAM headroom at
+`ctx=524288`.
+
+### Server comparison medians (`glimmer_engines.py`, `gen=128`, 3 runs)
+
+| Prompt | Engine | Prefill tok/s | Decode tok/s | Wall seconds | Drafts / Acc |
+|---:|---|---:|---:|---:|---:|
+| 512 | scoria-draft (before) | 1250.9 | 86.2 | 1.884 | 224 / 89 |
+| 512 | scoria-draft (after) | 1414.8 | 86.3 | 1.834 | 224 / 89 |
+| 512 | scoria-plain (after) | 1418.7 | 41.5 | 3.421 | — |
+| 8192 | rdna-draft | 1086.9 | 65.1 | 9.491 | 499 / 91 |
+| 8192 | scoria-draft (before) | 743.9 | 77.3 | 12.657 | 231 / 94 |
+| 8192 | scoria-draft (after) | 1302.1 | 77.3 | 7.937 | 231 / 94 |
+| 8192 | scoria-plain (after) | 1304.5 | 39.0 | 9.535 | — |
+
+All 12 candidate server runs matched the baseline SHA-256 token hashes
+(`58405fa3e3bf5005` at 512, `5fe907bd03100d6a` at 8192).
+
+### Regression checks
+
+- `test_glimmer`: Q4_K decode/prefill bit-exact, top-16 exact, and prefill
+  WMMA attention matches `gqa_attn_gated` across global causal and SWA
+  ring-wrap cases (`max_abs_err=1.104e-4`).
+- `test_glimmer_gpu_rewind`: passed on candidate `scoria-serve`.
