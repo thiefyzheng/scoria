@@ -2,6 +2,8 @@
 
 A C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) on a single **AMD RX 7900 XTX** (`gfx1100`).
 
+Experimental [Muse Glimmer 1.5 support](docs/glimmer.md) includes GGUF loading, DFlash-2 and OpenAI-compatible tool calls.
+
 Inspired by [Basalt](https://github.com/jesdga95/basalt), but built specifically for RDNA 3 — no FP8/FP4 hardware, just WMMA FP16, Infinity Cache, and hand-tuned HIP kernels. Experimental and actively developed.
 
 ## Performance (single RX 7900 XTX, 24 GiB)

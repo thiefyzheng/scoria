@@ -43,6 +43,7 @@ def build_parser():
                     help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
     ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
     ap.add_argument("--mtp", type=int, default=None, help="speculative decoding MTP draft depth K")
+    ap.add_argument("--dflash", default="", help="path to DFlash-2 drafter GGUF (for Muse Glimmer 1.5)")
     ap.add_argument("--draft-vocab", default=os.path.join(ROOT, "data", "draft-vocab", "qwen4-mtp.txt"),
                     help="MTP draft vocabulary file (used with --mtp; the shipped one makes --profile iq5 with MTP fit "
                          "in 24 GiB; pass '' for the full head)")
@@ -83,6 +84,7 @@ def build_parser():
 # parsing, SSE framing) import without a GPU, tokenizer or checkpoint -- see tests/py/.
 A = build_parser().parse_args(["<unset>"])
 TOK = Q = None
+MODEL_ARCH = "qwen4exp"
 GEN = {}
 IM_END, EOT = 248046, 248044
 THINK_O = THINK_C = TOOL_O = None
@@ -121,6 +123,8 @@ class Engine:
         extra = shlex.split(A.engine_args)
         if A.mtp is not None and "--mtp" not in extra:
             cmd += ["--mtp", str(A.mtp)]
+        if A.dflash and "--dflash" not in extra:
+            cmd += ["--dflash", A.dflash]
         mtp_on = bool(A.mtp) or "--mtp" in extra
         if mtp_on and A.draft_vocab and "--draft-vocab" not in extra:
             cmd += ["--draft-vocab", A.draft_vocab]
@@ -792,10 +796,143 @@ def allow_optional_tokenizer_imports():
     dmu.get_imports = get_imports
 
 
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', re.S)
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+
+
+def _unesc_xml(s):
+    return s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&#39;", "'").replace("&amp;", "&")
+
+
+def _parse_atem_calls(text, tools=None):
+    out = []
+    for im in _ATEM_INVOKE_RE.finditer(text):
+        name = _fix_name(_unesc_xml(im.group(1).strip()), tools)
+        types = _param_types(tools, name)
+        args = {}
+        for pm in _ATEM_PARAM_RE.finditer(im.group(2)):
+            k = _unesc_xml(pm.group(1).strip())
+            raw_v = _unesc_xml(pm.group(2))
+            args[k] = _coerce_param(raw_v, types.get(k))
+        out.append({"name": name, "arguments": json.dumps(args, ensure_ascii=False)})
+    return out
+
+
+class GlimmerStream:
+    """Splits Muse Glimmer 1.5 assistant output into reasoning (`to=self`), content (`to=user`), and ATEM tool calls."""
+
+    def __init__(self, stop=None, tools=None, tok=None, stops=None):
+        self.tok = tok or TOK
+        self.eos = set(STOPS if stops is None else stops)
+        self.start_id = getattr(self.tok, "start_id", -1)
+        self.msg_id = getattr(self.tok, "message_id", -1)
+        self.eom_id = getattr(self.tok, "eom_id", -1)
+        self.tools = tools
+        self.state = "header"   # "header" | "think" | "content" | "tool"
+        self.hdr_ids = []
+        self.buf, self.sent = [], ""
+        self.recipient = None
+        self.tool_buf = []
+        self.tool_calls = []
+        self.matcher = StopMatcher(stop)
+        self.counts = {"think": 0, "content": 0, "tool": 0}
+        self.n_used = 0
+
+    @property
+    def stopped(self):
+        return self.matcher.hit is not None
+
+    def _flush_buf(self):
+        s = self.tok.decode(self.buf, skip_special_tokens=True)
+        if s.endswith("\ufffd"):
+            return None
+        d, self.sent = s[len(self.sent):], s
+        return d
+
+    def _flush_tool(self):
+        txt = self.tok.decode(self.tool_buf, skip_special_tokens=True)
+        # Glimmer can put the function name in the header and only parameters in the body.
+        if self.recipient in _tool_names(self.tools) and not _ATEM_INVOKE_RE.search(txt):
+            if not txt.strip() or _ATEM_PARAM_RE.search(txt):
+                txt = f'<atem:invoke name="{self.recipient}">{txt}</atem:invoke>'
+        self.recipient = None
+        self.tool_buf = []
+        out = []
+        for fn in _parse_atem_calls(txt, self.tools):
+            tc = openai_tool_call(len(self.tool_calls), fn)
+            self.tool_calls.append(tc)
+            out.append(("tool_call", tc))
+        return out
+
+    def feed(self, tids):
+        out = []
+        for tid in tids:
+            if self.stopped or tid in self.eos:
+                if tid in self.eos and self.state == "tool":
+                    out.extend(self._flush_tool())
+                continue
+            self.n_used += 1
+            if tid == self.start_id or tid == self.eom_id:
+                if self.state == "tool":
+                    out.extend(self._flush_tool())
+                self.state = "header"
+                self.hdr_ids, self.buf, self.sent = [], [], ""
+                continue
+            if self.state == "header":
+                if tid == self.msg_id:
+                    hdr = self.tok.decode(self.hdr_ids, skip_special_tokens=True).lower()
+                    if "to=self" in hdr:
+                        self.state = "think"
+                    elif "to=user" in hdr or "to=commentary" in hdr:
+                        self.state = "content"
+                    elif "to=" in hdr:
+                        match = re.search(r"to=([\w.-]+)", hdr)
+                        self.recipient = _fix_name(match.group(1), self.tools) if match else None
+                        self.state = "tool"
+                    else:
+                        self.state = "content"
+                    self.hdr_ids, self.buf, self.sent = [], [], ""
+                else:
+                    self.hdr_ids.append(tid)
+                continue
+            if self.state == "tool":
+                self.counts["tool"] += 1
+                self.tool_buf.append(tid)
+                continue
+            self.buf.append(tid)
+            d = self._flush_buf()
+            if not d:
+                continue
+            if self.state == "think":
+                self.counts["think"] += 1
+                out.append(("reasoning_content", d))
+            else:
+                self.counts["content"] += 1
+                d = self.matcher.feed(d)
+                if d:
+                    out.append(("content", d))
+        return out
+
+    def finish(self):
+        out = []
+        if self.state == "tool":
+            out.extend(self._flush_tool())
+        tail = self.matcher.flush()
+        if tail:
+            out.append(("content", tail))
+        return out
+
+
+def make_stream(thinking, stop=None, tools=None):
+    if MODEL_ARCH == "muse-glimmer":
+        return GlimmerStream(stop=stop, tools=tools)
+    return Stream(thinking, stop=stop, tools=tools)
+
+
 def init(argv=None):
     """Parse args, load the tokenizer / chat encoder and start the engine (and optional vision encoder)."""
     global A, TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, ENGINE, VISION, VISION_LIB, VISION_SWAP
-    global VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+    global VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d, MODEL_ARCH, STOPS
     ap = build_parser()
     A = ap.parse_args(argv)
     if not A.pack:
@@ -803,6 +940,22 @@ def init(argv=None):
     if A.ctx is None:
         A.ctx = default_ctx(A.profile)
     A.think_budget = max(0, A.think_budget)   # negative = disabled, same as 0
+    sys.path.insert(0, HERE)
+    from gguf_tokenizer import GgufTokenizer, peek_gguf_arch
+    arch = peek_gguf_arch(A.pack) if A.pack.endswith(".gguf") else ""
+    if arch == "muse-glimmer":
+        MODEL_ARCH = "muse-glimmer"
+        TOK = GgufTokenizer(A.pack)
+        GEN = dict(TOK.default_gen)
+        STOPS = [TOK.eos_id, TOK.eot_id]
+        THINK_O = THINK_C = TOOL_O = -1
+        if A.model_id in ("qwen4-35b-a3b", "scoria-qwen4-35b-a3b"):
+            A.model_id = "muse-glimmer-1.5-30b"
+        ENGINE = Engine()
+        VISION = None
+        VISION_LIB = ""
+        VISION_SWAP = 0
+        return
     from transformers import AutoTokenizer
     allow_optional_tokenizer_imports()
     TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
@@ -1010,7 +1163,7 @@ class H(BaseHTTPRequestHandler):
 
     def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(),
              vision_arg=None, vision_ms=0.0, stop=None, tools=None):
-        st = Stream(thinking, stop=stop, tools=tools)
+        st = make_stream(thinking, stop=stop, tools=tools)
         gen, info, done = [], {}, {}
         t0 = time.time()
         text = {"reasoning_content": "", "content": ""}
@@ -1042,6 +1195,8 @@ class H(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 budget = A.think_budget if thinking else 0
             budget = max(0, budget)   # negative (CLI or request) = disabled, not "over budget on the first token"
+            if MODEL_ARCH == "muse-glimmer":  # Qwen thought-budget injection uses Qwen-only control tokens
+                budget = 0
             if vision_arg is not None:   # the engine consumes the image embeddings file: a resume could not resend it
                 budget = 0
             ctx, left = prompt, max_new

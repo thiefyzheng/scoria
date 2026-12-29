@@ -13,6 +13,9 @@
 #include <string>
 #include <vector>
 
+#include "gguf_loader.h"
+#include "glimmer_dflash2.h"
+#include "glimmer_model.h"
 #include "model.h"
 
 static void print_usage(FILE* f) {
@@ -35,6 +38,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* pack = nullptr;
+    const char* dflash_path = nullptr;
+    int n_agents = 0;
     std::vector<int> ids;
     int gen = 0, ctx = 8192;
     const char* dump = nullptr;
@@ -66,6 +71,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--no-kv-stream")) kv_stream = 0;
         else if (!strcmp(argv[i], "--kv-cache-g")) { kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
         else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
+        else if (!strcmp(argv[i], "--dflash")) dflash_path = need_arg(i, "--dflash");
+        else if (!strcmp(argv[i], "--agents")) n_agents = atoi(need_arg(i, "--agents"));
         else if (!strcmp(argv[i], "--batch")) batch = atoi(need_arg(i, "--batch"));
         else if (!strcmp(argv[i], "--prefill")) {
             prefill_chunk = -1;
@@ -94,6 +101,133 @@ int main(int argc, char** argv) {
     if (!pack || argc < 3) {
         print_usage(stderr);
         return 2;
+    }
+    if (scoria::peek_arch(pack) == "muse-glimmer") {
+        const int outputs = n_agents > 0 && gen <= 0 ? 32 : std::max(0, gen);
+        if (ids.empty() || seek != 0 || ctx <= 0 || ids.size() + outputs > (size_t)ctx) {
+            fprintf(stderr, "Glimmer requires a nonempty prompt, zero seek and room for generation in --ctx\n");
+            return 2;
+        }
+        scoria::GlimmerOptions gopt;
+        gopt.max_ctx = ctx;
+        if (prefill_chunk > 0) gopt.prefill_chunk = prefill_chunk;
+        if (n_agents > 1) gopt.max_slots = n_agents;
+        auto t0 = std::chrono::steady_clock::now();
+        scoria::GlimmerModel gm(pack, gopt);
+        if (n_agents > 0) {
+            size_t vfree = 0, vtot = 0;
+            (void)hipMemGetInfo(&vfree, &vtot);
+            printf("loaded muse-glimmer (%d agent slots, ctx=%d) in %.1f s; VRAM used %.2f GiB of %.2f GiB\n",
+                   n_agents, ctx,
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                   (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
+            std::vector<int> sids(n_agents), toks(n_agents), poss(n_agents, 0), nexts(n_agents);
+            for (int a = 0; a < n_agents; ++a) sids[a] = a;
+            // Feed prompt tokens in lockstep across all N agents
+            for (size_t i = 0; i < ids.size(); ++i) {
+                for (int a = 0; a < n_agents; ++a) { toks[a] = ids[i]; poss[a] = (int)i; }
+                gm.step_slots(sids.data(), toks.data(), poss.data(), n_agents, nexts.data());
+            }
+            const int ngen = gen > 0 ? gen : 32;
+            auto t1 = std::chrono::steady_clock::now();
+            for (int step = 0; step < ngen; ++step) {
+                for (int a = 0; a < n_agents; ++a) { toks[a] = nexts[a]; poss[a] = (int)ids.size() + step; }
+                gm.step_slots(sids.data(), toks.data(), poss.data(), n_agents, nexts.data());
+            }
+            const double gs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            const double per_agent = ngen / gs;
+            printf("%d agents x %d tokens in %.3f s = %.1f tok/s aggregate (%.1f tok/s per agent)\n",
+                   n_agents, ngen, gs, per_agent * n_agents, per_agent);
+            return 0;
+        }
+        std::unique_ptr<scoria::GlimmerDFlash2> df;
+        if (dflash_path) df = std::make_unique<scoria::GlimmerDFlash2>(dflash_path, gm);
+        size_t vfree = 0, vtot = 0;
+        (void)hipMemGetInfo(&vfree, &vtot);
+        printf("loaded muse-glimmer%s in %.1f s (upload %.1f s); K/V fp16; VRAM used %.2f GiB of %.2f GiB\n",
+               df ? " + DFlash-2" : "",
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+               gm.upload_seconds() + (df ? df->upload_seconds() : 0.0),
+               (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
+        int pos = seek, next = -1;
+        auto tp = std::chrono::steady_clock::now();
+        if (df) {
+            const auto& tl = df->target_layers();
+            const int n_ids = (int)ids.size();
+            const int max_tail = std::min(n_ids, df->capture_buf_cap());
+            next = gm.prefill(ids.data(), n_ids, pos, nullptr,
+                              tl.data(), (int)tl.size(), df->capture_buf(), max_tail);
+            df->inject(max_tail, pos + n_ids - max_tail);
+            pos += n_ids;
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+            printf("prefilled %zu tokens (+DFlash-2 inject) in %.3f s = %.1f tok/s\n", ids.size(), s, ids.size() / s);
+            if (gen > 0) {
+                const int B = df->block_size();
+                std::vector<int> block(B), v_argmax(B), out;
+                int steps = 0, total_acc = 0;
+                double draft_ms = 0.0, verify_ms = 0.0, inject_ms = 0.0;
+                auto t1 = std::chrono::steady_clock::now();
+                out.push_back(next);
+                while ((int)out.size() < gen) {
+                    auto td0 = std::chrono::steady_clock::now();
+                    df->draft(next, pos, block.data());
+                    draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+                    auto tv0 = std::chrono::steady_clock::now();
+                    const int width = std::min(B, gen - (int)out.size());
+                    gm.step_batch(block.data(), width, pos, nullptr, v_argmax.data(),
+                                  tl.data(), (int)tl.size(), df->capture_buf());
+                    verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+
+                    // Accept longest matching prefix: block[0] is at `pos`, v_argmax[k] predicts block[k+1]
+                    int k = 0;
+                    while (k < width - 1 && v_argmax[k] == block[k + 1]) ++k;
+                    const int n_commit = k + 1; // block[0..k] are committed at pos..pos+k
+                    const int bonus = v_argmax[k];
+
+                    auto ti0 = std::chrono::steady_clock::now();
+                    df->inject(n_commit, pos);
+                    inject_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+
+                    pos += n_commit;
+                    for (int j = 1; j <= k && (int)out.size() < gen; ++j) out.push_back(block[j]);
+                    if ((int)out.size() < gen) out.push_back(bonus);
+                    next = bonus;
+                    total_acc += n_commit;
+                    ++steps;
+                }
+                const double gs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+                printf("generated:");
+                for (int t : out) printf(" %d", t);
+                printf("\n%zu tokens in %.3f s = %.1f tok/s (steps=%d, AL=%.2f, draft=%.2fms verify=%.2fms inject=%.2fms)\n",
+                       out.size(), gs, out.size() / gs, steps, (double)total_acc / std::max(1, steps),
+                       draft_ms / std::max(1, steps), verify_ms / std::max(1, steps), inject_ms / std::max(1, steps));
+            }
+            return 0;
+        }
+        if (prefill_chunk != 0 && ids.size() > 1) {
+            next = gm.prefill(ids.data(), (int)ids.size(), pos);
+            pos += (int)ids.size();
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+            printf("prefilled %zu tokens in %.3f s = %.1f tok/s\n", ids.size(), s, ids.size() / s);
+        } else {
+            for (size_t i = 0; i < ids.size(); ++i) next = gm.step(ids[i], pos++);
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+            printf("fed %zu tokens in %.3f s = %.1f tok/s\n", ids.size(), s, ids.size() / s);
+        }
+        if (gen > 0) {
+            std::vector<int> out;
+            auto t1 = std::chrono::steady_clock::now();
+            for (int i = 0; i < gen; ++i) {
+                out.push_back(next);
+                next = gm.step(next, pos++);
+            }
+            const double gs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            printf("generated:");
+            for (int t : out) printf(" %d", t);
+            printf("\n%d tokens in %.3f s = %.1f tok/s\n", gen, gs, gen / gs);
+        }
+        return 0;
     }
     scoria::ModelOptions opt;
     opt.max_ctx = ctx;

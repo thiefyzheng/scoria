@@ -1,5 +1,6 @@
 #include <set>
 #include "pack.h"
+#include "gguf_loader.h"
 
 #include <hip/hip_runtime.h>
 #include <fcntl.h>
@@ -36,7 +37,16 @@ Pack::Pack(const std::string& path) {
     void* m = mmap(nullptr, map_len_, PROT_READ, MAP_SHARED, fd_, 0);
     if (m == MAP_FAILED) throw std::runtime_error("mmap failed: " + path);
     map_ = static_cast<uint8_t*>(m);
-    if (map_len_ < 24 || std::memcmp(map_, kMagic, 8) != 0) throw std::runtime_error("not a .scoria pack: " + path);
+    if (map_len_ >= 4 && std::memcmp(map_, "GGUF", 4) == 0) {
+        munmap(map_, map_len_);
+        map_ = nullptr;
+        ::close(fd_);
+        fd_ = -1;
+        map_len_ = 0;
+        gguf_ = gguf_load(path, config_, tensors_);
+        return;
+    }
+    if (map_len_ < 24 || std::memcmp(map_, kMagic, 8) != 0) throw std::runtime_error("not a .scoria pack or GGUF: " + path);
     uint64_t hlen;
     std::memcpy(&hlen, map_ + 8, 8);
     std::memcpy(&data_start_, map_ + 16, 8);
@@ -83,6 +93,7 @@ uint64_t Pack::bytes(const std::string& res) const {
 }
 
 double Pack::upload(const std::function<bool(const Tensor&)>& want, const std::vector<std::vector<std::string>>& fuse) {
+    if (gguf_) return gguf_upload(*gguf_, tensors_, dev_base_, want, fuse);
     auto t0 = std::chrono::steady_clock::now();
     constexpr uint64_t kAlign = 256;
     uint64_t total = 0;
@@ -142,6 +153,21 @@ double Pack::upload(const std::function<bool(const Tensor&)>& want, const std::v
     (void)hipHostFree(stage[0]);
     (void)hipHostFree(stage[1]);
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+size_t Pack::pageout_gpu_files() const {
+    if (gguf_) return gguf_pageout_non_ple(*gguf_, tensors_);
+    const long pg = sysconf(_SC_PAGESIZE);
+    size_t dropped = 0;
+    for (auto& [name, t] : tensors_)
+        if (t.res == "gpu")
+            for (auto& [pn, p] : t.parts) {
+                if (!p.host || !p.bytes) continue;
+                uint8_t* lo = (uint8_t*)((uintptr_t)p.host & ~(uintptr_t)(pg - 1));
+                size_t n = (size_t)(p.host + p.bytes - lo);
+                if (madvise(lo, n, MADV_PAGEOUT) == 0) dropped += n;
+            }
+    return dropped;
 }
 
 }  // namespace scoria
