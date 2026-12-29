@@ -1,10 +1,12 @@
 # <img src="docs/logo.svg" alt="scoria logo" width="28" height="28" align="absmiddle"> scoria
 
-A **GGUF-first** C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) on a single **AMD RX 7900 XTX** (`gfx1100`, 24 GiB, Linux + ROCm — no CUDA required), with optional `.scoria` packs for faster startup and tuned IQ5 quality.
+A **GGUF-first** C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) and **Muse Glimmer 1.5 30B** (`muse-glimmer`) on a single **AMD RX 7900 XTX** (`gfx1100`, 24 GiB, Linux + ROCm — no CUDA required), with optional `.scoria` packs for Qwen4 faster startup and tuned IQ5 quality.
 
 Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for RDNA 3 — no FP8/FP4 hardware, just `v_wmma_f32_16x16x16_f16`, 96 MiB Infinity Cache (MALL), and hand-tuned HIP kernels. **eGPU / OCuLink / PCIe ×4 ready:** all 40 layers + MTP stay 100% resident in 24 GiB VRAM (~16 KiB/token over PCIe), so steady-state decode and prefill suffer zero PCIe bottleneck.
 
 ## Performance (single RX 7900 XTX, 24 GiB — PCIe 4.0 ×4, no 2nd-GPU offload)
+
+### Qwen4-35B-A3B (MoE + MTP-3)
 
 | Workload | scoria (direct GGUF) | scoria (`.scoria` `iq5`) | Reference (`llama.cpp` Vulkan / RDNA3 engines) |
 |---|---:|---:|---:|
@@ -13,6 +15,23 @@ Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for
 | Prefill — 2K / 8K (plain / MTP 3) | **5,563 / 5,933 tok/s** (`UD-Q4_K_M`, MTP 3: **5,883**) | **5,334 / 5,760 tok/s** (`iq5`) | 3,514 / 3,455 tok/s (`llama.cpp` Vk) · 1.5–2.3K (`rdna-boosts` / `Avalon` on ×4) |
 | Long-context KV-stream prefill (61K / 131K / 250K) | — | **5,221 / 4,597 / 3,782** tok/s (MTP 3: 3,126 @ 250K) | — |
 | 1M context decode (Host-RAM KV stream) | — | **74.8 tok/s** (22.3 GiB VRAM, bit-exact) | — |
+
+### Muse Glimmer 1.5 30B (Dense + DFlash-2, direct GGUF)
+
+3-run server medians (`bench/glimmer_engines.py`, `UD-Q4_K_XL` + `Q4_K_M` DFlash-2, 128 generated tokens, cold prefix, adaptive verification, `ctx=9216`):
+
+| Prompt | Engine | Prefill tok/s | Decode tok/s | Wall seconds |
+|---:|---|---:|---:|---:|
+| 512 | **scoria-draft** | **1,414.8** | **86.3** | **1.834** |
+| 512 | scoria-plain | **1,418.7** | 41.5 | 3.421 |
+| 512 | `rdna-boosts` (draft) | 1,056.5 | 78.2 | 2.111 |
+| 512 | `Avalon` (draft) | 860.3 | 81.6 | 2.154 |
+| 8192 | **scoria-draft** | **1,302.1** | **77.3** | **7.937** |
+| 8192 | scoria-plain | **1,304.5** | 39.0 | 9.535 |
+| 8192 | `rdna-boosts` (draft) | 1,086.9 | 65.1 | 9.491 |
+| 8192 | `Avalon` (draft) | 884.4 | 71.0 | 11.054 |
+
+CLI 3-pair A/B medians at `C=256`: **1,310.4 tok/s** 8K prefill (**1.75×** over prior Scoria, 100% exact token parity across all 9 pairs), **111.8 tok/s** DFlash-2 decode on 512/256 (`AL=4.81`, `16.44 GiB` VRAM); `--prefill 512` hits **1,361.8 tok/s** at 8K. See [docs/GLIMMER-PERFORMANCE.md](docs/GLIMMER-PERFORMANCE.md) and [docs/glimmer-engines.csv](docs/glimmer-engines.csv).
 
 Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md) for the full breakdown):
 
@@ -26,7 +45,7 @@ Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREF
 
 ## What's in the box
 
-- **GGUF-first (zero extra disk space):** Point `scoria-run`, `scoria-serve`, or `tools/serve.py` directly at any single- or multi-shard `qwen4exp` GGUF (`UD-Q4_K_M`, `UD-Q4_K_XL`, `Q4_K_M`, finetunes, etc.). Scoria streams and repacks weights into its SoA VRAM layout on the fly during upload (~15 s, ~128 MiB staging RAM, no `.scoria` file written) and `mmap`s the host PLE table zero-copy (`Q8_0`, `IQ4_NL`, `Q5_1`, `F16`, `BF16`).
+- **GGUF-first (zero extra disk space):** Point `scoria-run`, `scoria-serve`, or `tools/serve.py` directly at any single- or multi-shard `qwen4exp` or `muse-glimmer` GGUF (`UD-Q4_K_M`, `UD-Q4_K_XL`, `Q4_K_M`, finetunes, etc.). Scoria streams and repacks weights into its SoA VRAM layout on the fly during upload (~10–15 s, ~128 MiB staging RAM, no `.scoria` file written), `mmap`s Qwen4's host PLE table zero-copy (`Q8_0`, `IQ4_NL`, `Q5_1`, `F16`, `BF16`), and for **Muse Glimmer 1.5 30B** loads the Inkling2 tokenizer directly from the GGUF, supports single-GPU **DFlash-2** speculative decoding (adaptive verification + exact GPU top-16 selector), 16:1 GQA FP16 WMMA Flash Attention (`gqa_attn_pf_wmma`) + swizzled `v_perm_b32` Q4_K prefill GEMMs, GPU prefix rewind, **512K context** on 24 GiB, and optional `mtmd` vision ([docs/GLIMMER-VISION.md](docs/GLIMMER-VISION.md)).
 - **eGPU / OCuLink / PCIe ×4 ready:** Every benchmark above was measured on a **PCIe 4.0 ×4 (~7 GB/s)** link. Because all 40 layers + MTP fit 100% resident in 24 GiB VRAM and only ~16 KiB/token crosses PCIe, Scoria avoids the expert-swapping cliff that slows offloading engines to 40–70 tok/s on narrow PCIe links. *(Only cold upload feels the ×4 link: ~7 s `.scoria` / ~15 s direct GGUF.)*
 - **Optional `.scoria` packs for max quality & instant load (`--profile iq5`):** `i8g64` dense layers, `q6g32` `lm_head`, f16 hyper-connection `up` weights in layers 0–9, `Q4_K` MTP draft experts, and routed experts in ik_llama.cpp's non-linear `IQ5_KS`/`IQ5_K` grids (5.31 bpw — lower KLD than Unsloth's `UD-Q4_K_XL` at the same size, plus ~6–7 s pure `mmap` startup). Also supports `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`). The 20.3 GiB PLE n-gram table stays in host RAM.
 - **Up to 1M context on 24 GiB + 8K macro-batch prefill:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile iq5` / `--profile desktop`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md)). Prefill runs in 8,192-token macro batches (`BM=128` grouped MoE) with VRAM KV staging (borrowing MTP experts' VRAM when MTP is loaded and restoring them byte-exact afterward), hitting **5,760 tok/s @ 8K** and **3,782 tok/s @ 250K** (**3,126 tok/s @ 250K** with MTP 3, ~80 s; [docs/EXP-PREFILL-UB.md](docs/EXP-PREFILL-UB.md)).
@@ -43,19 +62,23 @@ Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREF
 
 ## Quick start
 
-### Option A: Run any existing Qwen4-35B-A3B GGUF directly (zero conversion, zero extra disk)
+### Option A: Run any existing Qwen4-35B-A3B or Muse Glimmer 1.5 GGUF directly (zero conversion, zero extra disk)
 
 ```bash
 # 1. Build (pure ROCm/HIP, no CUDA)
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
 
-# 2. Run directly on any Qwen4-35B-A3B GGUF (pass the first shard if multi-shard)
+# 2. Run Qwen4-35B-A3B directly from any GGUF (pass the first shard if multi-shard)
 ./build/scoria-run /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --ids 785,6722,315,9625,374 --gen 64 --ctx 16384 --kv 8 --no-kv-stream
 
-# Or serve OpenAI-compatible API directly from GGUF (with MTP-3 + SSD prefix cache)
+# Or serve Qwen4-35B-A3B OpenAI-compatible API directly from GGUF (with MTP-3 + SSD prefix cache)
 python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
     --model-dir /path/to/tokenizer-dir --profile iq5 --port 8090 \
     --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
+
+# Or serve Muse Glimmer 1.5 30B + DFlash-2 directly from GGUF (512K ctx, tokenizer embedded in GGUF)
+python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+    --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 524288 --port 8090
 ```
 
 ### Option B: Optional `.scoria` pack (lowest KLD + fastest ~7 s startup)
@@ -171,9 +194,9 @@ Existing `.scoria` packs remain compatible across engine updates (the pack heade
 
 ## Repo layout
 
-- `src/` — core engine (`model.cpp`, `scoria_run.cpp`, `scoria_serve.cpp`), HIP kernels (`src/kernels/`), and optional CUDA offload (`cuda_stage.cpp`, `vision_5060m.cpp`)
+- `src/` — core engine (`model.cpp`, `glimmer_model.cpp`, `glimmer_dflash2.cpp`, `glimmer_vision.cpp`, `scoria_run.cpp`, `scoria_serve.cpp`), HIP kernels (`src/kernels/`), and optional CUDA offload (`cuda_stage.cpp`, `vision_5060m.cpp`)
 - `convert/` — BF16 safetensors (and optional GGUF K-quant / ik_llama.cpp IQ5 experts) to `.scoria` pack ([docs/FORMAT.md](docs/FORMAT.md))
-- `docs/` — architecture ([DESIGN.md](docs/DESIGN.md)), pack format ([FORMAT.md](docs/FORMAT.md)), setup guide ([AGENT-SETUP.md](docs/AGENT-SETUP.md)), and experiment reports ([PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md), [EXP-PREFILL-UB.md](docs/EXP-PREFILL-UB.md), [EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md), [EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md), [QUANT-RESEARCH.md](docs/notes/QUANT-RESEARCH.md))
-- `tools/` — OpenAI server (`serve.py`), hardware setup wizard (`setup.py`), live pack manifest (`packs.json` / `packs.py`), dashboard (`dashboard.py`), browser chat (`chat_ui.py`), vision wrapper (`vision_5060m.py`), systemd templates, and benchmark scripts
+- `docs/` — architecture ([DESIGN.md](docs/DESIGN.md)), pack format ([FORMAT.md](docs/FORMAT.md)), setup guide ([AGENT-SETUP.md](docs/AGENT-SETUP.md)), Glimmer docs ([GLIMMER-PERFORMANCE.md](docs/GLIMMER-PERFORMANCE.md), [GLIMMER-VISION.md](docs/GLIMMER-VISION.md)), and experiment reports ([PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md), [EXP-PREFILL-UB.md](docs/EXP-PREFILL-UB.md), [EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md), [EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md), [QUANT-RESEARCH.md](docs/notes/QUANT-RESEARCH.md))
+- `tools/` — OpenAI server (`serve.py`), GGUF Inkling2 tokenizer (`gguf_tokenizer.py`), hardware setup wizard (`setup.py`), live pack manifest (`packs.json` / `packs.py`), dashboard (`dashboard.py`), browser chat (`chat_ui.py`), vision wrappers (`vision_5060m.py`, `glimmer_vision.py`), systemd templates, and benchmark scripts
 - `ref/` — CPU reference forward pass and KLD scoring harness
 - `tests/`, `bench/` — HIP kernel unit tests, Python pytest suite (`tests/py/`, 213+ tests), fresh-install Podman container test (`tests/container/`), and microbenchmarks
