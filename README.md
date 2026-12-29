@@ -1,18 +1,18 @@
 # <img src="docs/logo.svg" alt="scoria logo" width="28" height="28" align="absmiddle"> scoria
 
-A C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) on a single **AMD RX 7900 XTX** (`gfx1100`, 24 GiB, Linux + ROCm — no CUDA required).
+A **GGUF-first** C++/HIP inference engine written from scratch for running **Qwen4-35B-A3B** (`qwen4exp`) on a single **AMD RX 7900 XTX** (`gfx1100`, 24 GiB, Linux + ROCm — no CUDA required), with optional `.scoria` packs for faster startup and tuned IQ5 quality.
 
-Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for RDNA 3 — no FP8/FP4 hardware, just `v_wmma_f32_16x16x16_f16`, 96 MiB Infinity Cache (MALL), and hand-tuned HIP kernels.
+Inspired by [Basalt](https://github.com/jesdga95/basalt), built specifically for RDNA 3 — no FP8/FP4 hardware, just `v_wmma_f32_16x16x16_f16`, 96 MiB Infinity Cache (MALL), and hand-tuned HIP kernels. **eGPU / OCuLink / PCIe ×4 ready:** all 40 layers + MTP stay 100% resident in 24 GiB VRAM (~16 KiB/token over PCIe), so steady-state decode and prefill suffer zero PCIe bottleneck.
 
-## Performance (single RX 7900 XTX, 24 GiB — no 2nd-GPU offload)
+## Performance (single RX 7900 XTX, 24 GiB — PCIe 4.0 ×4, no 2nd-GPU offload)
 
-| Workload | scoria | Reference (`llama.cpp` Vulkan, same card) |
-|---|---:|---:|
-| Plain decode (`iq5` stock clock / `g4u5d5` OC) | **~163** / ~174 tok/s | ~94 tok/s (`UD-Q4_K_XL`) |
-| Speculative decode (MTP 3, 24-prompt bench) | **~209 tok/s** (190–290 tok/s range) | **~114 tok/s** (91–140 tok/s, `--spec-type draft-mtp`) |
-| Prefill — 512 / 2K / 8K / 32K (`--profile iq5`, 262K ctx) | **3,394 / 5,334 / 5,760 / 5,542** tok/s | 2,791 / 3,514 / 3,455 / — tok/s |
-| Long-context KV-stream prefill (61K / 131K / 250K) | **5,221 / 4,597 / 3,782** tok/s (MTP 3: 3,126 @ 250K) | — |
-| 1M context decode (Host-RAM KV stream) | **74.8 tok/s** (22.3 GiB VRAM, bit-exact) | — |
+| Workload | scoria (direct GGUF) | scoria (`.scoria` `iq5`) | Reference (`llama.cpp` Vulkan / RDNA3 engines) |
+|---|---:|---:|---:|
+| Plain decode (8K / short) | **157 / 167 tok/s** (`UD-Q4_K_XL` / `UD-Q4_K_M`) | **~163** / ~174 tok/s (OC) | ~94 tok/s (`llama.cpp` Vk) · 63–70 tok/s (`rdna-boosts` / `Avalon` on ×4) |
+| Speculative decode (MTP 3, 8K code / 24-prompt) | **256.4 tok/s** (`UD-Q4_K_M`) · **196.4 tok/s** (`UD-Q4_K_XL`) | **~209 tok/s** (190–290 range) | ~114 tok/s (`llama.cpp` Vk) · 54–70 tok/s (`rdna-boosts` / `Avalon` on ×4) |
+| Prefill — 2K / 8K (plain / MTP 3) | **5,563 / 5,933 tok/s** (`UD-Q4_K_M`, MTP 3: **5,883**) | **5,334 / 5,760 tok/s** (`iq5`) | 3,514 / 3,455 tok/s (`llama.cpp` Vk) · 1.5–2.3K (`rdna-boosts` / `Avalon` on ×4) |
+| Long-context KV-stream prefill (61K / 131K / 250K) | — | **5,221 / 4,597 / 3,782** tok/s (MTP 3: 3,126 @ 250K) | — |
+| 1M context decode (Host-RAM KV stream) | — | **74.8 tok/s** (22.3 GiB VRAM, bit-exact) | — |
 
 Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREFILL-RESULTS.md) for the full breakdown):
 
@@ -26,7 +26,9 @@ Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREF
 
 ## What's in the box
 
-- **Tuned 5.31 bpw quantization (`--profile iq5`):** `i8g64` dense layers, `q6g32` `lm_head`, f16 hyper-connection `up` weights in layers 0–9, `Q4_K` MTP draft experts, and routed experts in ik_llama.cpp's non-linear `IQ5_KS`/`IQ5_K` grids (lower KLD than Unsloth's `UD-Q4_K_XL` at the same size). Also supports `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`) and repacked GGUF K-quants (`Q4_K`/`Q5_K`/`Q6_K`). The 20.3 GiB PLE n-gram table stays in host RAM.
+- **GGUF-first (zero extra disk space):** Point `scoria-run`, `scoria-serve`, or `tools/serve.py` directly at any single- or multi-shard `qwen4exp` GGUF (`UD-Q4_K_M`, `UD-Q4_K_XL`, `Q4_K_M`, finetunes, etc.). Scoria streams and repacks weights into its SoA VRAM layout on the fly during upload (~15 s, ~128 MiB staging RAM, no `.scoria` file written) and `mmap`s the host PLE table zero-copy (`Q8_0`, `IQ4_NL`, `Q5_1`, `F16`, `BF16`).
+- **eGPU / OCuLink / PCIe ×4 ready:** Every benchmark above was measured on a **PCIe 4.0 ×4 (~7 GB/s)** link. Because all 40 layers + MTP fit 100% resident in 24 GiB VRAM and only ~16 KiB/token crosses PCIe, Scoria avoids the expert-swapping cliff that slows offloading engines to 40–70 tok/s on narrow PCIe links. *(Only cold upload feels the ×4 link: ~7 s `.scoria` / ~15 s direct GGUF.)*
+- **Optional `.scoria` packs for max quality & instant load (`--profile iq5`):** `i8g64` dense layers, `q6g32` `lm_head`, f16 hyper-connection `up` weights in layers 0–9, `Q4_K` MTP draft experts, and routed experts in ik_llama.cpp's non-linear `IQ5_KS`/`IQ5_K` grids (5.31 bpw — lower KLD than Unsloth's `UD-Q4_K_XL` at the same size, plus ~6–7 s pure `mmap` startup). Also supports `q4g32`/`q5g64` (`g4u5d5`, `g5u5d5`). The 20.3 GiB PLE n-gram table stays in host RAM.
 - **Up to 1M context on 24 GiB + 8K macro-batch prefill:** 64K–128K fits in VRAM with INT8 KV. Above 128K (or with `--kv-stream` / `--profile iq5` / `--profile desktop`), QSA's sparse KV cache streams from pinned host RAM through a direct-mapped GPU hot-group cache with zero accuracy loss ([docs/EXP-KV-STREAM.md](docs/EXP-KV-STREAM.md)). Prefill runs in 8,192-token macro batches (`BM=128` grouped MoE) with VRAM KV staging (borrowing MTP experts' VRAM when MTP is loaded and restoring them byte-exact afterward), hitting **5,760 tok/s @ 8K** and **3,782 tok/s @ 250K** (**3,126 tok/s @ 250K** with MTP 3, ~80 s; [docs/EXP-PREFILL-UB.md](docs/EXP-PREFILL-UB.md)).
 - **OpenAI-compatible server, think budgets & SSD prefix cache:** `scoria-serve` + `tools/serve.py` support streaming chat completions, thinking tags, `--think-budget` (and per-request `think_budget`) to cleanly close runaway `<think>` blocks and resume without re-prefilling, `stop` sequences, Qwen4 `tool_calls` (JSON and XML, with case-variant name mapping and `<tool_call>=NAME>` recovery), instant cancel on disconnect, `/unload` & `/load` (`--idle-unload`), built-in MTP draft vocab (`data/draft-vocab/qwen4-mtp.txt`), a content-addressed 512-token SSD prefix cache (`--cache-dir`, saved asynchronously after replies so TTFT isn't blocked), live pack/update notices, and `python3 tools/serve.py --update`.
 - **Multimodal & optional second-GPU offload:** 3D mRoPE + OpenAI `image_url` support. Vision (ViT) runs lazily on **CPU by default** directly from the `.scoria` pack (zero XTX VRAM, zero safetensors shards needed, pure ROCm build with no CUDA dependency), with an optional GPU vision mode (`--vision-device cuda` when built with `-DSCORIA_CUDA=ON`). Second-card prefill offload (`SCORIA_5060M_LAYERS`) is strictly **opt-in**, supports `iq5` and `g5u5d5`/`g4u5d5` packs, and has only been tested on a secondary NVIDIA GPU (RTX 5060M) so far ([docs/EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md)).
@@ -41,23 +43,37 @@ Key kernel microbenchmarks on `gfx1100` (see [docs/PREFILL-RESULTS.md](docs/PREF
 
 ## Quick start
 
-> **One-liner setup (Linux + ROCm, zero `sudo`):** `curl -fsSL https://scoria.wzh.ng/install.sh | bash` ([inspect script](site/install.sh))
-> — or run `python3 tools/serve.py --setup` (`--dry-run` to preview) to scan your RAM/VRAM and pull the matching `.scoria` pack from Hugging Face.
-> Using an AI coding agent (Claude Code, Pi, Codex, Cursor)? Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+### Option A: Run any existing Qwen4-35B-A3B GGUF directly (zero conversion, zero extra disk)
 
 ```bash
 # 1. Build (pure ROCm/HIP, no CUDA)
 cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
 
-# 2. Download the recommended pack + tokenizer files from Hugging Face
+# 2. Run directly on any Qwen4-35B-A3B GGUF (pass the first shard if multi-shard)
+./build/scoria-run /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --ids 785,6722,315,9625,374 --gen 64 --ctx 16384 --kv 8 --no-kv-stream
+
+# Or serve OpenAI-compatible API directly from GGUF (with MTP-3 + SSD prefix cache)
+python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --model-dir /path/to/tokenizer-dir --profile iq5 --port 8090 \
+    --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
+```
+
+### Option B: Optional `.scoria` pack (lowest KLD + fastest ~7 s startup)
+
+> **One-liner setup (Linux + ROCm, zero `sudo`):** `curl -fsSL https://scoria.wzh.ng/install.sh | bash` ([inspect script](site/install.sh))
+> — or run `python3 tools/serve.py --setup` (`--dry-run` to preview) to scan your RAM/VRAM and pull the matching `.scoria` pack from Hugging Face.
+> Using an AI coding agent (Claude Code, Pi, Codex, Cursor)? Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+
+```bash
+# Download the optional tuned iq5 pack + tokenizer files from Hugging Face
 python3 tools/serve.py --setup --yes --dir ./Qwen4-35B-A3B-scoria
 
-# 3. Serve OpenAI-compatible API (CPU vision + 24h SSD prefix cache)
+# Serve OpenAI-compatible API (CPU vision + 24h SSD prefix cache)
 python3 tools/serve.py ./Qwen4-35B-A3B-scoria/qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria \
     --model-dir ./Qwen4-35B-A3B-scoria --profile iq5 --port 8090 \
     --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
 
-# 4. Optional live stats & VRAM control dashboard
+# Optional live stats & VRAM control dashboard
 python3 tools/dashboard.py --port 8095 --backend http://127.0.0.1:8090
 ```
 

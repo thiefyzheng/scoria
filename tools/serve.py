@@ -22,7 +22,7 @@ def build_parser():
         description="OpenAI-compatible HTTP chat server backed by scoria-serve.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("pack", nargs="?", default=None, help="path to .scoria model pack (optional with --setup)")
+    ap.add_argument("pack", nargs="?", default=None, help="path to .gguf (first shard or single file) or .scoria model pack (optional with --setup)")
     ap.add_argument("--setup", action="store_true",
                     help="run hardware-scanning setup wizard (tools/setup.py) to recommend and download a model pack")
     ap.add_argument("--update", action="store_true",

@@ -99,6 +99,16 @@ format per tensor from `enc`, so runtime flags (`--profile`, `--kv-stream`, `--k
 - `experts.gate_up_proj` (`q4g32` or `q5g64`, when gate and up share an encoding): the checkpoint's fused tensor
   as-is. Gate is rows 0–511 and up is rows 512–1023 of each expert, so one fused gate+up kernel reads both halves.
 
+## Direct GGUF loading (streaming in-memory repack)
+
+In addition to `.scoria` packs, `Pack` (`src/pack.cpp` + `src/gguf_loader.cpp`) detects the `GGUF` magic bytes and loads single- or multi-shard (`-00001-of-NNNNN.gguf`) `qwen4exp` GGUF v2/v3 files directly with **zero intermediate files on disk**:
+
+- **Routed experts:** `Q4_K`/`Q5_K`/`Q6_K` are losslessly repacked (`kq_repack`) into `q4k`/`q5k`/`q6k` on the fly during GPU upload; `IQ4_XS`/`IQ4_NL`/`Q4_0`/`Q4_1` are re-encoded to `q4g32`, and other types to `q5g64`.
+- **Dense matrices & head:** Dequantized and quantized to `i8g64` (with `down_inject` transposed to `i8g64_t` and GDN V-heads unpermuted from GGUF's `[2, 16]` order back to `[16, 2]`). `output.weight` uses `q6g32` for ≤ 6-bit GGUFs and `i8g64` for `Q8_0`/float.
+- **Norms & GDN vectors:** `+1`-baked GGUF norms (`hc_*_norm`, `attn_{q,k}_norm`, `indexer.{q,k}_norm`, `ple_norm_*`, `nextn.{e,h,hc_head}_norm`, `output_hc_norm`) are un-shifted by `-1.0`; `ssm_a` is inverted via `log(-x)` and V-head unpermuted.
+- **Host tensors:** `per_layer_token_embd.weight` is `mmap`ed zero-copy directly from the GGUF shard (`q8_0`, `iq4_nl`, `q5_1`, `f16`, or `bf16`); `token_embd.weight` is decoded once to `bf16` in host RAM (or zero-copy if already `bf16`).
+- **Memory & load time:** GPU tensors stream through a 128 MiB pinned staging ring buffer (~15 s for ~22 GiB on 16 CPU threads), with non-PLE GGUF shard pages advised `MADV_PAGEOUT` after upload.
+
 ## Related on-disk format: SSD prefix cache (`scoria-serve --cache-dir DIR`)
 
 This is not part of the pack. It is documented here because it is a second persistent binary format.
