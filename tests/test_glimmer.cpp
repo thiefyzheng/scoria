@@ -177,4 +177,132 @@ int main() {
         CHECK(hipFree(dq));
         std::printf("Glimmer prefill WMMA attention matches reference (max_abs_err=%.4g)\n", global_max_err);
     }
+
+    // Verify per-32 INT8 global KV cache (quant, zero/underflow guard, WMMA prefill, split-K, and FP16 accuracy).
+    {
+        constexpr int NH = 32, NKV = 2, HD = 128, QDIM = NH * HD, KVDIM = NKV * HD;
+        constexpr int STRIDE = 2 * QDIM + 2 * KVDIM;
+        constexpr int CAP = 1280, MAX_M = 256;
+        constexpr int NSPLIT = 4;
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        std::vector<float> hqkvg(MAX_M * STRIDE), hqn(HD), hkn(HD);
+        for (auto& v : hqkvg) v = dist(rng);
+        for (auto& v : hqn) v = 0.5f + 0.5f * std::fabs(dist(rng));
+        for (auto& v : hkn) v = 0.5f + 0.5f * std::fabs(dist(rng));
+        // Token 0: all zeros; Token 1: tiny underflow values (~1e-9) to test sc > 0.f guard.
+        std::fill_n(hqkvg.begin(), STRIDE, 0.f);
+        std::fill_n(hqkvg.begin() + STRIDE, STRIDE, 1e-9f);
+
+        float *dqkvg, *dqn, *dkn, *dq16, *dq8, *do16, *do8, *dw8, *dsk, *dpm, *dpl, *dpo;
+        __half *dk16, *dv16, *dks, *dvs;
+        int8_t *dk8, *dv8;
+        CHECK(hipMalloc(&dqkvg, hqkvg.size() * sizeof(float)));
+        CHECK(hipMalloc(&dqn, HD * sizeof(float)));
+        CHECK(hipMalloc(&dkn, HD * sizeof(float)));
+        CHECK(hipMalloc(&dq16, (size_t)MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&dq8, (size_t)MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&do16, (size_t)MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&do8, (size_t)MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&dw8, (size_t)MAX_M * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&dsk, (size_t)16 * QDIM * sizeof(float)));
+        CHECK(hipMalloc(&dpm, (size_t)16 * NH * NSPLIT * sizeof(float)));
+        CHECK(hipMalloc(&dpl, (size_t)16 * NH * NSPLIT * sizeof(float)));
+        CHECK(hipMalloc(&dpo, (size_t)16 * NH * NSPLIT * HD * sizeof(float)));
+        CHECK(hipMalloc(&dk16, (size_t)CAP * KVDIM * sizeof(__half)));
+        CHECK(hipMalloc(&dv16, (size_t)CAP * KVDIM * sizeof(__half)));
+        CHECK(hipMalloc(&dk8, (size_t)CAP * KVDIM * sizeof(int8_t)));
+        CHECK(hipMalloc(&dv8, (size_t)CAP * KVDIM * sizeof(int8_t)));
+        CHECK(hipMalloc(&dks, (size_t)CAP * NKV * 4 * sizeof(__half)));
+        CHECK(hipMalloc(&dvs, (size_t)CAP * NKV * 4 * sizeof(__half)));
+        CHECK(hipMemset(dk16, 0, (size_t)CAP * KVDIM * sizeof(__half)));
+        CHECK(hipMemset(dv16, 0, (size_t)CAP * KVDIM * sizeof(__half)));
+        CHECK(hipMemset(dk8, 0, (size_t)CAP * KVDIM * sizeof(int8_t)));
+        CHECK(hipMemset(dv8, 0, (size_t)CAP * KVDIM * sizeof(int8_t)));
+        CHECK(hipMemset(dks, 0, (size_t)CAP * NKV * 4 * sizeof(__half)));
+        CHECK(hipMemset(dvs, 0, (size_t)CAP * NKV * 4 * sizeof(__half)));
+        CHECK(hipMemcpy(dqkvg, hqkvg.data(), hqkvg.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dqn, hqn.data(), HD * sizeof(float), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dkn, hkn.data(), HD * sizeof(float), hipMemcpyHostToDevice));
+
+        const float scale = 1.f / std::sqrt((float)HD);
+        constexpr float rms_eps = 1e-5f;
+        // Fill positions [0..CAP) by writing chunks of MAX_M tokens so deep pos0=1024 has valid history.
+        for (int p = 0; p < CAP; p += MAX_M) {
+            const int chunk = std::min(MAX_M, CAP - p);
+            qk_norm_rope_kv<<<dim3(chunk, NH + NKV), HD>>>(
+                dqkvg, STRIDE, dqn, dkn, dq16, dk16, dv16, NH, NKV, HD, p, 2048, CAP, false, 500000.f, rms_eps);
+            qk_norm_rope_kv_i8<<<dim3(chunk, NH + NKV), HD>>>(
+                dqkvg, STRIDE, dqn, dkn, dq8, dk8, dv8, dks, dvs, NH, NKV, HD, p, rms_eps);
+            CHECK(hipGetLastError());
+        }
+
+        std::vector<float> o16(MAX_M * QDIM), o8(MAX_M * QDIM), w8(MAX_M * QDIM), sk(16 * QDIM);
+        float max_wmma_err = 0.f, max_split_err = 0.f, max_q_err = 0.f;
+        for (int pos0 : {0, 1024}) {
+            // Re-run quant at pos0 so dq16/dq8 correspond to the tested batch.
+            qk_norm_rope_kv<<<dim3(MAX_M, NH + NKV), HD>>>(
+                dqkvg, STRIDE, dqn, dkn, dq16, dk16, dv16, NH, NKV, HD, pos0, 2048, CAP, false, 500000.f, rms_eps);
+            qk_norm_rope_kv_i8<<<dim3(MAX_M, NH + NKV), HD>>>(
+                dqkvg, STRIDE, dqn, dkn, dq8, dk8, dv8, dks, dvs, NH, NKV, HD, pos0, rms_eps);
+            CHECK(hipGetLastError());
+            for (int m : {17, 64, 127, 256}) {
+                gqa_attn_gated<<<dim3(NH, m), HD>>>(
+                    dq16, dk16, dv16, dqkvg, STRIDE, do16, NH, NKV, HD, pos0, 2048, CAP, false, scale);
+                gqa_attn_gated_i8<<<dim3(NH, m), HD>>>(
+                    dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, do8, NH, NKV, HD, pos0, scale);
+                gqa_attn_pf_wmma_i8<2><<<dim3(NKV, (m + 1) / 2), HD>>>(
+                    dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, dw8, NH, NKV, HD, pos0, scale, m);
+                CHECK(hipGetLastError());
+                CHECK(hipMemcpy(o16.data(), do16, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK(hipMemcpy(o8.data(), do8, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK(hipMemcpy(w8.data(), dw8, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                for (int i = 0; i < m * QDIM; ++i) {
+                    if (!std::isfinite(o8[i]) || !std::isfinite(w8[i])) {
+                        std::fprintf(stderr, "INT8 KV non-finite pos0=%d M=%d idx=%d\n", pos0, m, i);
+                        return 1;
+                    }
+                    max_wmma_err = std::max(max_wmma_err, std::fabs(o8[i] - w8[i]));
+                    max_q_err = std::max(max_q_err, std::fabs(o16[i] - o8[i]));
+                }
+            }
+        }
+        if (max_wmma_err >= 5e-3f) {
+            std::fprintf(stderr, "INT8 WMMA mismatch max_err=%g\n", max_wmma_err);
+            return 1;
+        }
+        if (max_q_err >= 0.03f) {
+            std::fprintf(stderr, "INT8 vs FP16 tolerance exceeded max_err=%g\n", max_q_err);
+            return 1;
+        }
+        // Check split-K decode + verify against gqa_attn_gated_i8 at pos0 = 1024
+        for (int m : {1, 8}) {
+            gqa_attn_gated_i8<<<dim3(NH, m), HD>>>(
+                dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, do8, NH, NKV, HD, 1024, scale);
+            gqa_decode_splitk_i8<<<dim3(NH, NSPLIT, m), HD>>>(
+                dq8, dk8, dv8, dks, dvs, dpm, dpl, dpo, NH, NKV, HD, 1024, scale, NSPLIT);
+            gqa_decode_reduce<<<dim3(NH, m), HD>>>(
+                dpm, dpl, dpo, dqkvg, dsk, NH, NKV, HD, NSPLIT);
+            CHECK(hipGetLastError());
+            CHECK(hipMemcpy(o8.data(), do8, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK(hipMemcpy(sk.data(), dsk, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * QDIM; ++i) {
+                if (!std::isfinite(sk[i])) {
+                    std::fprintf(stderr, "INT8 split-K non-finite M=%d idx=%d\n", m, i);
+                    return 1;
+                }
+                max_split_err = std::max(max_split_err, std::fabs(o8[i] - sk[i]));
+            }
+        }
+        if (max_split_err >= 1e-4f) {
+            std::fprintf(stderr, "INT8 split-K mismatch max_err=%g\n", max_split_err);
+            return 1;
+        }
+        CHECK(hipFree(dvs)); CHECK(hipFree(dks)); CHECK(hipFree(dv8)); CHECK(hipFree(dk8));
+        CHECK(hipFree(dv16)); CHECK(hipFree(dk16));
+        CHECK(hipFree(dpo)); CHECK(hipFree(dpl)); CHECK(hipFree(dpm)); CHECK(hipFree(dsk));
+        CHECK(hipFree(dw8)); CHECK(hipFree(do8)); CHECK(hipFree(do16));
+        CHECK(hipFree(dq8)); CHECK(hipFree(dq16)); CHECK(hipFree(dkn)); CHECK(hipFree(dqn)); CHECK(hipFree(dqkvg));
+        std::printf("Glimmer INT8 global KV matches reference (wmma_err=%.4g, splitk_err=%.4g, vs_fp16=%.4g)\n",
+                    max_wmma_err, max_split_err, max_q_err);
+    }
 }

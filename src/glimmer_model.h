@@ -21,6 +21,7 @@ struct GlimmerOptions {
     int max_ctx = 8192;
     int prefill_chunk = 256;
     int max_slots = 1;
+    int kv_bits = 0;  // 0 = auto (fp16 if it fits with headroom, else int8 global KV), 8 = int8 global, 16 = fp16
 };
 
 class GlimmerModel {
@@ -59,6 +60,7 @@ public:
     int n_layers() const { return n_layers_; }
     int hidden_size() const { return H_; }
     int max_ctx() const { return max_ctx_; }
+    bool kv_int8() const { return kv_int8_; }
     int bos_id() const { return bos_id_; }
     int eos_id() const { return eos_id_; }
     double upload_seconds() const { return upload_s_; }
@@ -76,6 +78,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     int vocab_ = 0, n_layers_ = 0, H_ = 0, max_ctx_ = 0, bos_id_ = 200000, eos_id_ = 200001;
+    bool kv_int8_ = false;
     double upload_s_ = 0.0;
 };
 

@@ -183,8 +183,13 @@ struct GlimmerModel::Impl {
 
         __half* k_cache = nullptr;
         __half* v_cache = nullptr;
+        int8_t* k_cache8 = nullptr;
+        int8_t* v_cache8 = nullptr;
+        __half* k_scale = nullptr;
+        __half* v_scale = nullptr;
         int kv_slots = 0;
         size_t slot_kv_stride = 0;
+        size_t slot_sc_stride = 0;
     };
     std::vector<Layer> layers;
     const float* output_norm = nullptr;
@@ -211,7 +216,10 @@ struct GlimmerModel::Impl {
     int* argmax_d = nullptr;       // [max_M]
     int* slot_ids_d = nullptr;     // [max_M]
     int* positions_d = nullptr;    // [max_M]
+    bool kv_int8 = false;
     __half* kv_pool_d = nullptr;
+    int8_t* kv_pool8_d = nullptr;
+    __half* kv_scale_d = nullptr;
 
     Impl(const std::string& path, const GlimmerOptions& o) : pack(path), opt(o) {
         HIPCHECK(hipStreamCreate(&st));
@@ -263,7 +271,8 @@ struct GlimmerModel::Impl {
         max_M = std::max({opt.prefill_chunk, opt.max_slots, 16});
         const int capacity = swa + max_M + (opt.max_slots == 1 ? glimmer::rewind_guard : 0);
         // Bind layer pointers
-        size_t total_kv_elems = 0;
+        size_t swa_kv_elems = 0;
+        size_t glob_kv_elems = 0;
         for (int l = 0; l < n_layers; ++l) {
             const std::string P = "layers." + std::to_string(l) + ".";
             auto& L = layers[l];
@@ -291,20 +300,73 @@ struct GlimmerModel::Impl {
             L.ffn_down = make_mat(pack, P + "ffn_down");
             L.kv_slots = is_swa[l] ? capacity : opt.max_ctx;
             L.slot_kv_stride = (size_t)L.kv_slots * n_kv * hd;
-            total_kv_elems += (size_t)opt.max_slots * L.slot_kv_stride * 2;
+            L.slot_sc_stride = L.slot_kv_stride >> 5;
+            const size_t layer_elems = (size_t)opt.max_slots * L.slot_kv_stride * 2;
+            if (is_swa[l]) swa_kv_elems += layer_elems;
+            else           glob_kv_elems += layer_elems;
         }
         output_norm = static_cast<const float*>(pack.t("output_norm").part("data").dev);
         lm_head     = make_mat(pack, "lm_head");
 
-        // Allocate unified KV pool (FP16, sized for opt.max_slots concurrent agents)
-        HIPCHECK(hipMalloc(&kv_pool_d, total_kv_elems * sizeof(__half)));
-        HIPCHECK(hipMemset(kv_pool_d, 0, total_kv_elems * sizeof(__half)));
-        __half* p = kv_pool_d;
-        for (int l = 0; l < n_layers; ++l) {
-            const size_t one = (size_t)opt.max_slots * layers[l].slot_kv_stride;
-            layers[l].k_cache = p; p += one;
-            layers[l].v_cache = p; p += one;
+        int kv_bits = opt.kv_bits;
+        if (const char* ekv = std::getenv("SCORIA_KV")) kv_bits = std::atoi(ekv);
+        if (kv_bits != 0 && kv_bits != 8 && kv_bits != 16)
+            throw std::runtime_error("GlimmerOptions::kv_bits must be 0, 8, or 16");
+        if (kv_bits == 0) {
+            size_t vfree = 0, vtot = 0;
+            HIPCHECK(hipMemGetInfo(&vfree, &vtot));
+            const size_t fp16_bytes = (swa_kv_elems + glob_kv_elems) * sizeof(__half);
+            // Reserve space for scratch buffers, optional DFlash-2 (~1.57 GiB), and runtime headroom.
+            constexpr size_t kReserve = 2250ull << 20;
+            kv_int8 = (fp16_bytes + kReserve > vfree);
+        } else {
+            kv_int8 = (kv_bits == 8);
         }
+        if (kv_int8 && (hd % 32 != 0))
+            throw std::runtime_error("Glimmer INT8 global KV requires head_dim divisible by 32");
+
+        // Allocate unified KV pools (SWA always FP16; global layers FP16 or per-32 INT8)
+        if (!kv_int8) {
+            const size_t total_kv_elems = swa_kv_elems + glob_kv_elems;
+            HIPCHECK(hipMalloc(&kv_pool_d, total_kv_elems * sizeof(__half)));
+            HIPCHECK(hipMemset(kv_pool_d, 0, total_kv_elems * sizeof(__half)));
+            __half* p = kv_pool_d;
+            for (int l = 0; l < n_layers; ++l) {
+                const size_t one = (size_t)opt.max_slots * layers[l].slot_kv_stride;
+                layers[l].k_cache = p; p += one;
+                layers[l].v_cache = p; p += one;
+            }
+        } else {
+            if (swa_kv_elems > 0) {
+                HIPCHECK(hipMalloc(&kv_pool_d, swa_kv_elems * sizeof(__half)));
+                HIPCHECK(hipMemset(kv_pool_d, 0, swa_kv_elems * sizeof(__half)));
+            }
+            if (glob_kv_elems > 0) {
+                HIPCHECK(hipMalloc(&kv_pool8_d, glob_kv_elems * sizeof(int8_t)));
+                HIPCHECK(hipMemset(kv_pool8_d, 0, glob_kv_elems * sizeof(int8_t)));
+                const size_t scale_elems = glob_kv_elems >> 5;
+                HIPCHECK(hipMalloc(&kv_scale_d, scale_elems * sizeof(__half)));
+                HIPCHECK(hipMemset(kv_scale_d, 0, scale_elems * sizeof(__half)));
+            }
+            __half* p16 = kv_pool_d;
+            int8_t* p8  = kv_pool8_d;
+            __half* ps  = kv_scale_d;
+            for (int l = 0; l < n_layers; ++l) {
+                const size_t one = (size_t)opt.max_slots * layers[l].slot_kv_stride;
+                if (is_swa[l]) {
+                    layers[l].k_cache = p16; p16 += one;
+                    layers[l].v_cache = p16; p16 += one;
+                } else {
+                    const size_t one_s = one >> 5;
+                    layers[l].k_cache8 = p8; p8 += one;
+                    layers[l].v_cache8 = p8; p8 += one;
+                    layers[l].k_scale  = ps; ps += one_s;
+                    layers[l].v_scale  = ps; ps += one_s;
+                }
+            }
+        }
+        fprintf(stderr, "Glimmer 1.5: K/V cache %s (ctx=%d)\n",
+                kv_int8 ? "int8 (global, fp16 SWA)" : "fp16", opt.max_ctx);
 
         // Scratch buffers
         const int q_dim = n_head * hd;
@@ -337,6 +399,8 @@ struct GlimmerModel::Impl {
     ~Impl() {
         if (st) (void)hipStreamSynchronize(st);
         if (kv_pool_d) (void)hipFree(kv_pool_d);
+        if (kv_pool8_d) (void)hipFree(kv_pool8_d);
+        if (kv_scale_d) (void)hipFree(kv_scale_d);
         if (h_emb_pinned) (void)hipHostFree(h_emb_pinned);
         if (packed_d) (void)hipFree(packed_d);
         if (res_d) (void)hipFree(res_d);
@@ -462,9 +526,15 @@ struct GlimmerModel::Impl {
 
             // QK-Norm + NORM RoPE + KV Cache write
             ev = prof_begin(PS_QK_ROPE_KV, prof);
-            glimmer::qk_norm_rope_kv<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
-                qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
-                L.k_cache, L.v_cache, n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
+            if (!is_swa[l] && kv_int8) {
+                glimmer::qk_norm_rope_kv_i8<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
+                    qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
+                    L.k_cache8, L.v_cache8, L.k_scale, L.v_scale, n_head, n_kv, hd, pos0, rms_eps);
+            } else {
+                glimmer::qk_norm_rope_kv<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
+                    qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
+                    L.k_cache, L.v_cache, n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
+            }
             prof_end(ev, PS_QK_ROPE_KV, prof);
 
             // GQA Attention + Fused Output Gate (sigmoid(gate) * attn_out)
@@ -473,7 +543,24 @@ struct GlimmerModel::Impl {
             const int kv_len = is_swa[l] ? std::min(pos0 + 1, swa) : (pos0 + 1);
             // Keep rows * splits within the existing 32 partials per head.
             // Short windows already have enough parallelism at full draft width.
-            if ((M == 1 && kv_len > 1024) || (M > 1 && M <= 16 && kv_len >= 8192 && !is_swa[l])) {
+            if (!is_swa[l] && kv_int8) {
+                if ((M == 1 && kv_len > 1024) || (M > 1 && M <= 16 && kv_len >= 8192)) {
+                    const int n_splits = std::min(32 / M, std::max(2, (kv_len + 255) / 256));
+                    glimmer::gqa_decode_splitk_i8<<<dim3(n_head, n_splits, M), hd, 0, st>>>(
+                        q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                        part_m_d, part_l_d, part_o_d, n_head, n_kv, hd, pos0, kq_scale, n_splits);
+                    glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
+                        part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
+                } else if (M > 16 && hd == 128 && n_head == n_kv * 16) {
+                    glimmer::gqa_attn_pf_wmma_i8<2><<<dim3(n_kv, (M + 1) / 2), hd, 0, st>>>(
+                        q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                        qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale, M);
+                } else {
+                    glimmer::gqa_attn_gated_i8<<<dim3(n_head, M), hd, 0, st>>>(
+                        q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                        qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale);
+                }
+            } else if ((M == 1 && kv_len > 1024) || (M > 1 && M <= 16 && kv_len >= 8192 && !is_swa[l])) {
                 const int n_splits = std::min(32 / M, std::max(2, (kv_len + 255) / 256));
                 glimmer::gqa_decode_splitk<<<dim3(n_head, n_splits, M), hd, 0, st>>>(
                     q_rot_d, L.k_cache, L.v_cache, part_m_d, part_l_d, part_o_d,
@@ -585,13 +672,25 @@ struct GlimmerModel::Impl {
                     glimmer::launch_gemm(L.gate, norm_d, H, qkvg_d + q_dim + 2 * kv_dim, qkvg_dim, M, st);
                 }
             }
-            glimmer::qk_norm_rope_kv_slots<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
-                qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
-                L.k_cache, L.v_cache, L.slot_kv_stride, slot_ids_d, positions_d,
-                n_head, n_kv, hd, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
-            glimmer::gqa_attn_gated_slots<<<dim3(n_head, M), hd, 0, st>>>(
-                q_rot_d, L.k_cache, L.v_cache, L.slot_kv_stride, slot_ids_d, positions_d,
-                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, swa, L.kv_slots, is_swa[l], kq_scale);
+            if (!is_swa[l] && kv_int8) {
+                glimmer::qk_norm_rope_kv_slots_i8<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
+                    qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
+                    L.k_cache8, L.v_cache8, L.slot_kv_stride,
+                    L.k_scale, L.v_scale, L.slot_sc_stride, slot_ids_d, positions_d,
+                    n_head, n_kv, hd, rms_eps);
+                glimmer::gqa_attn_gated_slots_i8<<<dim3(n_head, M), hd, 0, st>>>(
+                    q_rot_d, L.k_cache8, L.v_cache8, L.slot_kv_stride,
+                    L.k_scale, L.v_scale, L.slot_sc_stride, slot_ids_d, positions_d,
+                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, kq_scale);
+            } else {
+                glimmer::qk_norm_rope_kv_slots<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
+                    qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
+                    L.k_cache, L.v_cache, L.slot_kv_stride, slot_ids_d, positions_d,
+                    n_head, n_kv, hd, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
+                glimmer::gqa_attn_gated_slots<<<dim3(n_head, M), hd, 0, st>>>(
+                    q_rot_d, L.k_cache, L.v_cache, L.slot_kv_stride, slot_ids_d, positions_d,
+                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, swa, L.kv_slots, is_swa[l], kq_scale);
+            }
             if (M == 1) gemv_f32(L.o, attn_out_d, o_out_d);
             else        glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, M, st);
             glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.attn_post_norm, H, post_norm_eps);
@@ -650,6 +749,7 @@ GlimmerModel::GlimmerModel(const std::string& path, const GlimmerOptions& opt)
     n_layers_ = impl_->n_layers;
     H_        = impl_->H;
     max_ctx_  = opt.max_ctx;
+    kv_int8_  = impl_->kv_int8;
     upload_s_ = impl_->upload_s;
     auto cfg = nlohmann::json::parse(impl_->pack.config_json());
     bos_id_ = cfg["text_config"].value("bos_token_id", 200000);

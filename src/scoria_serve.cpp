@@ -628,13 +628,16 @@ static void print_usage(FILE* f) {
             "                    [--no-lock] [-h|--help]\n");
 }
 
-static int serve_glimmer(const std::string& pack, int max_ctx, const std::string& dflash_path) {
+static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, const std::string& dflash_path) {
     scoria::GlimmerOptions gopt;
     gopt.max_ctx = max_ctx;
+    gopt.kv_bits = kv_bits;
     scoria::GlimmerModel gm(pack, gopt);
     std::unique_ptr<scoria::GlimmerDFlash2> df;
     if (!dflash_path.empty()) df = std::make_unique<scoria::GlimmerDFlash2>(dflash_path, gm);
 
+    fprintf(stderr, "scoria-serve: loaded muse-glimmer%s, ctx %d, K/V %s\n",
+            df ? " + DFlash-2" : "", max_ctx, gm.kv_int8() ? "int8 (global)" : "fp16");
     printf("READY %d\n", max_ctx);
     fflush(stdout);
 
@@ -1038,7 +1041,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (scoria::peek_arch(pack) == "muse-glimmer") {
-        return serve_glimmer(pack, opt.max_ctx, opt.dflash_dir);
+        return serve_glimmer(pack, opt.max_ctx, opt.kv_bits, opt.dflash_dir);
     }
     if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
         fprintf(stderr, "unknown --profile '%s' (expected: iq5 | q5-stream | q5k-max | desktop | ram32)\n", profile.c_str());

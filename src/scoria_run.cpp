@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
         }
         scoria::GlimmerOptions gopt;
         gopt.max_ctx = ctx;
+        gopt.kv_bits = kvb;
         if (prefill_chunk > 0) gopt.prefill_chunk = prefill_chunk;
         if (n_agents > 1) gopt.max_slots = n_agents;
         auto t0 = std::chrono::steady_clock::now();
@@ -144,10 +145,11 @@ int main(int argc, char** argv) {
         if (dflash_path) df = std::make_unique<scoria::GlimmerDFlash2>(dflash_path, gm);
         size_t vfree = 0, vtot = 0;
         (void)hipMemGetInfo(&vfree, &vtot);
-        printf("loaded muse-glimmer%s in %.1f s (upload %.1f s); K/V fp16; VRAM used %.2f GiB of %.2f GiB\n",
+        printf("loaded muse-glimmer%s in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",
                df ? " + DFlash-2" : "",
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                gm.upload_seconds() + (df ? df->upload_seconds() : 0.0),
+               gm.kv_int8() ? "int8 (global)" : "fp16",
                (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
         int pos = seek, next = -1;
         auto tp = std::chrono::steady_clock::now();
