@@ -205,9 +205,10 @@ Existing `.scoria` packs remain compatible across engine updates (the pack heade
 
 ## Repository Layout
 
+- `bin/` — unified `scoria` CLI launcher (`bin/scoria`, symlinked to `~/.local/bin/scoria` by `site/install.sh`)
 - `src/` — core engine (`model.cpp`, `glimmer_model.cpp`, `glimmer_dflash2.cpp`, `glimmer_graph.h`, `glimmer_vision.cpp`, `scoria_run.cpp`, `scoria_serve.cpp`), HIP kernels (`src/kernels/`), and optional CUDA offload (`cuda_stage.cpp`, `vision_5060m.cpp`)
 - `convert/` — BF16 safetensors (and optional GGUF K-quant / ik_llama.cpp IQ5 experts) to `.scoria` pack ([FORMAT.md](FORMAT.md))
 - `docs/` — technical reference ([TECHNICAL.md](TECHNICAL.md)), architecture ([DESIGN.md](DESIGN.md)), pack format ([FORMAT.md](FORMAT.md)), setup guide ([AGENT-SETUP.md](AGENT-SETUP.md)), model integration ([ADDING-A-MODEL.md](ADDING-A-MODEL.md)), Glimmer docs ([GLIMMER-PERFORMANCE.md](GLIMMER-PERFORMANCE.md), [GLIMMER-VISION.md](GLIMMER-VISION.md)), and experiment reports ([PREFILL-RESULTS.md](PREFILL-RESULTS.md), [EXP-PREFILL-UB.md](EXP-PREFILL-UB.md), [EXP-KV-STREAM.md](EXP-KV-STREAM.md), [EXP-5060M-COMBINED.md](EXP-5060M-COMBINED.md), [QUANT-RESEARCH.md](notes/QUANT-RESEARCH.md))
-- `tools/` — OpenAI server (`serve.py`), GGUF Inkling2 tokenizer (`gguf_tokenizer.py`), hardware setup wizard (`setup.py`), live pack manifest (`packs.json` / `packs.py`), dashboard (`dashboard.py`), browser chat (`chat_ui.py`), vision wrappers (`vision_5060m.py`, `glimmer_vision.py`), systemd templates, and benchmark scripts
+- `tools/` — unified CLI (`cli.py`), OpenAI server (`serve.py`), GGUF Inkling2 tokenizer (`gguf_tokenizer.py`), hardware setup wizard (`setup.py`), live pack manifest (`packs.json` / `packs.py`), dashboard (`dashboard.py`), browser chat (`chat_ui.py`), vision wrappers (`vision_5060m.py`, `glimmer_vision.py`), systemd templates, and benchmark scripts
 - `ref/` — CPU reference forward pass and KLD scoring harness
 - `tests/`, `bench/` — HIP kernel unit tests, Python pytest suite (`tests/py/`, 222+ tests), fresh-install Podman container test (`tests/container/`), Glimmer tree suite (`bench/glimmer_tree.py`), and microbenchmarks

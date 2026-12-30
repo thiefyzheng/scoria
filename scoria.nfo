@@ -3,7 +3,7 @@
   ██╔════╝██╔════╝██╔═══██╗██╔══██╗██║██╔══██╗
   ███████╗██║     ██║   ██║██████╔╝██║███████║   Qwen4-35B-A3B & Muse Glimmer 1.5 30B // gfx1100 // RDNA 3
   ╚════██║██║     ██║   ██║██╔══██╗██║██╔══██║   GGUF-First C++/HIP Inference Engine
-  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.3.1 :: Single AMD Radeon RX 7900 XTX (24 GiB)
+  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.3.2 :: Single AMD Radeon RX 7900 XTX (24 GiB)
   ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝
 
   ==========================================================================================================
@@ -54,11 +54,13 @@
 
   [ QUICK START ]
     $ git clone https://github.com/thiefyzheng/scoria.git && cd scoria
-    $ cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
-    $ python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --profile iq5
-    $ python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash.gguf --ctx 1048576 --kv 8
-    $ python3 tools/serve.py --setup       # or download optional tuned .scoria packs
-    $ python3 tools/serve.py --update      # pull + rebuild later; the server tells you when one is out
+    $ ln -sf "$PWD/bin/scoria" ~/.local/bin/scoria && scoria build
+    $ scoria serve /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --profile iq5
+    $ scoria serve /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash.gguf --ctx 1048576 --kv 8
+    $ scoria dashboard --port 8095 --backend http://127.0.0.1:8090
+    $ scoria status                        # check live server health / phase
+    $ scoria setup                         # or download optional tuned .scoria packs
+    $ scoria update                        # pull + rebuild later; the server tells you when one is out
 
   [ WEIGHTS & LINKS ]
     Code         : https://github.com/thiefyzheng/scoria

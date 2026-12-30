@@ -32,25 +32,27 @@ Full comparison tables, kernel microbenchmarks, and v0.3.0 DFlash-2 + HIP graph 
 ## Quick start
 
 ```bash
-# 1. Build (pure ROCm/HIP, no CUDA)
-cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
+# 1. Install unified CLI symlink & build (pure ROCm/HIP, no CUDA)
+ln -sf "$PWD/bin/scoria" ~/.local/bin/scoria
+scoria build
 pip install -r requirements.txt
 
 # 2. Serve Muse Glimmer 1.5 30B + DFlash-2 directly from GGUF (1M ctx, tokenizer embedded)
-python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+scoria serve /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
     --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 1048576 --kv 8 --port 8090
 
 # Or serve Qwen4-35B-A3B directly from GGUF (pass the first shard if multi-shard)
-python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+scoria serve /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
     --model-dir /path/to/tokenizer-dir --profile iq5 --port 8090 \
     --cache-dir ./kvcache --cache-mb 32768 --cache-ttl 86400
 
-# 3. Optional live stats dashboard & browser chat UI (with model loader)
-python3 tools/dashboard.py --port 8095 --backend http://127.0.0.1:8090
+# 3. Live stats dashboard, chat UI (with model loader) & server status
+scoria dashboard --port 8095 --backend http://127.0.0.1:8090
+scoria status
 ```
 
-> **Optional `.scoria` pack setup (Qwen4):** `curl -fsSL https://scoria.wzh.ng/install.sh | bash` ([inspect](site/install.sh)) or `python3 tools/serve.py --setup`.
-> **Update later:** `python3 tools/serve.py --update`.
+> **Optional `.scoria` pack setup (Qwen4):** `curl -fsSL https://scoria.wzh.ng/install.sh | bash` ([inspect](site/install.sh)) or `scoria setup`.
+> **Update later:** `scoria update`.
 > **Using a coding agent?** Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
 
 ## Documentation
