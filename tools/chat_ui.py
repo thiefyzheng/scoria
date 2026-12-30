@@ -41,7 +41,7 @@ PAGE = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 html{background:var(--bg);color:var(--txt)}
 body{margin:0;font:15px/1.6 var(--sans);-webkit-font-smoothing:antialiased;background:var(--bg);color:var(--txt);display:flex;flex-direction:column;height:100vh}
-header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap}
+header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap;min-height:54px}
 .brand{display:inline-flex;align-items:center;gap:8px;font:700 17px/1 var(--mono);letter-spacing:.02em;color:#f3f6fa}
 .brand img{display:block}
 .nav{display:inline-flex;gap:0;font:12.5px/1 var(--mono);margin-right:auto}
@@ -83,15 +83,33 @@ summary:hover{color:var(--txt)}
 .stats{color:var(--muted);font:12px/1.4 var(--mono);margin-top:8px;font-variant-numeric:tabular-nums}
 form{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--bd);max-width:896px;width:100%;margin:0 auto}
 textarea{flex:1;font:14.5px/1.5 var(--sans);resize:none;height:64px;padding:8px 10px;border:1px solid var(--bd);background:var(--card);color:var(--txt)}
+#loader{background:var(--card);color:var(--txt);border:1px solid #485161;width:min(460px,94vw);padding:20px}
+#loader::backdrop{background:#0009}
+#loader form,#loader label{display:grid;padding:0;border:0;gap:10px;min-width:0}
+#loader form{gap:18px}
+#loader select,#loader input{width:100%;padding:9px;min-width:0}
+#loader output{font:13px/1.5 var(--mono);overflow-wrap:anywhere}
+#loader .actions{display:flex;justify-content:flex-end;gap:8px}
+#loader button:disabled{opacity:.5;cursor:wait}
 </style></head><body>
 <header>
 <span class="brand"><img src="/favicon.svg" alt="" width="20" height="20"><b>scoria</b></span>
 <nav class="nav" aria-label="Views"><a href="/" class="on">Chat</a><a href="/dashboard">Dashboard</a></nav>
+<button type="button" id="openLoader">Model</button>
 <label>thinking <select id="effort"><option value="none">off</option><option value="low">low</option><option value="medium" selected>high</option><option value="xhigh">xhigh</option></select></label>
 <label>temp <input id="temp" type="number" step="0.1" min="0" value="0.7"></label>
 <label>max tokens <input id="max" type="number" step="256" min="16" value="4096"></label>
 <button id="clear" type="button">New chat</button>
 </header>
+<dialog id="loader" aria-labelledby="loaderTitle">
+<form id="settings">
+<strong id="loaderTitle">Model settings</strong>
+<label>Model<select id="weights" required></select></label>
+<label>Context length (tokens)<input id="context" type="number" min="256" max="1048576" required></label>
+<label>KV cache precision<select id="precision"><option value="0">Auto</option><option value="8">8 bit</option><option value="16">16 bit</option></select></label>
+<output id="loadStatus" aria-live="polite"></output>
+<div class="actions"><button type="button" id="closeLoader">Close</button><button class="primary" id="applyModel">Load model</button></div>
+</form></dialog>
 <div id="log"></div>
 <form id="f"><textarea id="in" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea>
 <button class="primary" id="send">Send</button></form>
@@ -191,6 +209,38 @@ function renderMd(src){
 if(typeof document!=='undefined'){
 const log=document.getElementById('log'),inp=document.getElementById('in'),send=document.getElementById('send');
 let history=[],busy=false,ctl=null,chatGen=0;
+const byId=id=>document.getElementById(id);
+const loader=byId('loader'),weights=byId('weights'),context=byId('context'),precision=byId('precision'),
+  loadStatus=byId('loadStatus'),applyModel=byId('applyModel');
+let loading=false;
+async function modelSettings(save){
+  if(loading)return;
+  let editable=save;
+  loading=true;
+  const config={model:Number(weights.value),ctx:Number(context.value),kv:Number(precision.value)};
+  for(const field of [weights,context,precision,applyModel])field.disabled=true;
+  loadStatus.className='';
+  loadStatus.textContent=save?'Loading model…':'Reading settings…';
+  try{
+    const r=await fetch('/v1/scoria/loader',save?{method:'POST',headers:{'Content-Type':'application/json','X-Scoria-Loader':'1'},
+      body:JSON.stringify(config)}:{cache:'no-store'});
+    const data=await r.json();
+    if(!r.ok)throw Error(data.error?.message||'Model loader unavailable on this server.');
+    weights.replaceChildren(...data.models.map((name,i)=>new Option(name,i)));
+    weights.value=data.model;context.value=data.ctx;precision.value=data.kv;
+    loadStatus.textContent=(data.loaded?'Loaded':'Unloaded')+' · '+data.ctx.toLocaleString()+' tokens. Changes apply to all chats.';
+    byId('openLoader').title=data.models[data.model];
+    editable=true;
+  }catch(err){
+    loadStatus.className='err';loadStatus.textContent=err.message;
+  }finally{
+    loading=false;
+    for(const field of [weights,context,precision,applyModel])field.disabled=!editable;
+  }
+}
+byId('openLoader').onclick=()=>{loader.showModal();modelSettings(false)};
+byId('closeLoader').onclick=()=>loader.close();
+byId('settings').onsubmit=e=>{e.preventDefault();modelSettings(true)};
 function el(cls){const d=document.createElement('div');d.className='msg '+cls;log.appendChild(d);return d}
 document.getElementById('clear').onclick=()=>{chatGen++;if(ctl)ctl.abort();history=[];log.innerHTML=''};
 inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit()}});
@@ -239,7 +289,7 @@ document.getElementById('f').onsubmit=async e=>{
 
 HTML = PAGE
 PAGE_PATHS = ("/", "/index.html", "/chat")
-FORWARD_HEADERS = ("Content-Type", "Authorization", "Accept")
+FORWARD_HEADERS = ("Content-Type", "Authorization", "Accept", "X-Scoria-Loader")
 
 
 def normalize_v1_path(raw_path):

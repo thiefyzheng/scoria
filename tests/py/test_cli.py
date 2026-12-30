@@ -1,0 +1,168 @@
+"""Unit tests for the unified scoria CLI (tools/cli.py and bin/scoria)."""
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "tools")
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+
+import cli  # noqa: E402
+
+
+def _make_exec(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_pick_python_precedence(monkeypatch, tmp_path):
+    root = tmp_path / "scoria"
+    root.mkdir()
+    monkeypatch.delenv("SCORIA_PYTHON", raising=False)
+    assert cli.pick_python(str(root), need_ml=True) == sys.executable
+
+    sib = _make_exec(tmp_path / "venv-conv" / "bin" / "python")
+    assert cli.pick_python(str(root), need_ml=False) == sys.executable
+    assert cli.pick_python(str(root), need_ml=True) == str(sib)
+
+    venv = _make_exec(root / ".venv" / "bin" / "python")
+    assert cli.pick_python(str(root), need_ml=False) == str(venv)
+    assert cli.pick_python(str(root), need_ml=True) == str(venv)
+
+    monkeypatch.setenv("SCORIA_PYTHON", "/custom/python")
+    assert cli.pick_python(str(root), need_ml=True) == "/custom/python"
+
+
+@pytest.mark.parametrize("sub,extra,expected_tail", [
+    ("serve", ["model.gguf", "--ctx", "1048576"], ["-u", "tools/serve.py", "model.gguf", "--ctx", "1048576"]),
+    ("dashboard", ["--port", "8095"], ["tools/dashboard.py", "--port", "8095"]),
+    ("chat", ["--port", "8096"], ["tools/chat_ui.py", "--port", "8096"]),
+    ("setup", ["--dry-run"], ["tools/setup.py", "--dry-run"]),
+    ("update", [], ["tools/serve.py", "--update"]),
+    ("convert", ["--profile", "iq5"], ["convert/convert.py", "--profile", "iq5"]),
+])
+def test_dispatch_python_subcommands(monkeypatch, tmp_path, sub, extra, expected_tail):
+    root = tmp_path / "scoria"
+    root.mkdir()
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+    calls = []
+    rc = cli.main([sub, *extra], root=str(root), exec_fn=lambda prog, argv: calls.append((prog, argv)))
+    assert rc == 0 and len(calls) == 1
+    prog, argv = calls[0]
+    assert prog == "/usr/bin/python3" and argv[0] == "/usr/bin/python3"
+    tail = [os.path.relpath(x, str(root)) if x.startswith(str(root)) else x for x in argv[1:]]
+    assert tail == expected_tail
+
+
+def test_dispatch_native_binaries_and_help(tmp_path, capsys):
+    root = tmp_path / "scoria"
+    root.mkdir()
+    calls = []
+    assert cli.main(["run", "--ids", "1,2"], root=str(root), exec_fn=lambda p, a: calls.append((p, a))) == 1
+    assert "scoria build" in capsys.readouterr().err
+    assert not calls
+
+    run_bin = _make_exec(root / "build" / "scoria-run")
+    info_bin = _make_exec(root / "build" / "scoria-info")
+
+    assert cli.main(["run", "--gen", "8"], root=str(root), exec_fn=lambda p, a: calls.append((p, a))) == 0
+    assert calls[-1] == (str(run_bin), [str(run_bin), "--gen", "8"])
+
+    assert cli.main(["info", "pack.scoria"], root=str(root), exec_fn=lambda p, a: calls.append((p, a))) == 0
+    assert calls[-1] == (str(info_bin), [str(info_bin), "pack.scoria"])
+
+    assert cli.main(["help", "serve"], root=str(root), exec_fn=lambda p, a: calls.append((p, a))) == 0
+    assert calls[-1][1][-2:] == ["serve.py", "--help"] or calls[-1][1][-1] == "--help"
+
+
+def test_build_command(monkeypatch, tmp_path):
+    ran = []
+
+    def fake_run(cmd, **kw):
+        ran.append(cmd)
+        m = MagicMock()
+        m.returncode = 0
+        return m
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    assert cli.main(["build"], root=str(tmp_path)) == 0
+    assert ran[0] == ["cmake", "-S", str(tmp_path), "-B", str(tmp_path / "build"), "-DCMAKE_HIP_ARCHITECTURES=gfx1100"]
+    assert ran[1] == ["cmake", "--build", str(tmp_path / "build"), "-j"]
+
+    ran.clear()
+    assert cli.main(["build", "--cuda", "-j", "8", "--arch", "gfx1101"], root=str(tmp_path)) == 0
+    assert "-DSCORIA_CUDA=ON" in ran[0] and "-DCMAKE_HIP_ARCHITECTURES=gfx1101" in ran[0]
+    assert ran[1] == ["cmake", "--build", str(tmp_path / "build"), "-j", "8"]
+
+
+def test_status_online_vision_json_and_offline(monkeypatch, capsys):
+    def fake_urlopen(url, timeout=3.0):
+        class Resp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(json.dumps(data).encode())
+
+            def read(self):
+                return self._buf.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        if url.endswith("/health"):
+            return Resp(state["health"])
+        return Resp({"data": [{"id": "muse-glimmer-1.5-30b"}]})
+
+    state = {"health": {"status": "ok", "loaded": True, "phase": "idle", "ctx": 1048576, "idle_s": 12.0, "last_load_s": 11.8}}
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fake_urlopen)
+
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "scoria online" in out and "muse-glimmer-1.5-30b" in out and "1,048,576 tok" in out and "idle:" in out
+
+    state["health"] = {"status": "ok", "loaded": True, "phase": "vision", "phase_detail": {"images": 4, "done": 2}, "idle_s": 0.0}
+    assert cli.main(["status", "--url", "http://127.0.0.1:9999"]) == 0
+    out = capsys.readouterr().out
+    assert "vision (2/4 img)" in out and "idle:" not in out
+
+    assert cli.main(["status", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["online"] is True and data["model"] == "muse-glimmer-1.5-30b"
+
+    def fail_open(url, timeout=3.0):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fail_open)
+    assert cli.main(["status"]) == 1
+    assert "scoria offline" in capsys.readouterr().out
+
+
+def test_version_help_and_unknown(capsys):
+    assert cli.main(["--version"]) == 0
+    assert f"scoria {cli.VERSION}" in capsys.readouterr().out
+    assert cli.main(["version"]) == 0
+    assert f"scoria {cli.VERSION}" in capsys.readouterr().out
+    assert cli.main([]) == 0
+    assert "Commands:" in capsys.readouterr().out
+    assert cli.main(["--help"]) == 0
+    assert "Commands:" in capsys.readouterr().out
+    assert cli.main(["nope"]) == 2
+    assert "unknown command" in capsys.readouterr().err
+
+
+def test_bin_scoria_via_symlink(tmp_path):
+    launcher = Path(__file__).resolve().parents[2] / "bin" / "scoria"
+    assert os.access(launcher, os.X_OK)
+    link = tmp_path / "scoria"
+    link.symlink_to(launcher)
+    r = subprocess.run([str(link), "--version"], capture_output=True, text=True, check=True)
+    assert r.stdout.startswith(f"scoria {cli.VERSION}")

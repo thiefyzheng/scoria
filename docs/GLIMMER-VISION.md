@@ -19,12 +19,13 @@ cmake --build build --target scoria-serve scoria_glimmer_vision -j4
 The Unsloth Q8_0 projector at revision
 `3fd47b689ebdc2e160b537717cae869a85e1811a` uses the label
 `muse-glimmer-1.5`. For llama.cpp checkouts that only recognize
-`muse-glimmer`, apply the included patch before building mtmd.
-It was tested against llama.cpp revision `98c7da37`. Skip this step if
-your version already recognizes the 1.5 label.
+`muse-glimmer`, the local compatibility change in
+`tools/mtmd/mtmd-model.cpp` is the following line immediately before
+`model.proj_type = projector_type_from_string(proj_type);`. Apply it before
+building mtmd if the loader reports an unknown projector type.
 
-```sh
-git -C ../llama.cpp apply "$PWD/patches/llama-muse-glimmer-1.5.patch"
+```cpp
+if (proj_type == "muse-glimmer-1.5") proj_type = "muse-glimmer";
 ```
 
 The Python server needs NumPy and Pillow in addition to the Glimmer tokenizer

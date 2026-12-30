@@ -64,6 +64,15 @@ echo "==> Installing Python dependencies"
 .venv/bin/pip install --quiet --upgrade pip
 .venv/bin/pip install --quiet -r requirements.txt huggingface_hub
 
+BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+mkdir -p "$BIN_DIR"
+ln -sf "$INSTALL_DIR/bin/scoria" "$BIN_DIR/scoria"
+echo "==> Installed CLI: $BIN_DIR/scoria"
+case ":${PATH:-}:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "NOTE: add $BIN_DIR to your PATH to run 'scoria' from anywhere." ;;
+esac
+
 echo ""
 echo "==> Running scoria hardware setup wizard"
 if (exec </dev/tty) 2>/dev/null; then

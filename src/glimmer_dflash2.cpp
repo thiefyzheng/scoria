@@ -1,10 +1,13 @@
+#include "glimmer_graph.h"
 #include "glimmer_dflash2.h"
 #include "gguf_loader.h"
 #include "kernels/glimmer.h"
+#include "kernels/glimmer_top16.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -123,6 +126,7 @@ struct GlimmerDFlash2::Impl {
     float* attn_out_d = nullptr;    // [B, n_head*hd]
     float* o_out_d = nullptr;       // [B, H]
     float* ffn_gu_d = nullptr;      // [B, 2*FF]
+    _Float16* packed_d = nullptr;
     float* ffn_mid_d = nullptr;     // [B, FF]
     float* logits_d = nullptr;      // [B, vocab]
     float* gate_d = nullptr;        // [B, sel_rank]
@@ -246,6 +250,7 @@ struct GlimmerDFlash2::Impl {
         HIPCHECK(hipMalloc(&attn_out_d, (size_t)B * q_dim * sizeof(float)));
         HIPCHECK(hipMalloc(&o_out_d,    (size_t)B * H * sizeof(float)));
         HIPCHECK(hipMalloc(&ffn_gu_d,   (size_t)B * 2 * FF * sizeof(float)));
+        HIPCHECK(hipMalloc(&packed_d, (size_t)B * std::max({FF, H, q_dim}) * sizeof(_Float16)));
         HIPCHECK(hipMalloc(&ffn_mid_d,  (size_t)B * FF * sizeof(float)));
         HIPCHECK(hipMalloc(&logits_d,   (size_t)B * vocab * sizeof(float)));
         HIPCHECK(hipMalloc(&gate_d,     (size_t)B * sel_rank * sizeof(float)));
@@ -255,8 +260,10 @@ struct GlimmerDFlash2::Impl {
         h_gate.resize(B * sel_rank);
     }
 
+    glimmer::StepGraph graph{"draft"};
     ~Impl() {
         if (st) (void)hipStreamSynchronize(st);
+        graph.clear();
         if (kv_pool_d)    (void)hipFree(kv_pool_d);
         if (cap_buf_d)    (void)hipFree(cap_buf_d);
         if (inj_g_d)      (void)hipFree(inj_g_d);
@@ -273,6 +280,7 @@ struct GlimmerDFlash2::Impl {
         if (attn_out_d)   (void)hipFree(attn_out_d);
         if (o_out_d)      (void)hipFree(o_out_d);
         if (ffn_gu_d)     (void)hipFree(ffn_gu_d);
+        if (packed_d)     (void)hipFree(packed_d);
         if (ffn_mid_d)    (void)hipFree(ffn_mid_d);
         if (logits_d)     (void)hipFree(logits_d);
         if (gate_d)       (void)hipFree(gate_d);
@@ -305,18 +313,10 @@ struct GlimmerDFlash2::Impl {
         }
     }
 
-    void draft(int anchor_tok, int ctx_len, int* block_out) {
-        // 1. Build input embeddings [anchor_tok, MASK, MASK, ..., MASK] from target's host token_embd (no embd_norm!)
-        const uint8_t* emb_h = target.emb_host();
-        const int emb_t = target.emb_ggml_type();
-        const size_t emb_rb = target.emb_row_bytes();
-        gguf_dequant_row(emb_h + (size_t)anchor_tok * emb_rb, emb_t, H, h_emb_pinned);
-        gguf_dequant_row(emb_h + (size_t)mask_id    * emb_rb, emb_t, H, h_emb_pinned + H);
-        for (int t = 2; t < B; ++t) {
-            std::memcpy(h_emb_pinned + (size_t)t * H, h_emb_pinned + H, (size_t)H * sizeof(float));
-        }
-        HIPCHECK(hipMemcpyAsync(res_d, h_emb_pinned, (size_t)B * H * sizeof(float), hipMemcpyHostToDevice, st));
+    glimmer::VerifyTree tree{};
+    int parent[16]{};
 
+    void draft_layers(int ctx_len, bool grouped, const glimmer::GraphStep* step) {
         const int q_dim = n_head * hd;
         const int kv_dim = n_kv * hd;
         const int qkv_dim = q_dim + 2 * kv_dim;
@@ -328,42 +328,56 @@ struct GlimmerDFlash2::Impl {
         for (int l = 0; l < n_layers; ++l) {
             const auto& L = layers[l];
             glimmer::rms_norm_f32<<<B, 256, 0, st>>>(norm_d, res_d, L.attn_norm, H, rms_eps);
-            glimmer::launch_gemm(L.attn_conv_proj, norm_d, H, dyn_d, dyn_dim, B, st);
+            glimmer::launch_gemm(L.attn_conv_proj, norm_d, H, dyn_d, dyn_dim, B, st, packed_d);
             glimmer::dflash2_conv_k2<<<bh_grid, 256, 0, st>>>(conv_out_d, norm_d, dyn_d, L.attn_conv_base, B, H, conv_g, 0);
 
             if (L.fused_qkv) {
-                glimmer::launch_gemm(L.qkv, conv_out_d, H, qkv_d, qkv_dim, B, st);
+                glimmer::launch_gemm(L.qkv, conv_out_d, H, qkv_d, qkv_dim, B, st, packed_d);
             } else {
-                glimmer::launch_gemm(L.q, conv_out_d, H, qkv_d,                  qkv_dim, B, st);
-                glimmer::launch_gemm(L.k, conv_out_d, H, qkv_d + q_dim,          qkv_dim, B, st);
-                glimmer::launch_gemm(L.v, conv_out_d, H, qkv_d + q_dim + kv_dim, qkv_dim, B, st);
+                glimmer::launch_gemm(L.q, conv_out_d, H, qkv_d,                  qkv_dim, B, st, packed_d);
+                glimmer::launch_gemm(L.k, conv_out_d, H, qkv_d + q_dim,          qkv_dim, B, st, packed_d);
+                glimmer::launch_gemm(L.v, conv_out_d, H, qkv_d + q_dim + kv_dim, qkv_dim, B, st, packed_d);
             }
             glimmer::dflash2_qkv_rope<<<dim3(B, n_head + n_kv), hd, 0, st>>>(
                 qkv_d, qkv_dim, L.q_norm, L.k_norm, q_rot_d, k_blk_d, v_blk_d,
-                n_head, n_kv, hd, ctx_len, rope_theta, rms_eps);
+                n_head, n_kv, hd, ctx_len, rope_theta, rms_eps, step);
 
-            glimmer::dflash2_attn_noncausal<<<dim3(n_head, B), hd, 0, st>>>(
-                q_rot_d, L.k_cache, L.v_cache, k_blk_d, v_blk_d, attn_out_d,
-                n_head, n_kv, hd, ctx_len, B, swa, kq_scale);
+            // The gate/up buffer is idle until the FFN. Use it for split
+            // attention partials, including the noncausal draft block.
+            constexpr int splits = 8;
+            if (grouped) {
+                const int count = B * n_head * splits;
+                glimmer::gqa_attn_pf_wmma<1, true, true, true><<<dim3(n_kv, B / 4, splits), hd, 0, st>>>(
+                    q_rot_d, L.k_cache, L.v_cache, nullptr, 0, attn_out_d,
+                    n_head, n_kv, hd, ctx_len, swa, swa + glimmer::rewind_guard, true, kq_scale, B,
+                    ffn_gu_d, ffn_gu_d + count, ffn_gu_d + 2 * count, {}, k_blk_d, v_blk_d, step);
+                glimmer::gqa_decode_reduce<<<dim3(n_head, B), hd, 0, st>>>(
+                    ffn_gu_d, ffn_gu_d + count, ffn_gu_d + 2 * count, nullptr, attn_out_d,
+                    n_head, n_kv, hd, splits);
+            } else {
+                glimmer::dflash2_attn_noncausal<<<dim3(n_head, B), hd, 0, st>>>(
+                    q_rot_d, L.k_cache, L.v_cache, k_blk_d, v_blk_d, attn_out_d,
+                    n_head, n_kv, hd, ctx_len, B, swa, kq_scale);
+            }
 
-            glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, B, st);
+            glimmer::launch_gemm(L.o, attn_out_d, q_dim, o_out_d, H, B, st, packed_d);
             glimmer::dflash2_conv_k2<<<bh_grid, 256, 0, st>>>(conv_out_d, o_out_d, dyn_d, L.attn_conv_base, B, H, conv_g, 1);
             glimmer::residual_add_f32<<<bh_grid, 256, 0, st>>>(res_d, conv_out_d, B * H);
 
             // FFN
             glimmer::rms_norm_f32<<<B, 256, 0, st>>>(norm_d, res_d, L.ffn_norm, H, rms_eps);
-            glimmer::launch_gemm(L.ffn_conv_proj, norm_d, H, dyn_d, dyn_dim, B, st);
+            glimmer::launch_gemm(L.ffn_conv_proj, norm_d, H, dyn_d, dyn_dim, B, st, packed_d);
             glimmer::dflash2_conv_k2<<<bh_grid, 256, 0, st>>>(conv_out_d, norm_d, dyn_d, L.ffn_conv_base, B, H, conv_g, 0);
 
             if (L.fused_gu) {
-                glimmer::launch_gemm(L.gu, conv_out_d, H, ffn_gu_d, 2 * FF, B, st);
+                glimmer::launch_gemm(L.gu, conv_out_d, H, ffn_gu_d, 2 * FF, B, st, packed_d);
             } else {
-                glimmer::launch_gemm(L.ffn_gate, conv_out_d, H, ffn_gu_d,      2 * FF, B, st);
-                glimmer::launch_gemm(L.ffn_up,   conv_out_d, H, ffn_gu_d + FF, 2 * FF, B, st);
+                glimmer::launch_gemm(L.ffn_gate, conv_out_d, H, ffn_gu_d,      2 * FF, B, st, packed_d);
+                glimmer::launch_gemm(L.ffn_up,   conv_out_d, H, ffn_gu_d + FF, 2 * FF, B, st, packed_d);
             }
             const int total_ff = B * FF;
             glimmer::swiglu_fused<<<(total_ff + 255) / 256, 256, 0, st>>>(ffn_mid_d, ffn_gu_d, B, FF);
-            glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, B, st);
+            glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, B, st, packed_d);
             glimmer::dflash2_conv_k2<<<bh_grid, 256, 0, st>>>(conv_out_d, o_out_d, dyn_d, L.ffn_conv_base, B, H, conv_g, 1);
             glimmer::residual_add_f32<<<bh_grid, 256, 0, st>>>(res_d, conv_out_d, B * H);
         }
@@ -372,33 +386,93 @@ struct GlimmerDFlash2::Impl {
         // (dflash-Muse-Glimmer-1.5-30B has no dflash.logit_scale / softcap; llama.cpp uses raw lm_head logits)
         glimmer::rms_norm_f32<<<B, 256, 0, st>>>(norm_d, res_d, output_norm, H, rms_eps);
         glimmer::launch_gemm(target.lm_head_mat(), norm_d, H, logits_d, vocab, B, st);
-        glimmer_top64(logits_d, B, vocab, ffn_gu_d, FF, h_topk_vals.data(), h_topk_ids.data(), st);
+    }
+
+    void draft(int anchor_tok, int ctx_len, int* block_out, int tree_width) {
+        tree = {};
+        // 1. Build input embeddings [anchor_tok, MASK, MASK, ..., MASK] from target's host token_embd (no embd_norm!)
+        const uint8_t* emb_h = target.emb_host();
+        const int emb_t = target.emb_ggml_type();
+        const size_t emb_rb = target.emb_row_bytes();
+        gguf_dequant_row(emb_h + (size_t)anchor_tok * emb_rb, emb_t, H, h_emb_pinned);
+        gguf_dequant_row(emb_h + (size_t)mask_id    * emb_rb, emb_t, H, h_emb_pinned + H);
+        for (int t = 2; t < B; ++t) {
+            std::memcpy(h_emb_pinned + (size_t)t * H, h_emb_pinned + H, (size_t)H * sizeof(float));
+        }
+        HIPCHECK(hipMemcpyAsync(res_d, h_emb_pinned, (size_t)B * H * sizeof(float), hipMemcpyHostToDevice, st));
+
+        const bool grouped = ctx_len >= 256 && hd == 128 && n_head == n_kv * 4 &&
+                             B == 16 && 8 * n_head * (hd + 2) <= 2 * FF;
+        if (graph.active() && grouped) {
+            graph.run(st, {ctx_len, {}}, [&](const glimmer::GraphStep* step) {
+                draft_layers(ctx_len, grouped, step);
+            });
+        } else {
+            draft_layers(ctx_len, grouped, nullptr);
+        }
+        const bool narrow = sel_topk <= 16 && vocab >= 16 && vocab <= 262144 && FF >= 8448;
+        const int stride = narrow ? 16 : 64;
+        if (narrow) {
+            glimmer::top16(logits_d, B, vocab, ffn_gu_d, st);
+            HIPCHECK(hipMemcpyAsync(h_topk_vals.data(), ffn_gu_d, B * 16 * sizeof(float), hipMemcpyDeviceToHost, st));
+            HIPCHECK(hipMemcpyAsync(h_topk_ids.data(), ffn_gu_d + B * 16, B * 16 * sizeof(int), hipMemcpyDeviceToHost, st));
+        } else {
+            glimmer_top64(logits_d, B, vocab, ffn_gu_d, FF, h_topk_vals.data(), h_topk_ids.data(), st);
+        }
         glimmer::launch_gemm(sel_hidden, norm_d, H, gate_d, sel_rank, B, st);
 
         HIPCHECK(hipMemcpyAsync(h_gate.data(),      gate_d,      (size_t)B * sel_rank * sizeof(float), hipMemcpyDeviceToHost, st));
         HIPCHECK(hipStreamSynchronize(st));
 
-        // 4. Greedy DFlash-2 selector walk on CPU (<0.15 ms, zero VRAM for 206 MB selector tables!)
+        // 4. Score candidates on CPU using the host-resident selector tables.
         block_out[0] = anchor_tok;
-        int prev_tok = anchor_tok;
         std::vector<float> cond(sel_rank);
-        for (int p = 1; p < B; ++p) {
+        auto score = [&](int p, int prev_tok, float* scores) {
             const uint16_t* prev_row = sel_prev_host + (size_t)prev_tok * sel_rank;
             const float* gp = h_gate.data() + (size_t)p * sel_rank;
             for (int r = 0; r < sel_rank; ++r) cond[r] = bf16_to_f32(prev_row[r]) * gp[r];
-
-            int best_id = h_topk_ids[p * 64];
-            float best_sc = -1e30f;
             for (int k = 0; k < sel_topk; ++k) {
-                const int cid = h_topk_ids[p * 64 + k];
+                const int cid = h_topk_ids[p * stride + k];
                 const uint16_t* next_row = sel_next_host + (size_t)cid * sel_rank;
                 float dot = 0.f;
                 for (int r = 0; r < sel_rank; ++r) dot += bf16_to_f32(next_row[r]) * cond[r];
-                const float sc = h_topk_vals[p * 64 + k] + dot;
-                if (sc > best_sc) { best_sc = sc; best_id = cid; }
+                scores[k] = h_topk_vals[p * stride + k] + dot;
             }
-            block_out[p] = best_id;
-            prev_tok = best_id;
+        };
+        float scores[64];
+        if (tree_width < 2 || ctx_len < 511 || tree_width > 16 || tree_width > B ||
+            std::getenv("SCORIA_GLIMMER_LINEAR")) {
+            for (int p = 1; p < B; ++p) {
+                score(p, block_out[p - 1], scores);
+                const int best = std::max_element(scores, scores + sel_topk) - scores;
+                block_out[p] = h_topk_ids[p * stride + best];
+            }
+            return;
+        }
+
+        // Fill the verification budget in descending prefix probability.
+        // Every parent precedes its children, so accepted rows are ordered.
+        struct Candidate { float logp; int token, parent; };
+        Candidate frontier[16 * 64];
+        int count = 0;
+        tree.path[0] = 1;
+        float prefix = 0;
+        for (int i = 1; i < tree_width; ++i) {
+            const int p = __builtin_popcount(tree.path[i - 1]);
+            score(p, block_out[i - 1], scores);
+            const float peak = *std::max_element(scores, scores + sel_topk);
+            float sum = 0;
+            for (int k = 0; k < sel_topk; ++k) sum += std::exp(scores[k] - peak);
+            const float bias = prefix - peak - std::log(sum);
+            for (int k = 0; k < sel_topk; ++k)
+                frontier[count++] = {scores[k] + bias, h_topk_ids[p * stride + k], i - 1};
+            auto best = std::max_element(frontier, frontier + count,
+                [](const Candidate& a, const Candidate& b) { return a.logp < b.logp; });
+            prefix = best->logp;
+            block_out[i] = best->token;
+            parent[i] = best->parent;
+            tree.path[i] = tree.path[parent[i]] | (1u << i);
+            *best = frontier[--count];
         }
     }
 };
@@ -418,8 +492,25 @@ int GlimmerDFlash2::capture_buf_cap() const { return Impl::CAP_MAX; }
 
 void GlimmerDFlash2::inject(int n_tok, int pos0) { impl_->inject(n_tok, pos0); }
 
-void GlimmerDFlash2::draft(int anchor_tok, int ctx_len, int* block_out) {
-    impl_->draft(anchor_tok, ctx_len, block_out);
+void GlimmerDFlash2::draft(int anchor_tok, int ctx_len, int* block_out, int tree_width) {
+    impl_->draft(anchor_tok, ctx_len, block_out, tree_width);
+}
+
+glimmer::VerifyTree GlimmerDFlash2::tree() const { return impl_->tree; }
+
+int GlimmerDFlash2::accept(int pos, int width, int* block, const int* predictions, int& bonus) {
+    int row = 0, kept = 1;
+    for (int i = 1; i < width; ++i) {
+        const int parent = impl_->tree.path[0] ? impl_->parent[i] : i - 1;
+        if (parent == row && predictions[row] == block[i]) {
+            block[kept++] = block[i];
+            row = i;
+        }
+    }
+    bonus = predictions[row];
+    if (width > 1 && impl_->tree.path[0])
+        impl_->target.commit_path(pos, impl_->tree.path[row], capture_buf(), target_layers_.size());
+    return kept;
 }
 
 }  // namespace scoria

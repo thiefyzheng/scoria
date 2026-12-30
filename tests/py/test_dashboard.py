@@ -439,3 +439,42 @@ def test_page_p0_and_p1_polish_markers():
     assert "overflow-wrap:anywhere" in p
     assert "r.prefill_ms!=null?f0(r.prefill_ms)+' ms':'—'" in p
 
+
+def test_chat_and_dashboard_shared_header_position():
+    import chat_ui
+
+    brand = '<span class="brand"><img src="/favicon.svg" alt="" width="20" height="20"><b>scoria</b></span>'
+    for page in (chat_ui.PAGE, D.PAGE):
+        assert "<body>\n<header>" in page
+        assert brand in page
+        assert '<nav class="nav" aria-label="Views">' in page
+        assert "padding:12px 18px" in page
+        assert "min-height:54px" in page
+    assert D.PAGE.index("<header>") < D.PAGE.index('<div class="wrap">')
+
+
+def test_dashboard_telemetry_fixes(monkeypatch):
+    # Labels for non-MTP drafters and Glimmer live GPU prefix rewind
+    assert "spec accept rate" in D.PAGE and "MTP accept rate" not in D.PAGE
+    assert "Live GPU prefix rewind" in D.PAGE
+
+    # server_info refreshes /v1/models when backend `started` changes
+    calls = []
+    state = {"started": 100.0, "model": "model-a"}
+
+    def fake_get(url, timeout=2):
+        calls.append(url)
+        if url.endswith("/health"):
+            return {"status": "ok", "loaded": True, "phase": "idle", "started": state["started"]}
+        return {"data": [{"id": state["model"]}]}
+
+    monkeypatch.setattr(D, "_get_json", fake_get)
+    monkeypatch.setitem(D._srv_cache, "t", 0.0)
+    monkeypatch.setitem(D._srv_cache, "model_t", 0.0)
+    monkeypatch.setitem(D._srv_cache, "started", None)
+    monkeypatch.setitem(D._srv_cache, "data", None)
+
+    assert D.server_info(force=True)["model"] == "model-a"
+    state["started"], state["model"] = 200.0, "model-b"
+    assert D.server_info(force=True)["model"] == "model-b"
+

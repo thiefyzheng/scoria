@@ -120,6 +120,7 @@ int main(int argc, char** argv) {
         }
         scoria::GlimmerOptions gopt;
         gopt.max_ctx = ctx;
+        gopt.kv_bits = kvb;
         if (prefill_chunk > 0) gopt.prefill_chunk = prefill_chunk;
         if (n_agents > 1) gopt.max_slots = n_agents;
         auto t0 = std::chrono::steady_clock::now();
@@ -154,10 +155,11 @@ int main(int argc, char** argv) {
         if (dflash_path) df = std::make_unique<scoria::GlimmerDFlash2>(dflash_path, gm);
         size_t vfree = 0, vtot = 0;
         (void)hipMemGetInfo(&vfree, &vtot);
-        printf("loaded muse-glimmer%s in %.1f s (upload %.1f s); K/V fp16; VRAM used %.2f GiB of %.2f GiB\n",
+        printf("loaded muse-glimmer%s in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",
                df ? " + DFlash-2" : "",
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                gm.upload_seconds() + (df ? df->upload_seconds() : 0.0),
+               gm.kv_int8() ? "int8 (global)" : "fp16",
                (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
         int pos = seek, next = -1;
         auto tp = std::chrono::steady_clock::now();
@@ -180,20 +182,18 @@ int main(int argc, char** argv) {
                 out.push_back(next);
                 while ((int)out.size() < gen) {
                     auto td0 = std::chrono::steady_clock::now();
-                    df->draft(next, pos, block.data());
+                    const int width = std::min(B, gen - (int)out.size());
+                    df->draft(next, pos, block.data(), width);
                     draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
                     auto tv0 = std::chrono::steady_clock::now();
-                    const int width = std::min(B, gen - (int)out.size());
                     gm.step_batch(block.data(), width, pos, nullptr, v_argmax.data(),
-                                  tl.data(), (int)tl.size(), df->capture_buf());
+                                  tl.data(), (int)tl.size(), df->capture_buf(), nullptr, df->tree());
                     verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
 
-                    // Accept longest matching prefix: block[0] is at `pos`, v_argmax[k] predicts block[k+1]
-                    int k = 0;
-                    while (k < width - 1 && v_argmax[k] == block[k + 1]) ++k;
-                    const int n_commit = k + 1; // block[0..k] are committed at pos..pos+k
-                    const int bonus = v_argmax[k];
+                    int bonus;
+                    const int n_commit = df->accept(pos, width, block.data(), v_argmax.data(), bonus);
+                    const int k = n_commit - 1;
 
                     auto ti0 = std::chrono::steady_clock::now();
                     df->inject(n_commit, pos);
@@ -255,12 +255,6 @@ int main(int argc, char** argv) {
     if (getenv("SCORIA_MTP")) { opt.mtp = true; opt.draft_vocab = getenv("SCORIA_MTP"); }
     auto t0 = std::chrono::steady_clock::now();
     scoria::Model m(pack, opt);
-    // SCORIA_TAPS=layers + SCORIA_TAPS_OUT=file: after every single-token step, append the taps (n x 2048 f32)
-    FILE* tapf = getenv("SCORIA_TAPS_OUT") && m.n_taps() ? fopen(getenv("SCORIA_TAPS_OUT"), "wb") : nullptr;
-    std::vector<float> tapbuf((size_t)m.n_taps() * 2048);
-    FILE* idf = getenv("SCORIA_IDS_DUMP") ? fopen(getenv("SCORIA_IDS_DUMP"), "wb") : nullptr;   // per full batch: [64 layers][64]
-    std::vector<int> idsbuf(64 * 64);
-    auto tap_out = [&] { if (tapf) { m.read_taps(tapbuf.data()); fwrite(tapbuf.data(), 4, tapbuf.size(), tapf); fflush(tapf); } };
     size_t vfree = 0, vtot = 0;
     (void)hipMemGetInfo(&vfree, &vtot);
     printf("loaded in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",
@@ -330,7 +324,6 @@ int main(int argc, char** argv) {
                 if (i + 8 >= ids.size()) for (int q = 2; q < 9; ++q) if (nm[q]) fprintf(stderr, "verify M=%d %d x %.3f\n", q, nm[q], tvm[q] / nm[q]);
             }
             else m.step_batch(ids.data() + i, M, pos, out.data());
-            if (idf && M == batch) { m.read_ids(idsbuf.data()); fwrite(idsbuf.data(), 4, idsbuf.size(), idf); }
             pos += M;
             ++nsteps;
             next = out[M - 1];
@@ -352,7 +345,7 @@ int main(int argc, char** argv) {
     double zt_s = 0, zt_v = 0, zp_s = 0, zp_v = 0;   // top-1 indicator and p(emitted) calibration sums
     for (size_t ii = 0; ii < ids.size(); ++ii) {
         const int id = ids[ii];
-        next = m.step(id, pos++); tap_out();
+        next = m.step(id, pos++);
         if (rk0 >= 0 && (int)ii + 1 >= rk0 && ii + 1 < ids.size()) {
             const auto& lg = m.logits();
             const int want = ids[ii + 1];
@@ -404,7 +397,7 @@ int main(int argc, char** argv) {
     if (gen > 0) {
         std::vector<int> out;
         auto t1 = std::chrono::steady_clock::now();
-        for (int i = 0; i < gen; ++i) { out.push_back(next); next = m.step(next, pos++); tap_out(); }
+        for (int i = 0; i < gen; ++i) { out.push_back(next); next = m.step(next, pos++); }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         printf("generated:");
         for (int t : out) printf(" %d", t);

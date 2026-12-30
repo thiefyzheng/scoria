@@ -624,7 +624,7 @@ static void print_usage(FILE* f) {
     fprintf(f,
             "usage: scoria-serve PACK [--profile iq5|q5-stream|q5k-max|desktop|ram32] [--ctx N] [--kv 8|16]\n"
             "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
-            "                    [--mtp K] [--suffix N] [--dflash GGUF] [--draft-vocab FILE]\n"
+            "                    [--mtp K] [--dflash DIR] [--draft-vocab FILE]\n"
             "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n"
             "                    [--no-lock] [-h|--help]\n");
 }
@@ -646,13 +646,16 @@ static bool poll_cancel() {
     return false;
 }
 
-static int serve_glimmer(const std::string& pack, int max_ctx, const std::string& dflash_path) {
+static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, const std::string& dflash_path) {
     scoria::GlimmerOptions gopt;
     gopt.max_ctx = max_ctx;
+    gopt.kv_bits = kv_bits;
     scoria::GlimmerModel gm(pack, gopt);
     std::unique_ptr<scoria::GlimmerDFlash2> df;
     if (!dflash_path.empty()) df = std::make_unique<scoria::GlimmerDFlash2>(dflash_path, gm);
 
+    fprintf(stderr, "scoria-serve: loaded muse-glimmer%s, ctx %d, K/V %s\n",
+            df ? " + DFlash-2" : "", max_ctx, gm.kv_int8() ? "int8 (global)" : "fp16");
     printf("READY %d\n", max_ctx);
     fflush(stdout);
 
@@ -662,12 +665,13 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
     std::vector<float> v_logits;
     if (df) v_logits.resize((size_t)df->block_size() * V);
 
-
     // Lower bound on safe rewind, including older, longer branches.
     int rewind_floor = 0;
     const char* depth_env = std::getenv("SCORIA_GLIMMER_VERIFY");
     const int fixed_depth = depth_env ? std::atoi(depth_env) : 0;
-    std::string pending_image, live_image_key;
+    struct ImageSpan { int end_row = 0; std::string hash; };
+    std::string pending_image;
+    std::vector<ImageSpan> live_images;
     std::vector<int> live_tokens;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -702,6 +706,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 continue;
             }
             std::string image_key;
+            std::vector<ImageSpan> req_images;
             std::vector<float> rows;
             int n_rows = 0;
             for (int id : prompt) {
@@ -711,6 +716,35 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                 std::string path;
                 std::istringstream meta(image_request);
                 if (!n_rows || !(meta >> path >> image_key)) throw std::runtime_error("missing image data");
+                int end_row = 0;
+                if (image_key.find(',') == std::string::npos && image_key.find(':') == std::string::npos) {
+                    req_images.push_back({n_rows, image_key});
+                    end_row = n_rows;
+                } else {
+                    size_t pos = 0;
+                    while (pos <= image_key.size()) {
+                        const size_t comma = image_key.find(',', pos);
+                        const std::string item = image_key.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                        const size_t colon = item.find(':');
+                        if (colon == std::string::npos || colon == 0 || colon + 1 >= item.size())
+                            throw std::runtime_error("invalid image metadata");
+                        int len = 0;
+                        try {
+                            size_t used = 0;
+                            len = std::stoi(item.substr(0, colon), &used);
+                            if (used != colon) len = 0;
+                        } catch (...) {
+                            len = 0;
+                        }
+                        if (len <= 0 || len > n_rows - end_row)
+                            throw std::runtime_error("invalid image metadata");
+                        end_row += len;
+                        req_images.push_back({end_row, item.substr(colon + 1)});
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                }
+                if (end_row != n_rows) throw std::runtime_error("invalid image metadata");
                 std::ifstream in(path, std::ios::binary | std::ios::ate);
                 const size_t count = (size_t)n_rows * gm.hidden_size();
                 if (!in || in.tellg() != (std::streamoff)(count * sizeof(float)))
@@ -762,10 +796,23 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
             };
 
             // Replay at least the last prompt token to obtain fresh logits.
+            size_t live_img_i = 0, req_img_i = 0;
             int reused = 0;
             while (reused < n_prompt - 1 && reused < (int)live_tokens.size() &&
-                   live_tokens[reused] == prompt[reused] &&
-                   (prompt[reused] >= 0 || live_image_key == image_key)) ++reused;
+                   live_tokens[reused] == prompt[reused]) {
+                const int id = prompt[reused];
+                if (id < 0) {
+                    const int row = -1 - id;
+                    while (live_img_i < live_images.size() && row >= live_images[live_img_i].end_row) ++live_img_i;
+                    while (req_img_i < req_images.size() && row >= req_images[req_img_i].end_row) ++req_img_i;
+                    if (live_img_i >= live_images.size() || req_img_i >= req_images.size() ||
+                        live_images[live_img_i].end_row != req_images[req_img_i].end_row ||
+                        live_images[live_img_i].hash != req_images[req_img_i].hash) {
+                        break;
+                    }
+                }
+                ++reused;
+            }
             if (reused < rewind_floor) reused = 0;
             if (!reused) rewind_floor = 0;
 
@@ -789,7 +836,7 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                                          nullptr, 0, nullptr, 0, rows.data(), n_rows);
                 first = (temp > 0.f) ? sample_row(logits.data()) : argmax0;
             }
-            live_image_key = image_key;
+            live_images = std::move(req_images);
             live_tokens = prompt;
             printf("R %d %d %.1f\n", reused, to_pf, ms_since(t0));
             fflush(stdout);
@@ -824,8 +871,9 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                     const auto& tl = df->target_layers();
                     std::vector<int> block(B), v_argmax(B), batch_out;
                     int next = first;
-                    // Widths 2..16 share a tiled GEMM. Start halfway and only
-                    // change width after several rounds of evidence.
+                    // Greedy trees can spend otherwise idle rows on sibling
+                    // branches. Widths 2..16 use the same WMMA tile.
+                    const bool tree_decode = temp <= 0.f && !std::getenv("SCORIA_GLIMMER_LINEAR");
                     int adaptive = 8, plain_left = 0, samples = 0;
                     double kept = 2.0, spec_ms = 0, plain_ms = 0;
                     auto sample_verified = [&](int row) {
@@ -834,20 +882,20 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
                     };
                     while (!stopped && !cancelled && n_gen < max_new && pos < max_ctx - 1) {
                         const auto round_start = clk::now();
-                        const int depth = fixed_depth > 0 ? fixed_depth : (plain_left ? 1 : adaptive);
+                        const int preferred = tree_decode && pos >= 511 ? B : adaptive;
+                        const int depth = fixed_depth > 0 ? fixed_depth : (plain_left ? 1 : preferred);
                         const int width = std::min({B, depth, max_new - n_gen, max_ctx - pos - 1});
-                        if (width > 1) df->draft(next, pos, block.data());
+                        if (width > 1) df->draft(next, pos, block.data(), temp <= 0.f ? width : 0);
                         else block[0] = next;
                         gm.step_batch(block.data(), width, pos,
                                       temp > 0.f ? v_logits.data() : nullptr,
                                       temp > 0.f ? nullptr : v_argmax.data(),
                                       tl.data(), (int)tl.size(), df->capture_buf(),
-                                      compact ? v_ids.data() : nullptr);
+                                      compact ? v_ids.data() : nullptr, width > 1 ? df->tree() : scoria::glimmer::VerifyTree{});
                         int k = 0;
                         int bonus = -1;
                         if (temp <= 0.f) {
-                            while (k < width - 1 && v_argmax[k] == block[k + 1]) ++k;
-                            bonus = v_argmax[k];
+                            k = df->accept(pos, width, block.data(), v_argmax.data(), bonus) - 1;
                         } else {
                             // Sample sequentially from target logits at each position; accept while sampled == drafted
                             while (k < width - 1) {
@@ -948,11 +996,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* pack = nullptr;
-    std::string glimmer_draft;
     scoria::ModelOptions opt;
     opt.max_ctx = 65536;
     opt.lock_ple = true;
-    int kmax = 0, smax = 0;
+    int kmax = 0;
     PrefixCache cache;
     bool ctx_set = false, kv_set = false, cache_g_set = false;
     int kv_stream_arg = -1;
@@ -973,8 +1020,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--kv-cache-g")) { opt.kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
         else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
         else if (!strcmp(argv[i], "--mtp")) kmax = atoi(need_arg(i, "--mtp"));
-        else if (!strcmp(argv[i], "--suffix")) smax = atoi(need_arg(i, "--suffix"));
-        else if (!strcmp(argv[i], "--dflash")) glimmer_draft = need_arg(i, "--dflash");
+        else if (!strcmp(argv[i], "--dflash")) opt.dflash_dir = need_arg(i, "--dflash");
         else if (!strcmp(argv[i], "--draft-vocab")) opt.draft_vocab = need_arg(i, "--draft-vocab");
         else if (!strcmp(argv[i], "--cache-mb")) cache.budget_bytes = (size_t)std::max(0, atoi(need_arg(i, "--cache-mb"))) << 20;
         else if (!strcmp(argv[i], "--cache-ttl")) cache.ttl_sec = std::max(0, atoi(need_arg(i, "--cache-ttl")));
@@ -1000,20 +1046,24 @@ int main(int argc, char** argv) {
         return scoria::serve_nano(pack, ctx_set ? opt.max_ctx : 2048, poll_cancel);
     }
     if (scoria::peek_arch(pack) == "muse-glimmer") {
-        return serve_glimmer(pack, opt.max_ctx, glimmer_draft);
+        return serve_glimmer(pack, opt.max_ctx, opt.kv_bits, opt.dflash_dir);
     }
     if (!profile.empty() && !scoria::apply_profile(profile, opt, ctx_set, kv_set, cache_g_set)) {
         fprintf(stderr, "unknown --profile '%s' (expected: iq5 | q5-stream | q5k-max | desktop | ram32)\n", profile.c_str());
         return 2;
     }
     if (kv_stream_arg >= 0) opt.kv_stream = kv_stream_arg;
-    opt.mtp = kmax > 0;
-    if (kmax <= 0) smax = 0;
-    smax = std::max(0, std::min(smax, (int)scoria::Model::MMAX - 1));
-    opt.spec_max = kmax > 0 ? std::max(kmax, smax) + 1 : 0;
+    if (!opt.dflash_dir.empty()) {
+        if (kmax <= 0) kmax = 7;
+        opt.mtp = false;   // DFlash2 on 5060M replaces XTX MTP (reclaims ~737 MiB XTX VRAM)
+        opt.spec_max = std::min(kmax, 7) + 1;
+    } else {
+        opt.mtp = kmax > 0;
+        opt.spec_max = kmax > 0 ? kmax + 1 : 0;
+    }
     scoria::Model m(pack, opt);
     if (!cache_dir.empty()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
-    scoria::Generator gen(m, kmax, smax);
+    scoria::Generator gen(m, kmax);
     m.warmup();
     m.prefill_max();   // allocate the prefill buffers now, not on the first request
     fprintf(stderr, "scoria-serve: loaded, ctx %d, K/V %s, prefix cache %zu MiB (%s, ttl %d s)\n",
@@ -1268,15 +1318,15 @@ int main(int argc, char** argv) {
             }, st);
             const bool stopped = st.n_gen > 0 && std::find(stop.begin(), stop.end(), last_tok) != stop.end();
             const char* reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
+            if (getenv("SCORIA_DF_STATS"))
+                fprintf(stderr, "df_stats: rounds=%d verify=%.1fms commit=%.1fms draft=%.1fms (%.2fms/rd)\n",
+                        st.rounds, st.t_verify, st.t_commit, st.t_chain, st.rounds ? st.t_chain / st.rounds : 0.0);
             printf("D %s %d %.1f %d %d %d\n", reason, st.n_gen, st.decode_ms, st.rounds, st.drafted, st.accepted);
             fflush(stdout);
             if (save_prompt && m.snapshot_pos(0) == n_prompt) cache.put(m.save_host(0));
             if (getenv("SCORIA_VERBOSE"))
                 fprintf(stderr, "spec: verify %.1f commit %.1f catch-up %.1f chain %.1f ms over %d rounds\n", st.t_verify,
                         st.t_commit, st.t_catch, st.t_chain, st.rounds);
-            if (getenv("SCORIA_VERBOSE") && st.s_rounds)
-                fprintf(stderr, "  suffix: %d of %d rounds, %d / %d drafts accepted\n", st.s_rounds, st.rounds,
-                        st.s_accepted, st.s_drafted);
             if (getenv("SCORIA_VERBOSE"))
                 for (int M = 2; M <= 8; ++M)
                     if (st.vn[M]) fprintf(stderr, "  verify M=%d: %d x %.2f ms\n", M, st.vn[M], st.vms[M] / st.vn[M]);

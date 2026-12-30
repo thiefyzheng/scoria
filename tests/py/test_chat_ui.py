@@ -41,8 +41,12 @@ def test_page_structure():
     assert p.count("<script>") == 1 and p.count("</script>") == 1
     for id_ in ("log", "in", "send", "effort", "temp", "max", "clear", "f"):
         assert f'id="{id_}"' in p
+    precision = p.split('id="precision">')[1].split('</select>')[0]
+    assert set(re.findall(r'<option value="(\w+)"', precision)) == {"0", "8", "16"}
+    assert "/v1/scoria/loader" in p
     # effort values the server understands
-    assert set(re.findall(r'<option value="(\w+)"', p)) == {"none", "low", "medium", "xhigh"}
+    effort = p.split('id="effort">')[1].split('</select>')[0]
+    assert set(re.findall(r'<option value="(\w+)"', effort)) == {"none", "low", "medium", "xhigh"}
     assert "/v1/chat/completions" in p and "stream:true" in p
 
 

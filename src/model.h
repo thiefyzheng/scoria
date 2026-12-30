@@ -17,6 +17,7 @@
 namespace scoria {
 
 class CudaStage;
+class DFlash5060M;
 
 struct ModelOptions {
     int max_ctx = 8192;
@@ -26,7 +27,8 @@ struct ModelOptions {
     int kv_cache_g = 0;        // GPU hot-group cache per QSA layer (power of 2 >= 512; 0 = default 8192). env SCORIA_KV_CACHE_G overrides
     bool mtp = false;          // load the MTP layer and a draft head (speculative decoding)
     int spec_max = 0;          // largest verify window (1 + drafts) that keeps per-token states, <= MMAX
-    std::string draft_vocab;   // MTP draft vocabulary file (Basalt format); empty = whole head
+    std::string draft_vocab;   // MTP / DFlash2 draft vocabulary file (Basalt format); empty = whole head
+    std::string dflash_dir;    // optional DFlash2 safetensors directory (runs on RTX 5060M when SCORIA_CUDA=1)
     bool lock_ple = false;     // after upload: page out the gpu-resident parts of the mmap and mlock the PLE table
                                // (decode looks up 16 random table rows per token; a page fault there costs ms)
 };
@@ -164,8 +166,10 @@ public:
     // after mtp_draft(..., want_topk = true): the draft head's top 64 (values desc, vocabulary ids) for the last pair
     void mtp_topk(const float** vals, const int** ids) const { *vals = mtk_hv_; *ids = mtk_id_.data(); }
     bool has_mtp() const { return mtp_ != nullptr; }
-    int n_taps() const { return (int)tap_layers_.size(); }
-    void read_taps(float* host) const;   // n_taps() x 2048 floats from the last step()
+    bool has_dflash() const { return dflash_ != nullptr; }
+    void dflash_reset();
+    void dflash_feed_prefill();
+    void dflash_draft(int n_ctx, int ctx_pos0, int anchor_tok, int anchor_pos, int* out_tok, float* out_prob);
     void warmup();   // capture the batch / verify / MTP graphs now (leaves the model reset)
     int draft_vocab_size() const { return (int)dvocab_.size(); }
 
@@ -194,7 +198,7 @@ private:
     void enqueue_mtp(int M, bool topk, bool staged = true);
     void hc_mix_b(Batch& B, int M, int n_mix, int& mix_i, bool& pending, const int8_t* dc, const __half* ds,
                   const Mat& up, const float* g);
-    void layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi);
+    void layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix_i, bool& pending, bool keep, int gi, int tap_idx = -1);
     void run_graph(std::map<int, hipGraphExec_t>& cache, int key, const std::function<void()>& fn);
     void load_mtp();
     void gemv_m(const Mat& m, const float* x, int xs, float* y, int ys, int M);
@@ -295,29 +299,18 @@ private:
     void bor_restore();   // copy the MTP experts back (stream-ordered) if a prefill overwrote them
     int moe_t128_ = 2048;   // prefill calls of at least this many tokens use the BM=128 MoE kernels (SCORIA_PF_T128)
     std::unique_ptr<CudaStage> cuda_;
+    std::unique_ptr<DFlash5060M> dflash_;
+    uint16_t* df_taps_dev_ = nullptr;   // [MMAX * 5 * 2048] fp16 on XTX
+    uint16_t* df_taps_pin_ = nullptr;   // [MMAX * 5 * 2048] fp16 pinned host (async D2H after layer 35)
+    uint16_t* df_pf_dev_ = nullptr;     // [PMAX * 2048] fp16 scratch for prefill tap capture
+    std::vector<uint16_t> df_pf_taps_;  // rolling last <= 2048 prompt tap rows [n * 5 * 2048] fp16
+    int df_pf_pos0_ = 0, df_pf_count_ = 0;
+    int df_tap_map_[64] = {};           // layer -> tap_idx (0..4) or -1
     int cuda_max_ctx_ = 32768;
     bool cuda_pipe_active_ = false;
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
     std::vector<float*> rslot_, cslot_, pslot_;
-    // replay rollback (default; SCORIA_GDN_REPLAY=0: per-token state slots): verify saves each GDN layer's raw inputs
-    // (gsave_, spec_m_ x gdn::SAVE floats) and commit re-runs the kept tokens on the live state (conv window via gconv_)
-    bool replay_ = true;
-    // M-token IQ5 expert gate/up through moe2::gateup_v (bit-identical to gateup_m, ~1.5x faster at M = 8); SCORIA_GUV=0 off
-    int* ids_dev_ = nullptr;   // SCORIA_IDS_DUMP: each layer's expert ids of the last batched step (read_ids)
-  public:
-    void read_ids(int* host) const;
-  private:
-    // SCORIA_GUV_MODE (tuning): 0 P4, 1 P2, 2 P2 all rows in flight, 3 P4 all, 4 P1; -1 = measured best per M
-    // (in-engine step times, pack G, edit prompt: gateup_m up to M = 4, then mode 2 at M = 5-6, mode 0 at M = 7-8)
-    int guv_mode_ = -1;
-    int guv_ = 5;   // gateup_v from this M up (0 = never)
-    // SCORIA_TAPS=19,23,27,31,35: single-token decode copies those layers' attention input (the hyper-connection
-    // readout, 2048 floats) into taps_dev_ each step; read_taps() returns them (for drafter studies)
-    std::vector<int> tap_layers_;
-    float* taps_dev_ = nullptr;
-    int replay_check_ = 0;
-    std::vector<float*> gsave_, gconv_;
     std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)
     // lm_head (i8g64 or q6g32)
     bool head_q6_ = false;

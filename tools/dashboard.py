@@ -395,7 +395,7 @@ def cache_stats(srv=None):
 
 
 _srv_lock = threading.Lock()
-_srv_cache = {"t": 0.0, "data": None}
+_srv_cache = {"t": 0.0, "model_t": 0.0, "started": None, "data": None}
 
 
 def _post_json(url, timeout=60):
@@ -427,13 +427,20 @@ def server_info(force=False):
         except Exception:
             pass
         if online:
-            if _srv_cache["data"] and _srv_cache["data"].get("model"):
-                model = _srv_cache["data"]["model"]
-            else:
+            prev = _srv_cache["data"]
+            prev_model = prev.get("model") if prev else None
+            need_model = (not prev_model
+                          or started != _srv_cache.get("started")
+                          or now - _srv_cache.get("model_t", 0.0) >= 10.0)
+            if need_model:
                 try:
                     model = (_get_json(BE + "/v1/models", timeout=2).get("data") or [{}])[0].get("id")
+                    _srv_cache["model_t"] = now
+                    _srv_cache["started"] = started
                 except Exception:
-                    pass
+                    model = prev_model
+            else:
+                model = prev_model
         data = {"online": online, "loaded": loaded, "phase": phase, "phase_s": phase_s,
                 "phase_detail": phase_detail, "backend": BE, "model": model,
                 "ctx": ctx, "last_load_s": last_load_s, "idle_s": idle_s, "idle_unload_s": idle_unload_s,
@@ -574,11 +581,10 @@ PAGE = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 html{background:var(--bg);color:var(--txt)}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
-.wrap{max-width:1180px;margin:0 auto;padding:20px 20px 56px}
-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--bd);margin-bottom:18px}
-h1{font:700 18px/1 var(--mono);letter-spacing:.02em;margin:0;color:#f3f6fa;display:inline-flex;align-items:center;gap:8px}
-h1 img{display:block}
-h1 .dot{color:var(--red)}
+.wrap{max-width:1180px;margin:0 auto;padding:18px 20px 56px}
+header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap;min-height:54px}
+.brand{display:inline-flex;align-items:center;gap:8px;font:700 17px/1 var(--mono);letter-spacing:.02em;color:#f3f6fa}
+.brand img{display:block}
 .nav{display:inline-flex;gap:0;font:12.5px/1 var(--mono)}
 .nav a{color:var(--muted);text-decoration:none;padding:5px 10px;border:1px solid var(--bd);background:var(--bg)}
 .nav a+a{border-left:none}
@@ -646,9 +652,9 @@ tbody tr:last-child td{border-bottom:none}
 .tag.tool_calls{color:var(--blue);border-color:#234063}
 .tag.error{color:var(--bad);border-color:#632420}
 .foot{color:var(--muted);font:11.5px/1.4 var(--mono);margin-top:22px;padding-top:12px;border-top:1px solid var(--bd);text-align:center}
-</style></head><body><div class="wrap">
+</style></head><body>
 <header>
-  <h1><img src="/favicon.svg" alt="" width="20" height="20">scoria <span class="dot">·</span> stats</h1>
+  <span class="brand"><img src="/favicon.svg" alt="" width="20" height="20"><b>scoria</b></span>
   <nav class="nav" aria-label="Views"><a href="/">Chat</a><a href="/dashboard" class="on">Dashboard</a></nav>
   <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
   <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
@@ -668,6 +674,7 @@ tbody tr:last-child td{border-bottom:none}
     <button id="btn-pause" type="button" class="btn sm" onclick="togglePause()" aria-pressed="false">Pause</button>
   </div>
 </header>
+<div class="wrap">
 <div id="banner" class="banner" role="alert" style="display:none"><span id="banner-msg"></span><button type="button" class="banner-x" onclick="hideBanner()" aria-label="Dismiss">&times;</button></div>
 
 <div class="grid kpis" id="kpis"></div>
@@ -794,7 +801,7 @@ function phaseMeta(sv){
   const p=sv.phase||(sv.loaded?'idle':'unloaded'),dt=sv.phase_detail||{},el=sv.phase_s!=null?f1(sv.phase_s)+'s':'';
   if(p==='prefilling')return {label:'prefilling',color:BLUE,detail:(dt.prompt?fmt(dt.prompt)+' tok · ':'')+el};
   if(p==='decoding')return {label:'decoding',color:AMBER,detail:(dt.gen!=null?fmt(dt.gen)+' tok · ':'')+el};
-  if(p==='vision')return {label:'vision',color:PURPLE,detail:(dt.images?dt.images+' img · ':'')+el};
+  if(p==='vision')return {label:'vision',color:PURPLE,detail:(dt.images?(dt.done!=null?dt.done+'/'+dt.images:dt.images)+' img · ':'')+el};
   if(p==='loading')return {label:'loading',color:BLUE,detail:el};
   if(p==='unloaded')return {label:'unloaded (VRAM free)',color:'var(--warn)',detail:''};
   return {label:'idle',color:GREEN,detail:''};
@@ -829,7 +836,7 @@ function render(d){
     kpi(fmt(a.total_gen),'tokens generated','<div class="s">'+fmt(a.total_prompt)+' prompt tokens</div>')+
     kpi(f1(a.tok_s.avg)+' <small>tok/s</small>','avg decode speed','<div class="s">best '+f1(a.tok_s.best)+' · med '+f1(a.tok_s.med)+' · p90 '+f1(a.tok_s.p90)+'</div>')+
     kpi(f0(pfVal)+' <small>tok/s</small>',pfLbl,'<div class="s">'+pfSub+'</div>')+
-    kpi(pctv(a.accept_rate),'MTP accept rate','<div class="s">'+fmt(a.total_accepted)+' of '+fmt(a.total_drafted)+' drafted</div>')+
+    kpi(pctv(a.accept_rate),'spec accept rate','<div class="s">'+fmt(a.total_accepted)+' of '+fmt(a.total_drafted)+' drafted</div>')+
     kpi(pctv(a.cache_reuse),'prefix reuse','<div class="s">prefix hit rate '+pctv(p.hit_rate)+' (last '+fmt(p.recent_n)+': '+pctv(p.recent_hit_rate)+')</div>');
   renderGpu(d.gpu);renderCache(d.cache,d.prefix);renderSsd(d.ssd);renderServer(sv);
   renderSpeed(d.timeline);renderHist(d.hist);renderPhase(a.phases);renderMtp(a);renderTable(d.recent);
@@ -862,6 +869,14 @@ function renderCache(c,p){
   const hr=p&&p.requests?row('Hit rate (log)',pctv(p.hit_rate)+' · '+fmt(p.hits)+' / '+fmt(p.requests)+' req')+
     (p.saved_prefill_s!=null?row('Prefill avoided','~'+f1(p.saved_prefill_s)+' s'):''):'';
   if(!c||!c.available){el.innerHTML='<h2>Prefix cache</h2><div class="sub">'+esc((c&&c.error)||'server offline')+'</div>'+(hr?'<div style="height:6px"></div>'+hr:'');return}
+  if(!(c.budget_mb>0)){
+    el.innerHTML='<h2>Prefix cache</h2>'+
+      (c.note?'<div class="sub" style="margin-bottom:6px">'+esc(c.note)+'</div>':'')+
+      row('Mode','Live GPU prefix rewind')+
+      (hr?'<div style="height:6px"></div>'+hr:'')+
+      (p&&p.requests?row('Tokens reused (log)',fmt(p.reused_tokens)):'');
+    return;
+  }
   const u=c.util_pct!=null?c.util_pct:0;
   el.innerHTML='<h2>Prefix cache</h2>'+
     (c.note?'<div class="sub" style="margin-bottom:6px">'+esc(c.note)+'</div>':'')+
@@ -893,8 +908,9 @@ function renderServer(s){
   const state='<span style="color:'+pm.color+';font-weight:600">'+(s.online&&s.loaded?'● ':'○ ')+esc(pm.label)+(pm.detail?' ('+esc(pm.detail)+')':'')+'</span>';
   let idleRow='';
   if(s.online){
-    if(s.idle_s!=null&&s.idle_unload_s>0)idleRow=row('Idle / auto-unload',fmtDur(s.idle_s)+' / '+fmtDur(s.idle_unload_s));
-    else if(s.idle_s!=null)idleRow=row('Idle',fmtDur(s.idle_s));
+    const busy=ACTIVE_PHASES.has(s.phase)||s.phase==='loading';
+    if(!busy&&s.idle_s!=null&&s.idle_unload_s>0)idleRow=row('Idle / auto-unload',fmtDur(s.idle_s)+' / '+fmtDur(s.idle_unload_s));
+    else if(!busy&&s.idle_s!=null)idleRow=row('Idle',fmtDur(s.idle_s));
     else if(s.idle_unload_s>0)idleRow=row('Auto-unload',fmtDur(s.idle_unload_s));
   }
   let btnHtml='';

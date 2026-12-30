@@ -1,9 +1,9 @@
 
   ███████╗ ██████╗ ██████╗ ██████╗ ██╗ █████╗
   ██╔════╝██╔════╝██╔═══██╗██╔══██╗██║██╔══██╗
-  ███████╗██║     ██║   ██║██████╔╝██║███████║   Qwen4-35B-A3B // gfx1100 // RDNA 3
-  ╚════██║██║     ██║   ██║██╔══██╗██║██╔══██║   From-Scratch C++/HIP Inference Engine
-  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.2.2 :: Single AMD Radeon RX 7900 XTX (24 GiB)
+  ███████╗██║     ██║   ██║██████╔╝██║███████║   Qwen4-35B-A3B & Muse Glimmer 1.5 30B // gfx1100 // RDNA 3
+  ╚════██║██║     ██║   ██║██╔══██╗██║██╔══██║   GGUF-First C++/HIP Inference Engine
+  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.3.2 :: Single AMD Radeon RX 7900 XTX (24 GiB)
   ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝
 
   ==========================================================================================================
@@ -41,20 +41,26 @@
     Compute      : 96 CUs (6144 SPs) // wave32 // v_wmma_f32_16x16x16_f16
     Memory       : 24 GiB GDDR6 @ 960 GB/s // 96 MiB Infinity Cache (MALL)
     Host RAM     : 48-64 GiB recommended (32 GiB supported via --profile ram32)
+    PCIe / eGPU  : 100% VRAM-resident (zero PCIe bottleneck even on OCuLink / PCIe 4.0 x4)
+    Formats      : Direct GGUF streaming (zero conversion) + optional .scoria packs (IQ5)
     CUDA Needed  : NONE (pure ROCm/HIP; optional 2nd NVIDIA GPU offload opt-in)
 
-  [ MEASURED NUMBERS (SINGLE RX 7900 XTX) ]
-    Plain Decode : ~174 tok/s  (lm_head q6g32: 967 GB/s, 427 us)
-    MTP Decode   : 190 - 290 tok/s  (224.6 tok/s avg in multi-turn Pi SWE)
-    Prefill      : 5,760 tok/s @ 8K // 5,542 tok/s @ 32K  (--profile iq5, 262K ctx, 8K-token batches)
-    Long Prefill : 5,221 / 4,597 / 3,782 tok/s @ 61K / 131K / 250K // with MTP 3: 3,126 tok/s @ 250K
-    1M Context   : 74.8 tok/s in 22.3 GiB VRAM (Host-RAM QSA KV, bit-exact)
+  [ MEASURED NUMBERS (SINGLE RX 7900 XTX, PCIe 4.0 x4) ]
+    Qwen4 GGUF   : 157-167 tok/s plain // 256 tok/s MTP 3 (UD-Q4_K_M) // 5,933 tok/s 8K prefill
+    Qwen4 iq5    : ~163 tok/s stock (~174 OC) // ~209 tok/s MTP 3 (24-prompt bench)
+    Qwen4 Long   : 5,221 / 4,597 / 3,782 tok/s @ 61K / 131K / 250K // 1M ctx: 74.8 tok/s (22.3 GiB)
+    Glimmer 1.5  : 1,415 / 1,302 pp @ 512/8K // 121.4 / 114.9 / 97.1 tg @ 512/8K/32K (DFlash-2)
+    Glimmer 1M   : 147.1 tok/s mixed suite // 1M ctx in 24 GiB (INT8 global KV, ~23.25 GiB VRAM)
 
   [ QUICK START ]
     $ git clone https://github.com/thiefyzheng/scoria.git && cd scoria
-    $ cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
-    $ python3 tools/serve.py --setup
-    $ python3 tools/serve.py --update      # pull + rebuild later; the server tells you when one is out
+    $ ln -sf "$PWD/bin/scoria" ~/.local/bin/scoria && scoria build
+    $ scoria serve /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --profile iq5
+    $ scoria serve /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash.gguf --ctx 1048576 --kv 8
+    $ scoria dashboard --port 8095 --backend http://127.0.0.1:8090
+    $ scoria status                        # check live server health / phase
+    $ scoria setup                         # or download optional tuned .scoria packs
+    $ scoria update                        # pull + rebuild later; the server tells you when one is out
 
   [ WEIGHTS & LINKS ]
     Code         : https://github.com/thiefyzheng/scoria
