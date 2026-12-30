@@ -44,3 +44,19 @@ def test_all_pairs_checked(monkeypatch, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["speedup_cand_over_base"]["decode_tps"] == 4
     assert [pair["exact"] for pair in report["parity"]] == [False, True]
+
+
+def test_tree_worker_metrics():
+    from io import StringIO
+    from types import SimpleNamespace
+    from glimmer_engines import scoria
+    from glimmer_tree import prompts, summarize
+
+    cases = list(prompts())
+    assert len(set(name for name, _ in cases)) == 16
+    assert cases == list(prompts())
+    proc = SimpleNamespace(stdin=StringIO(), stdout=StringIO(
+        "R 0 2 10.0\nT 7 11 12 13\nD length 4 25.0 2 4 1\n"
+        "R 0 2 10.0\nT 9 10 11 12\nD length 4 55.0 3 6 0\n"))
+    rows = [scoria(proc, [1, 2], 4) for _ in range(2)]
+    assert summarize(rows) == {"rounds": 5, "tokens_per_round": 1.2, "decode_tps": 100.0}

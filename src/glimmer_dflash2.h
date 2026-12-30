@@ -29,9 +29,13 @@ public:
     // Inject `n_tok` captured target hidden states (at `capture_buf()`) into DFlash-2 KV cache at [pos0 .. pos0+n_tok).
     void inject(int n_tok, int pos0);
 
-    // Draft `block_size - 1` tokens starting after `anchor_tok` at position `ctx_len` (where `anchor_tok` is at `ctx_len`).
-    // Writes `block_size` tokens into `block_out[0..block_size-1]` where `block_out[0] = anchor_tok`.
-    void draft(int anchor_tok, int ctx_len, int* block_out);
+    // block_out must hold block_size() tokens, starting with anchor_tok.
+    // Request tree_width nodes for greedy verification, or zero for a chain.
+    // Pass tree() to step_batch before accepting the target predictions.
+    void draft(int anchor_tok, int ctx_len, int* block_out, int tree_width = 0);
+    glimmer::VerifyTree tree() const;
+    // Keep only the greedy target path, compact KV and capture rows, return its length.
+    int accept(int pos, int width, int* block, const int* predictions, int& bonus);
 
 private:
     struct Impl;

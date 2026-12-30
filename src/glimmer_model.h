@@ -49,7 +49,10 @@ public:
                     float* logits_out = nullptr, int* argmax_out = nullptr,
                     const int* capture_layers = nullptr, int n_capture = 0,
                     float* capture_out = nullptr,
-                    int* top64_ids = nullptr);  // when set, logits_out also has stride 64
+                    int* top64_ids = nullptr,  // when set, logits_out also has stride 64
+                    glimmer::VerifyTree tree = {});
+
+    void commit_path(int pos, unsigned mask, float* capture, int n_capture);
 
     // Multi-slot batched decode step: advance M concurrent agents (slot_ids[0..M-1] at positions[0..M-1]) in one pass!
     void step_slots(const int* slot_ids, const int* tokens, const int* positions, int M, int* argmax_out);

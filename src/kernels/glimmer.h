@@ -534,19 +534,32 @@ __global__ void __launch_bounds__(256) gemm_mat_pf(
     }
 }
 
-// Zero-Bs-LDS Register-Direct Q4_K Small-M WMMA GEMM (M <= 16, DFlash-2 & N-agent batching):
-// BM=16, BN=32, BK=256 (2 waves = 64 threads -> 208+ blocks on H=6656, saturating all 96 CUs!)
-static __global__ void __launch_bounds__(64) gemm_q4k_m16(
-    Mat m, const float* __restrict__ X, int xs, float* __restrict__ Y, int ys, int M) {
-    constexpr int BM = 16, BN = 32, BK = 256, PAD = 8;
-    __shared__ alignas(16) _Float16 As[BM][BK + PAD]; // 8.4 KB LDS -> up to 7 blocks/CU!
+// Store each 16-column input tile across all rows for register WMMA loads.
+// M may be smaller than 16 at the end of a speculative window.
+static __global__ void pack_m16(const float* X, int xs, _Float16* packed, int M, int K) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = i / (K / 8);
+    const int j = i % (K / 8);
+    const auto* x = reinterpret_cast<const float4*>(X + (size_t)min(r, M - 1) * xs + j * 8);
+    const float4 a = x[0], b = x[1];
+    const f16x8 v = __builtin_convertvector((f32x8){a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w}, f16x8);
+    st_f16x8(packed + ((j / 2) * 16 + r) * 16 + (j % 2) * 8, v);
+}
 
-    const int n0 = blockIdx.x * BN;
+// Each wave owns every eighth superblock of the same 16 output columns.
+// The unpacked fallback shares input rows in LDS across two output tiles.
+template<bool Split = false>
+static __global__ void __launch_bounds__(Split ? 256 : 64) gemm_q4k_m16(
+    Mat m, const float* __restrict__ X, int xs, float* __restrict__ Y, int ys, int M,
+    const _Float16* __restrict__ packed = nullptr) {
+    constexpr int Waves = Split ? 8 : 1;
+    __shared__ alignas(16) _Float16 As[Split ? 1 : 16][264];
+    const int n0 = blockIdx.x * (Split ? 16 : 32);
     const int tid = threadIdx.x;
-    const int wave = tid >> 5;       // 0 or 1
+    const int wave = tid >> 5;
     const int lane = tid & 31;
     const int lr = lane & 15;
-    const int gn = n0 + wave * 16 + lr;
+    const int gn = n0 + (Split ? 0 : wave * 16) + lr;
     const bool n_ok = gn < m.N;
 
     // WMMA needs both 16-lane halves active even on a partial N tile.
@@ -564,29 +577,39 @@ static __global__ void __launch_bounds__(64) gemm_q4k_m16(
     const f16x2 off = {(_Float16)1024.f, (_Float16)1024.f};
     f32x8 c0 = {};
 
-    for (int sb = 0; sb < n_sb; ++sb) {
-        const int k0 = sb << 8;
-        if (a_ok) {
-            const float4* xp = reinterpret_cast<const float4*>(X + (size_t)a_row * xs + k0 + a_col);
+    for (int sb = Split ? wave : 0; sb < n_sb; sb += Waves) {
+        if constexpr (!Split) {
+            const int k0 = sb << 8;
+            if (a_ok) {
+                const float4* xp = reinterpret_cast<const float4*>(X + (size_t)a_row * xs + k0 + a_col);
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
-                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
-                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
-                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
-                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
-                uint4 pk;
-                __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
-                __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
-                *reinterpret_cast<uint4*>(&As[a_row][a_col + q * 8]) = pk;
+                for (int q = 0; q < 8; ++q) {
+                    const float4 v0 = xp[2 * q], v1 = xp[2 * q + 1];
+                    const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
+                    const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
+                    const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
+                    const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
+                    uint4 pk;
+                    __builtin_memcpy(&pk.x, &h0, 4); __builtin_memcpy(&pk.y, &h1, 4);
+                    __builtin_memcpy(&pk.z, &h2, 4); __builtin_memcpy(&pk.w, &h3, 4);
+                    *reinterpret_cast<uint4*>(&As[a_row][a_col + q * 8]) = pk;
+                }
+            } else {
+                const f16x8 z = {};
+#pragma unroll
+                for (int q = 0; q < 8; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
             }
-        } else {
-            const f16x8 z = {};
-#pragma unroll
-            for (int q = 0; q < 8; ++q) st_f16x8(&As[a_row][a_col + q * 8], z);
-        }
-        __syncthreads();
+            __syncthreads();
 
+        }
+        auto activation = [&](int col) {
+            if constexpr (Split) {
+                const int tile = sb * 16 + col / 16;
+                return ld_f16x16(packed + (tile * 16 + lr) * 16);
+            } else {
+                return ld_f16x16(&As[lr][col]);
+            }
+        };
         {
             const uint4 hd = *reinterpret_cast<const uint4*>(m.hd + h_row + (size_t)sb * 16);
             __half dh, dm;
@@ -628,17 +651,25 @@ static __global__ void __launch_bounds__(64) gemm_q4k_m16(
                 };
 
                 const f16x16 b_lo = deq16(cv.x, cv.y);
-                const f16x16 a_lo = ld_f16x16(&As[lr][jg * 32]);
+                const f16x16 a_lo = activation(jg * 32);
                 c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, c0);
 
                 const f16x16 b_hi = deq16(cv.z, cv.w);
-                const f16x16 a_hi = ld_f16x16(&As[lr][jg * 32 + 16]);
+                const f16x16 a_hi = activation(jg * 32 + 16);
                 c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, c0);
             }
         }
-        __syncthreads();
+        if constexpr (!Split) __syncthreads();
     }
 
+    if constexpr (Split) {
+        __shared__ f32x8 partial[Waves][32];
+        partial[wave][lane] = c0;
+        __syncthreads();
+        if (wave != 0) return;
+#pragma unroll
+        for (int w = 1; w < Waves; ++w) c0 += partial[w][lane];
+    }
     if (n_ok) {
         const int lh = lane >> 4;
 #pragma unroll
@@ -841,10 +872,18 @@ inline void launch_gemv(const Mat& m, const h2_t* xh, const float* xs, float* y,
     }
 }
 
+// Optional packed scratch holds max(M, 16) * m.K half values.
 inline void launch_gemm(const Mat& m, const float* X, int xs, float* Y, int ys, int M, hipStream_t st, _Float16* packed = nullptr) {
     if (M <= 16) {
         if (m.fmt == MF_Q4K) {
-            gemm_q4k_m16<<<(m.N + 31) / 32, 64, 0, st>>>(m, X, xs, Y, ys, M);
+            // Narrow projections need more waves. Wide gate/up already
+            // saturates the device and avoids the extra reduction.
+            if (packed && m.K >= 4096 && m.N >= 4096 && m.N <= 16384) {
+                pack_m16<<<m.K / 128, 256, 0, st>>>(X, xs, packed, M, m.K);
+                gemm_q4k_m16<true><<<(m.N + 15) / 16, 256, 0, st>>>(m, X, xs, Y, ys, M, packed);
+            } else {
+                gemm_q4k_m16<false><<<(m.N + 31) / 32, 64, 0, st>>>(m, X, xs, Y, ys, M);
+            }
             return;
         }
         if (m.fmt == MF_I8G64) {
@@ -963,13 +1002,65 @@ static __global__ void __launch_bounds__(256) logit_scale_softcap(
 // 5. QK-Norm + NORM RoPE (adjacent pairs 2i, 2i+1) + KV Cache Write
 //    qkvg layout per token: [Q (n_head*HD) | K (n_kv*HD) | V (n_kv*HD) | gate (n_head*HD)]
 // ============================================================================
+// A node occupies a physical row, but its logical position counts only
+// ancestors. Each mask includes the node itself. Zero denotes a linear batch.
+struct VerifyTree {
+    uint16_t path[16];
+
+    __device__ int depth(int row) const {
+        return path[0] ? __popc(path[row]) - 1 : row;
+    }
+    // Pack the branch into the same logical tile positions as a linear
+    // verification. Masking siblings in place would change reduction order.
+    __device__ int physical(int row, int key, int pos0) const {
+        if (!path[0] || key < pos0) return key;
+        unsigned bits = path[row];
+        for (int i = pos0; i < key; ++i) bits &= bits - 1;
+        return pos0 + __ffs(bits) - 1;
+    }
+};
+
+struct GraphStep {
+    int pos;
+    VerifyTree tree;
+};
+
+// One thread owns a column for the entire gather. Moving increasing source
+// rows to earlier destinations in order makes in-place compaction safe.
+template<class T>
+static __global__ void compact_path(T* a, T* b, int stride, int capacity, int pos, unsigned mask,
+                                    __half* ks = nullptr, __half* vs = nullptr) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= stride) return;
+    int dst = 0;
+    for (int src = 0; mask; ++src, mask >>= 1) {
+        if (!(mask & 1)) continue;
+        if (src != dst) {
+            const size_t from = (pos + src) % capacity;
+            const size_t to = (pos + dst) % capacity;
+            a[to * stride + d] = a[from * stride + d];
+            if (b) b[to * stride + d] = b[from * stride + d];
+            if (ks && d < stride / 32) {
+                ks[to * (stride / 32) + d] = ks[from * (stride / 32) + d];
+                vs[to * (stride / 32) + d] = vs[from * (stride / 32) + d];
+            }
+        }
+        ++dst;
+    }
+}
+
 static __global__ void __launch_bounds__(128) qk_norm_rope_kv(
     const float* __restrict__ qkvg, int qkvg_stride,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     float* __restrict__ q_out,
     __half* __restrict__ k_cache, __half* __restrict__ v_cache,
     int n_head, int n_kv, int hd, int pos0, int swa, int capacity, bool is_swa,
-    float rope_theta, float rms_eps) {
+    float rope_theta, float rms_eps, VerifyTree tree = {},
+    const GraphStep* step = nullptr) {
+    if (step) {
+        pos0 = step->pos;
+        tree = step->tree;
+    }
     // blockIdx.x = token t in [0..M-1], blockIdx.y = head index in [0 .. n_head + n_kv - 1]
     // threadIdx.x in [0..hd-1] (hd = 128)
     const int t = blockIdx.x;
@@ -1009,7 +1100,7 @@ static __global__ void __launch_bounds__(128) qk_norm_rope_kv(
         const float partner = __shfl_xor(xn, 1, 32);
         const int pair = d >> 1;
         const float freq = powf(rope_theta, -2.f * (float)pair / (float)hd);
-        const float ang = (float)pos * freq;
+        const float ang = (float)(pos0 + tree.depth(t)) * freq;
         float s, c;
         sincosf(ang, &s, &c);
         xr = ((d & 1) == 0) ? (xn * c - partner * s) : (partner * s + xn * c);
@@ -1173,13 +1264,32 @@ static __global__ void __launch_bounds__(128) gqa_attn_gated(
 //     BQT consecutive query tokens x 16 GQA heads share every K/V tile load.
 //     OnePass=false uses 2-pass 64x64 K/V LDS; OnePass=true uses 1-pass 64x128.
 // ============================================================================
-template <int BQT, bool OnePass = false>
+// Each split owns a contiguous set of KV tiles. Keep the final causal mask
+// and start SWA addressing at the first key owned by this block.
+template<int Tile>
+static __device__ __forceinline__ void split_kv_tiles(int& lo, int& hi) {
+    const int tiles = (hi - lo + Tile - 1) / Tile;
+    hi = min(hi, lo + int(tiles * (blockIdx.z + 1) / gridDim.z) * Tile);
+    lo += int(tiles * blockIdx.z / gridDim.z) * Tile;
+}
+
+template <int BQT, bool OnePass = false, bool Split = false, bool Draft = false>
 static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
     const float* __restrict__ q_rot,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const float* __restrict__ qkvg, int qkvg_stride,
     float* __restrict__ out,
-    int n_head, int n_kv, int hd, int pos0, int swa, int capacity, bool is_swa, float scale, int M) {
+    int n_head, int n_kv, int hd, int pos0, int swa, int capacity, bool is_swa, float scale, int M,
+    float* part_m = nullptr, float* part_l = nullptr, float* part_o = nullptr, VerifyTree tree = {},
+    const __half* k_blk = nullptr, const __half* v_blk = nullptr,
+    const GraphStep* step = nullptr) {
+    if (step) {
+        pos0 = step->pos;
+        tree = step->tree;
+    }
+    // Draft GQA has four heads per KV head. Group four adjacent positions
+    // into the 16 WMMA rows and let each see the entire proposed block.
+    static_assert(!Draft || (OnePass && Split && BQT == 1));
     constexpr int QH = 16;
     constexpr int HD = 128;
     constexpr int BKV = 64;
@@ -1188,7 +1298,7 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
     constexpr float LOG2E = 1.4426950408889634f;
 
     const int kv_h = blockIdx.x;
-    const int t0 = blockIdx.y * BQT;
+    const int t0 = blockIdx.y * (Draft ? 4 : BQT);
     const int tid = threadIdx.x;
     const int wave = tid >> 5;   // 0..3
     const int lane = tid & 31;   // 0..31
@@ -1215,10 +1325,10 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
     {
         const int qr = tid >> 3;        // 0..15 (head within KV group)
         const int qc = (tid & 7) << 4;  // 0, 16, ..., 112
-        const int gh = kv_h * QH + qr;
+        const int gh = Draft ? kv_h * 4 + qr % 4 : kv_h * QH + qr;
 #pragma unroll
         for (int b = 0; b < BQT; ++b) {
-            const int t = t0 + b;
+            const int t = t0 + b + (Draft ? qr / 4 : 0);
             if (t < M) {
                 const float4* qp = reinterpret_cast<const float4*>(q_rot + (size_t)t * q_dim + gh * HD + qc);
 #pragma unroll
@@ -1247,12 +1357,14 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
 #pragma unroll
     for (int b = 0; b < BQT; ++b) {
         const int t = t0 + b;
-        const int q_pos = pos0 + t;
+        const int q_pos = pos0 + (Split && !Draft ? tree.depth(t) : t);
         k_lo[b] = is_swa ? max(0, q_pos - swa + 1) : 0;
-        k_hi[b] = (t < M) ? (q_pos + 1) : 0;
+        k_hi[b] = Draft ? pos0 + M : ((t < M) ? (q_pos + 1) : 0);
     }
-    const int min_lo = k_lo[0];
-    const int max_hi = pos0 + min(t0 + BQT, M);
+    int min_lo = k_lo[0];
+    static_assert(!Split || BQT == 1);
+    int max_hi = Split ? k_hi[0] : pos0 + min(t0 + BQT, M);
+    if constexpr (Split) split_kv_tiles<BKV>(min_lo, max_hi);
     int base_slot = is_swa ? (min_lo % capacity) : min_lo;
 
     f32x8 o[BQT][2];
@@ -1267,7 +1379,12 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
         const int j = j0 + kv_r;
         const bool tok_ok = j < max_hi;
         int slot = base_slot + kv_r;
+        if constexpr (Split && !Draft) {
+            if (tok_ok) slot += tree.physical(t0, j, pos0) - j;
+        }
         if (is_swa && slot >= capacity) slot -= capacity;
+        const bool in_block = Draft && j >= pos0;
+        if (in_block) slot = j - pos0;
         const size_t kv_row_off = (size_t)slot * kv_dim + kv_head_off;
 
         // 1. S = Q * K^T
@@ -1277,7 +1394,7 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
 
         if constexpr (OnePass) {
             if (tok_ok) {
-                const f16x8* kp = reinterpret_cast<const f16x8*>(k_cache + kv_row_off + kv_c);
+                const f16x8* kp = reinterpret_cast<const f16x8*>((in_block ? k_blk : k_cache) + kv_row_off + kv_c);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) st_f16x8(&u.sK[kv_r][kv_c + q * 8], kp[q]);
             } else {
@@ -1334,13 +1451,13 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
         const int c1 = lane + 32;
 #pragma unroll
         for (int b = 0; b < BQT; ++b) {
-            const int lo = k_lo[b];
             const int hi = k_hi[b];
-            const bool v0 = (j0 + c0 >= lo) && (j0 + c0 < hi);
-            const bool v1 = (j0 + c1 >= lo) && (j0 + c1 < hi);
 #pragma unroll
             for (int hp = 0; hp < 4; ++hp) {
                 const int row = b * QH + wave + hp * 4;
+                const int lo = Draft ? max(0, pos0 + t0 + hp - swa + 1) : k_lo[b];
+                const bool v0 = (j0 + c0 >= lo) && (j0 + c0 < hi);
+                const bool v1 = (j0 + c1 >= lo) && (j0 + c1 < hi);
                 const float x0 = v0 ? u.sS[row][c0] : -INFINITY;
                 const float x1 = v1 ? u.sS[row][c1] : -INFINITY;
                 float mt = fmaxf(x0, x1);
@@ -1379,7 +1496,7 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
         // 4. O += P * V
         if constexpr (OnePass) {
             if (tok_ok) {
-                const f16x8* vp = reinterpret_cast<const f16x8*>(v_cache + kv_row_off + kv_c);
+                const f16x8* vp = reinterpret_cast<const f16x8*>((in_block ? v_blk : v_cache) + kv_row_off + kv_c);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) {
                     const f16x8 r = vp[q];
@@ -1449,12 +1566,23 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int h = 2 * i + lh;
-            const int gh = kv_h * QH + h;
+            const int gh = Draft ? kv_h * 4 + h % 4 : kv_h * QH + h;
             const float ls = sL[b * QH + h];
             const float inv_l = (ls > 0.f) ? (1.f / ls) : 0.f;
 #pragma unroll
             for (int d_idx = 0; d_idx < 2; ++d_idx) {
                 const int d = d_idx * 64 + wn + lc;
+                if constexpr (Split) {
+                    const int row = Draft ? t + h / 4 : t;
+                    const int idx = (row * n_head + gh) * gridDim.z + blockIdx.z;
+                    if (d == 0) {
+                        // The decode reducer uses natural exponentials.
+                        part_m[idx] = sMax[b * QH + h] / LOG2E;
+                        part_l[idx] = ls;
+                    }
+                    part_o[(size_t)idx * HD + d] = o[b][d_idx][i];
+                    continue;
+                }
                 const float attn_v = o[b][d_idx][i] * inv_l;
                 const float g = qkvg[g_base + gh * HD + d];
                 out[q_base + gh * HD + d] = attn_v / (1.f + expf(-g));
@@ -1522,7 +1650,7 @@ static __global__ void __launch_bounds__(128) gqa_decode_reduce(
     const float* __restrict__ qkvg, float* __restrict__ out,
     int n_head, int n_kv, int hd, int n_splits) {
     const int h = blockIdx.y * n_head + blockIdx.x;
-    qkvg += blockIdx.y * 2 * (n_head + n_kv) * hd;
+    if (qkvg) qkvg += blockIdx.y * 2 * (n_head + n_kv) * hd;
     const int d = threadIdx.x;
     const int q_dim = n_head * hd;
     float mg = -1e30f;
@@ -1540,6 +1668,10 @@ static __global__ void __launch_bounds__(128) gqa_decode_reduce(
         }
     }
     const float attn_v = (ls > 0.f) ? (od / ls) : 0.f;
+    if (!qkvg) { // DFlash-2 has no target output gate.
+        out[h * hd + d] = attn_v;
+        return;
+    }
     const int gate_off = q_dim + 2 * n_kv * hd + blockIdx.x * hd + d;
     const float g = qkvg[gate_off];
     out[h * hd + d] = attn_v / (1.f + expf(-g));
@@ -1622,7 +1754,11 @@ static __global__ void __launch_bounds__(128) dflash2_qkv_rope(
     const float* __restrict__ qkv, int qkv_stride,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     float* __restrict__ q_out, __half* __restrict__ k_blk, __half* __restrict__ v_blk,
-    int n_head, int n_kv, int hd, int pos0, float rope_theta, float rms_eps) {
+    int n_head, int n_kv, int hd, int pos0, float rope_theta, float rms_eps,
+    const GraphStep* step = nullptr) {
+    if (step) {
+        pos0 = step->pos;
+    }
     const int t = blockIdx.x;
     const int bh = blockIdx.y;
     const int d = threadIdx.x;
@@ -1939,7 +2075,11 @@ static __global__ void __launch_bounds__(128) qk_norm_rope_kv_i8(
     float* __restrict__ q_out,
     int8_t* __restrict__ k_cache8, int8_t* __restrict__ v_cache8,
     __half* __restrict__ k_scale, __half* __restrict__ v_scale,
-    int n_head, int n_kv, int hd, int pos0, float rms_eps) {
+    int n_head, int n_kv, int hd, int pos0, float rms_eps,
+    const GraphStep* step = nullptr) {
+    if (step) {
+        pos0 = step->pos;
+    }
     const int t = blockIdx.x;
     const int bh = blockIdx.y;
     const int d = threadIdx.x;
@@ -2167,14 +2307,20 @@ static __global__ void __launch_bounds__(128) gqa_decode_splitk_i8(
     part_o[(size_t)idx * hd + d] = od;
 }
 
-template <int BQT>
+template <int BQT, bool Split = false>
 static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma_i8(
     const float* __restrict__ q_rot,
     const int8_t* __restrict__ k_cache8, const int8_t* __restrict__ v_cache8,
     const __half* __restrict__ k_scale, const __half* __restrict__ v_scale,
     const float* __restrict__ qkvg, int qkvg_stride,
     float* __restrict__ out,
-    int n_head, int n_kv, int hd, int pos0, float scale, int M) {
+    int n_head, int n_kv, int hd, int pos0, float scale, int M,
+    float* part_m = nullptr, float* part_l = nullptr, float* part_o = nullptr, VerifyTree tree = {},
+    const GraphStep* step = nullptr) {
+    if (step) {
+        pos0 = step->pos;
+        tree = step->tree;
+    }
     constexpr int QH = 16;
     constexpr int HD = 128;
     constexpr int BKV = 64;
@@ -2241,9 +2387,12 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma_i8(
 #pragma unroll
     for (int b = 0; b < BQT; ++b) {
         const int t = t0 + b;
-        k_hi[b] = (t < M) ? (pos0 + t + 1) : 0;
+        k_hi[b] = (t < M) ? (pos0 + (Split ? tree.depth(t) : t) + 1) : 0;
     }
-    const int max_hi = pos0 + min(t0 + BQT, M);
+    static_assert(!Split || BQT == 1);
+    int max_hi = Split ? k_hi[0] : pos0 + min(t0 + BQT, M);
+    int start = 0;
+    if constexpr (Split) split_kv_tiles<BKV>(start, max_hi);
 
     f32x8 o[BQT][2];
 #pragma unroll
@@ -2254,11 +2403,12 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma_i8(
     const size_t kv_head_off = (size_t)kv_h * HD;
     const size_t sc_head_off = (size_t)kv_h * 4;
 
-    for (int j0 = 0; j0 < max_hi; j0 += BKV) {
+    for (int j0 = start; j0 < max_hi; j0 += BKV) {
         const int j = j0 + kv_r;
         const bool tok_ok = j < max_hi;
-        const size_t kv_row_off = (size_t)j * kv_dim + kv_head_off + kv_c;
-        const size_t sc_row_off = (size_t)j * sc_dim + sc_head_off + (kv_c >> 5);
+        const int slot = Split && tok_ok ? tree.physical(t0, j, pos0) : j;
+        const size_t kv_row_off = (size_t)slot * kv_dim + kv_head_off + kv_c;
+        const size_t sc_row_off = (size_t)slot * sc_dim + sc_head_off + (kv_c >> 5);
 
         f32x8 s_acc[BQT];
 #pragma unroll
@@ -2388,6 +2538,16 @@ static __global__ void __launch_bounds__(128) gqa_attn_pf_wmma_i8(
 #pragma unroll
             for (int d_idx = 0; d_idx < 2; ++d_idx) {
                 const int d = d_idx * 64 + wn + lc;
+                if constexpr (Split) {
+                    const int idx = (t * n_head + gh) * gridDim.z + blockIdx.z;
+                    if (d == 0) {
+                        // The decode reducer uses natural exponentials.
+                        part_m[idx] = sMax[b * QH + h] / LOG2E;
+                        part_l[idx] = ls;
+                    }
+                    part_o[(size_t)idx * HD + d] = o[b][d_idx][i];
+                    continue;
+                }
                 const float attn_v = o[b][d_idx][i] * inv_l;
                 const float g = qkvg[g_base + gh * HD + d];
                 out[q_base + gh * HD + d] = attn_v / (1.f + expf(-g));

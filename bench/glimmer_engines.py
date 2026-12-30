@@ -30,7 +30,7 @@ def scoria(proc, ids, n):
             if reason != 'length' or len(tokens) != n or int(total) != n:
                 raise RuntimeError(line)
             return dict(prompt_n=count, cached=reused, prompt_ms=pp, decode_ms=float(ms),
-                        tokens=tokens, drafts=int(drafts), accepted=int(accepted))
+                        tokens=tokens, rounds=int(rounds), drafts=int(drafts), accepted=int(accepted))
         elif tag == 'E':
             raise RuntimeError(line)
     raise RuntimeError("Scoria exited before completion")

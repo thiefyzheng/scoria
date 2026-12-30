@@ -1,3 +1,4 @@
+#include "glimmer_graph.h"
 #include "glimmer_model.h"
 #include "gguf_loader.h"
 #include "kernels/gemv.h"
@@ -90,6 +91,7 @@ struct GlimmerModel::Impl {
     struct ProfRec { hipEvent_t a, b; int stage; };
     struct ProfChunk { int pos0 = 0, M = 0; double host_deq_ms = 0.0; double ms[PS_COUNT] = {}; };
     bool prof_enabled = false;
+    bool prof_verify = false;
     std::vector<hipEvent_t> prof_pool;
     std::vector<ProfRec> prof_recs;
     std::vector<ProfChunk> prof_chunks;
@@ -116,7 +118,7 @@ struct GlimmerModel::Impl {
         prof_recs.push_back({a, b, stage});
     }
     void prof_report() const {
-        if (!prof_enabled || prof_chunks.empty()) return;
+        if (prof_chunks.empty()) return;
         static const char* names[PS_COUNT] = {
             "emb_h2d_norm", "capture", "qkvg", "qk_rope_kv",
             "attn_swa", "attn_global", "o_post",
@@ -140,8 +142,8 @@ struct GlimmerModel::Impl {
         for (int s = 0; s < PS_COUNT; ++s) {
             sum_all += tot[s]; sum_early += early[s]; sum_late += late[s];
         }
-        fprintf(stderr, "\n=== Glimmer prefill profile (%zu chunks, GPU total %.2f ms, host dequant %.2f ms) ===\n",
-                nc, sum_all, tot_deq);
+        fprintf(stderr, "\n=== Glimmer %s profile (%zu chunks, GPU total %.2f ms, host dequant %.2f ms) ===\n",
+                prof_verify ? "verify" : "prefill", nc, sum_all, tot_deq);
         fprintf(stderr, "%-14s %10s %7s | %10s %10s\n", "stage", "total_ms", "pct", "early4_ms", "late4_ms");
         for (int s = 0; s < PS_COUNT; ++s) {
             fprintf(stderr, "%-14s %10.2f %6.2f%% | %10.2f %10.2f\n",
@@ -210,9 +212,10 @@ struct GlimmerModel::Impl {
     float* logits_d = nullptr;     // [16, vocab] (1 for decode/prefill, up to 16 for verify)
     glimmer::h2_t* xh_d = nullptr; // [max(H, FF)/2]
     float* xs_d = nullptr;         // [max(H, FF)/32]
-    float* part_m_d = nullptr;     // [n_head * 32]
-    float* part_l_d = nullptr;     // [n_head * 32]
-    float* part_o_d = nullptr;     // [n_head * 32 * hd]
+    static constexpr int verify_splits = 64;
+    float* part_m_d = nullptr;     // [n_head * 16 * verify_splits]
+    float* part_l_d = nullptr;     // [n_head * 16 * verify_splits]
+    float* part_o_d = nullptr;     // [n_head * 16 * verify_splits * hd]
     int* argmax_d = nullptr;       // [max_M]
     int* slot_ids_d = nullptr;     // [max_M]
     int* positions_d = nullptr;    // [max_M]
@@ -224,8 +227,10 @@ struct GlimmerModel::Impl {
     Impl(const std::string& path, const GlimmerOptions& o) : pack(path), opt(o) {
         HIPCHECK(hipStreamCreate(&st));
         HIPCHECK(hipEventCreateWithFlags(&emb_uploaded, hipEventDisableTiming));
-        if (const char* pe = std::getenv("SCORIA_GLIMMER_PROFILE"))
-            prof_enabled = (pe[0] != '\0' && pe[0] != '0');
+        if (const char* pe = std::getenv("SCORIA_GLIMMER_PROFILE")) {
+            prof_verify = std::string(pe) == "verify";
+            prof_enabled = !prof_verify && (pe[0] != '\0' && pe[0] != '0');
+        }
         auto cfg = nlohmann::json::parse(pack.config_json());
         auto tc = cfg.at("text_config");
         n_layers      = tc.at("num_hidden_layers").get<int>();
@@ -388,16 +393,22 @@ struct GlimmerModel::Impl {
             HIPCHECK(hipMalloc(&packed_d, (size_t)max_M * std::max(maxK, q_dim) * sizeof(_Float16)));
         HIPCHECK(hipMalloc(&xh_d,       (size_t)(maxK / 2) * sizeof(glimmer::h2_t)));
         HIPCHECK(hipMalloc(&xs_d,       (size_t)(maxK / 32) * sizeof(float)));
-        HIPCHECK(hipMalloc(&part_m_d,   (size_t)n_head * 32 * sizeof(float)));
-        HIPCHECK(hipMalloc(&part_l_d,   (size_t)n_head * 32 * sizeof(float)));
-        HIPCHECK(hipMalloc(&part_o_d,   (size_t)n_head * 32 * hd * sizeof(float)));
+        HIPCHECK(hipMalloc(&part_m_d,   (size_t)n_head * 16 * verify_splits * sizeof(float)));
+        HIPCHECK(hipMalloc(&part_l_d,   (size_t)n_head * 16 * verify_splits * sizeof(float)));
+        HIPCHECK(hipMalloc(&part_o_d,   (size_t)n_head * 16 * verify_splits * hd * sizeof(float)));
         HIPCHECK(hipMalloc(&argmax_d,   (size_t)max_logits_M * sizeof(int)));
         HIPCHECK(hipMalloc(&slot_ids_d, (size_t)max_M * sizeof(int)));
         HIPCHECK(hipMalloc(&positions_d,(size_t)max_M * sizeof(int)));
     }
 
+    glimmer::StepGraph graph{"verify"};
+    int graph_splits = 0;
+    float* graph_out = nullptr;
+    std::vector<int> graph_layers;
     ~Impl() {
+        if (prof_verify) prof_report();
         if (st) (void)hipStreamSynchronize(st);
+        graph.clear();
         if (kv_pool_d) (void)hipFree(kv_pool_d);
         if (kv_pool8_d) (void)hipFree(kv_pool8_d);
         if (kv_scale_d) (void)hipFree(kv_scale_d);
@@ -435,8 +446,8 @@ struct GlimmerModel::Impl {
 
     void forward_layers(const int* tokens, int M, int pos0,
                         const int* capture_layers, int n_capture, float* capture_out,
-                        const float* image_rows = nullptr, int n_rows = 0, bool more_chunks = false) {
-        const bool prof = prof_enabled && M > 16;
+                        const float* image_rows = nullptr, int n_rows = 0, bool more_chunks = false, bool verify = false, glimmer::VerifyTree tree = {}) {
+        const bool prof = verify ? prof_verify : prof_enabled && M > 16;
         if (prof) { prof_ev_idx = 0; prof_recs.clear(); }
         // Only intermediate prefill chunks return before compute_head drains
         // the stream. Prepare the next chunk while the previous layers run.
@@ -470,6 +481,42 @@ struct GlimmerModel::Impl {
         glimmer::rms_norm_f32<<<M, 256, 0, st>>>(res_d, res_d, nullptr, H, rms_eps);
         prof_end(ev_emb, PS_EMB, prof);
 
+        if (graph.active() && verify && !prof && M == 16 && pos0 >= 511 &&
+            hd == 128 && n_head == n_kv * 16 && swa >= 512 &&
+            capture_out && capture_layers && n_capture > 0) {
+            // Global and SWA grid sizes are both fixed by this split count.
+            const int splits = std::min(verify_splits, (pos0 + 64) / 64);
+            if (graph_splits != splits || graph_out != capture_out ||
+                (int)graph_layers.size() != n_capture ||
+                !std::equal(graph_layers.begin(), graph_layers.end(), capture_layers)) {
+                graph.invalidate();
+                graph_splits = splits;
+                graph_out = capture_out;
+                graph_layers.assign(capture_layers, capture_layers + n_capture);
+            }
+            graph.run(st, {pos0, tree}, [&](const glimmer::GraphStep* step) {
+                run_layers(M, pos0, capture_layers, n_capture, capture_out, tree, false, step);
+            });
+        } else {
+            run_layers(M, pos0, capture_layers, n_capture, capture_out, tree, prof, nullptr);
+        }
+        if (prof) {
+            HIPCHECK(hipStreamSynchronize(st));
+            ProfChunk pc;
+            pc.pos0 = pos0;
+            pc.M = M;
+            pc.host_deq_ms = host_deq_ms;
+            for (const auto& r : prof_recs) {
+                float dt = 0.f;
+                HIPCHECK(hipEventElapsedTime(&dt, r.a, r.b));
+                pc.ms[r.stage] += dt;
+            }
+            prof_chunks.push_back(pc);
+        }
+    }
+
+    void run_layers(int M, int pos0, const int* capture_layers, int n_capture, float* capture_out,
+                    glimmer::VerifyTree tree, bool prof, const glimmer::GraphStep* step) {
         const int q_dim = n_head * hd;
         const int kv_dim = n_kv * hd;
         const int qkvg_dim = 2 * q_dim + 2 * kv_dim;
@@ -529,11 +576,11 @@ struct GlimmerModel::Impl {
             if (!is_swa[l] && kv_int8) {
                 glimmer::qk_norm_rope_kv_i8<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
                     qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
-                    L.k_cache8, L.v_cache8, L.k_scale, L.v_scale, n_head, n_kv, hd, pos0, rms_eps);
+                    L.k_cache8, L.v_cache8, L.k_scale, L.v_scale, n_head, n_kv, hd, pos0, rms_eps, step);
             } else {
                 glimmer::qk_norm_rope_kv<<<dim3(M, n_head + n_kv), hd, 0, st>>>(
                     qkvg_d, qkvg_dim, L.q_norm, L.k_norm, q_rot_d,
-                    L.k_cache, L.v_cache, n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps);
+                    L.k_cache, L.v_cache, n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], rope_theta, rms_eps, tree, step);
             }
             prof_end(ev, PS_QK_ROPE_KV, prof);
 
@@ -541,9 +588,25 @@ struct GlimmerModel::Impl {
             const int attn_stage = is_swa[l] ? PS_ATTN_SWA : PS_ATTN_GLOBAL;
             ev = prof_begin(attn_stage, prof);
             const int kv_len = is_swa[l] ? std::min(pos0 + 1, swa) : (pos0 + 1);
-            // Keep rows * splits within the existing 32 partials per head.
-            // Short windows already have enough parallelism at full draft width.
-            if (!is_swa[l] && kv_int8) {
+            // Group the 16 query heads sharing a KV head. Split the key range
+            // to keep verification parallel even for a short batch of rows.
+            if (M > 1 && M <= 16 && kv_len >= 512 && hd == 128 && n_head == n_kv * 16) {
+                const int n_splits = std::min(verify_splits, (kv_len + 63) / 64);
+                const dim3 grid(n_kv, M, n_splits);
+                if (!is_swa[l] && kv_int8) {
+                    glimmer::gqa_attn_pf_wmma_i8<1, true><<<grid, hd, 0, st>>>(
+                        q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                        qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale, M,
+                        part_m_d, part_l_d, part_o_d, tree, step);
+                } else {
+                    glimmer::gqa_attn_pf_wmma<1, true, true><<<grid, hd, 0, st>>>(
+                        q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
+                        n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale, M,
+                        part_m_d, part_l_d, part_o_d, tree, nullptr, nullptr, step);
+                }
+                glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
+                    part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
+            } else if (!is_swa[l] && kv_int8) {
                 if ((M == 1 && kv_len > 1024) || (M > 1 && M <= 16 && kv_len >= 8192)) {
                     const int n_splits = std::min(32 / M, std::max(2, (kv_len + 255) / 256));
                     glimmer::gqa_decode_splitk_i8<<<dim3(n_head, n_splits, M), hd, 0, st>>>(
@@ -619,19 +682,6 @@ struct GlimmerModel::Impl {
             else        glimmer::launch_gemm(L.ffn_down, ffn_mid_d, FF, o_out_d, H, M, st, packed_d);
             glimmer::rms_norm_add_f32<<<M, 256, 0, st>>>(res_d, o_out_d, L.ffn_post_norm, H, post_norm_eps);
             prof_end(ev, PS_FFN_DOWN_POST, prof);
-        }
-        if (prof) {
-            HIPCHECK(hipStreamSynchronize(st));
-            ProfChunk pc;
-            pc.pos0 = pos0;
-            pc.M = M;
-            pc.host_deq_ms = host_deq_ms;
-            for (const auto& r : prof_recs) {
-                float dt = 0.f;
-                HIPCHECK(hipEventElapsedTime(&dt, r.a, r.b));
-                pc.ms[r.stage] += dt;
-            }
-            prof_chunks.push_back(pc);
         }
     }
 
@@ -797,10 +847,31 @@ int GlimmerModel::prefill(const int* tokens, int n, int pos0, float* last_logits
 void GlimmerModel::step_batch(const int* tokens, int M, int pos0,
                               float* logits_out, int* argmax_out,
                               const int* capture_layers, int n_capture,
-                              float* capture_out, int* top64_ids) {
+                              float* capture_out, int* top64_ids, glimmer::VerifyTree tree) {
     if (M > 16) throw std::runtime_error("GlimmerModel::step_batch supports M <= 16");
-    impl_->forward_layers(tokens, M, pos0, capture_layers, n_capture, capture_out);
+    if (tree.path[0] && (M < 2 || impl_->hd != 128 || impl_->n_head != impl_->n_kv * 16 ||
+                        pos0 < 511 || impl_->swa < 512))
+        throw std::runtime_error("Tree verification requires grouped attention");
+    impl_->forward_layers(tokens, M, pos0, capture_layers, n_capture, capture_out, nullptr, 0, false, true, tree);
     impl_->compute_head(impl_->res_d, M, logits_out, argmax_out, top64_ids);
+}
+
+void GlimmerModel::commit_path(int pos, unsigned mask, float* capture, int n_capture) {
+    if (!(mask & (mask + 1))) return; // already a contiguous prefix
+    const int kv = impl_->n_kv * impl_->hd;
+    for (const auto& layer : impl_->layers) {
+        if (layer.k_cache8) {
+            glimmer::compact_path<<<(kv + 255) / 256, 256, 0, impl_->st>>>(
+                layer.k_cache8, layer.v_cache8, kv, layer.kv_slots, pos, mask, layer.k_scale, layer.v_scale);
+        } else {
+            glimmer::compact_path<<<(kv + 255) / 256, 256, 0, impl_->st>>>(
+                layer.k_cache, layer.v_cache, kv, layer.kv_slots, pos, mask);
+        }
+    }
+    const int stride = n_capture * impl_->H;
+    glimmer::compact_path<float><<<(stride + 255) / 256, 256, 0, impl_->st>>>(
+        capture, nullptr, stride, 16, 0, mask);
+    HIPCHECK(hipGetLastError());
 }
 
 void GlimmerModel::step_slots(const int* slot_ids, const int* tokens, const int* positions, int M, int* argmax_out) {

@@ -870,8 +870,9 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
                     const auto& tl = df->target_layers();
                     std::vector<int> block(B), v_argmax(B), batch_out;
                     int next = first;
-                    // Widths 2..16 share a tiled GEMM. Start halfway and only
-                    // change width after several rounds of evidence.
+                    // Greedy trees can spend otherwise idle rows on sibling
+                    // branches. Widths 2..16 use the same WMMA tile.
+                    const bool tree_decode = temp <= 0.f && !std::getenv("SCORIA_GLIMMER_LINEAR");
                     int adaptive = 8, plain_left = 0, samples = 0;
                     double kept = 2.0, spec_ms = 0, plain_ms = 0;
                     auto sample_verified = [&](int row) {
@@ -880,20 +881,20 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
                     };
                     while (!stopped && !cancelled && n_gen < max_new && pos < max_ctx - 1) {
                         const auto round_start = clk::now();
-                        const int depth = fixed_depth > 0 ? fixed_depth : (plain_left ? 1 : adaptive);
+                        const int preferred = tree_decode && pos >= 511 ? B : adaptive;
+                        const int depth = fixed_depth > 0 ? fixed_depth : (plain_left ? 1 : preferred);
                         const int width = std::min({B, depth, max_new - n_gen, max_ctx - pos - 1});
-                        if (width > 1) df->draft(next, pos, block.data());
+                        if (width > 1) df->draft(next, pos, block.data(), temp <= 0.f ? width : 0);
                         else block[0] = next;
                         gm.step_batch(block.data(), width, pos,
                                       temp > 0.f ? v_logits.data() : nullptr,
                                       temp > 0.f ? nullptr : v_argmax.data(),
                                       tl.data(), (int)tl.size(), df->capture_buf(),
-                                      compact ? v_ids.data() : nullptr);
+                                      compact ? v_ids.data() : nullptr, width > 1 ? df->tree() : scoria::glimmer::VerifyTree{});
                         int k = 0;
                         int bonus = -1;
                         if (temp <= 0.f) {
-                            while (k < width - 1 && v_argmax[k] == block[k + 1]) ++k;
-                            bonus = v_argmax[k];
+                            k = df->accept(pos, width, block.data(), v_argmax.data(), bonus) - 1;
                         } else {
                             // Sample sequentially from target logits at each position; accept while sampled == drafted
                             while (k < width - 1) {

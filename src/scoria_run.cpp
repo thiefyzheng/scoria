@@ -172,20 +172,18 @@ int main(int argc, char** argv) {
                 out.push_back(next);
                 while ((int)out.size() < gen) {
                     auto td0 = std::chrono::steady_clock::now();
-                    df->draft(next, pos, block.data());
+                    const int width = std::min(B, gen - (int)out.size());
+                    df->draft(next, pos, block.data(), width);
                     draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
                     auto tv0 = std::chrono::steady_clock::now();
-                    const int width = std::min(B, gen - (int)out.size());
                     gm.step_batch(block.data(), width, pos, nullptr, v_argmax.data(),
-                                  tl.data(), (int)tl.size(), df->capture_buf());
+                                  tl.data(), (int)tl.size(), df->capture_buf(), nullptr, df->tree());
                     verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
 
-                    // Accept longest matching prefix: block[0] is at `pos`, v_argmax[k] predicts block[k+1]
-                    int k = 0;
-                    while (k < width - 1 && v_argmax[k] == block[k + 1]) ++k;
-                    const int n_commit = k + 1; // block[0..k] are committed at pos..pos+k
-                    const int bonus = v_argmax[k];
+                    int bonus;
+                    const int n_commit = df->accept(pos, width, block.data(), v_argmax.data(), bonus);
+                    const int k = n_commit - 1;
 
                     auto ti0 = std::chrono::steady_clock::now();
                     df->inject(n_commit, pos);

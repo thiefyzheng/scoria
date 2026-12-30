@@ -1,6 +1,7 @@
 // Compare the optimized gfx1100 Q4_K paths against the generic kernels.
 // No GGUF required. Exercise non-tile-aligned output sizes and strides.
 #include "kernels/glimmer.h"
+#include "glimmer_graph.h"
 #include "kernels/glimmer_top16.h"
 #include <algorithm>
 #include <numeric>
@@ -61,6 +62,32 @@ int main() {
             return 1;
         }
     }
+    // Split-K changes FP32 summation order. Check partial output tiles,
+    // a non-multiple of eight superblocks, and untouched padding.
+    float split_err = 0.f;
+    for (int rows : {2, 7, 8, 15, 16}) {
+        for (int split : {0, 1}) {
+            CHECK(hipMemset(y, 0, output.size() * sizeof(float)));
+            if (split) {
+                pack_m16<<<K / 128, 256>>>(x, xs, packed, rows, K);
+                gemm_q4k_m16<true><<<(N + 15) / 16, 256>>>(mat, x, xs, y, ys, rows, packed);
+            } else {
+                gemm_mat_m16<MF_Q4K><<<(N + 63) / 64, 128>>>(mat, x, xs, y, ys, rows);
+            }
+            CHECK(hipGetLastError());
+            CHECK(hipMemcpy((split ? output : ref).data(), y, output.size() * sizeof(float), hipMemcpyDeviceToHost));
+        }
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float err = std::fabs(output[i] - ref[i]) / (1.f + std::fabs(ref[i]));
+            if (!(err < 1e-3f) || ((i / ys >= rows || i % ys >= N) && output[i] != 0.f)) {
+                std::fprintf(stderr, "Q4_K split-K mismatch M=%d idx=%zu ref=%g got=%g\n",
+                             rows, i, ref[i], output[i]);
+                return 1;
+            }
+            split_err = std::max(split_err, err);
+        }
+    }
+    std::printf("Glimmer Q4_K split-K max scaled error %.4g\n", split_err);
     CHECK(hipFree(sums));
     CHECK(hipFree(packed));
     CHECK(hipFree(y));
@@ -131,11 +158,23 @@ int main() {
         const float scale = 1.f / std::sqrt((float)HD);
         std::vector<float> ref_o(MAX_M * QDIM), wmma_o(MAX_M * QDIM);
         float global_max_err = 0.f;
+        constexpr int splits = 9;
+        float *pm, *pl, *po;
+        CHECK(hipMalloc(&pm, 16 * NH * splits * sizeof(float)));
+        CHECK(hipMalloc(&pl, 16 * NH * splits * sizeof(float)));
+        CHECK(hipMalloc(&po, 16 * QDIM * splits * sizeof(float)));
         auto check_case = [&](bool is_swa, int m, int pos0, int cap) -> bool {
             gqa_attn_gated<<<dim3(NH, m), HD>>>(dq, dk, dv, dg, STRIDE, dout_ref,
                                                 NH, NKV, HD, pos0, SWA, cap, is_swa, scale);
-            gqa_attn_pf_wmma<2, true><<<dim3(NKV, (m + 1) / 2), HD>>>(dq, dk, dv, dg, STRIDE, dout_wmma,
-                                                                      NH, NKV, HD, pos0, SWA, cap, is_swa, scale, m);
+            if (m <= 16) {
+                gqa_attn_pf_wmma<1, true, true><<<dim3(NKV, m, splits), HD>>>(
+                    dq, dk, dv, dg, STRIDE, dout_wmma, NH, NKV, HD, pos0, SWA, cap, is_swa, scale, m,
+                    pm, pl, po);
+                gqa_decode_reduce<<<dim3(NH, m), HD>>>(pm, pl, po, dg, dout_wmma, NH, NKV, HD, splits);
+            } else {
+                gqa_attn_pf_wmma<2, true><<<dim3(NKV, (m + 1) / 2), HD>>>(
+                    dq, dk, dv, dg, STRIDE, dout_wmma, NH, NKV, HD, pos0, SWA, cap, is_swa, scale, m);
+            }
             auto e = hipGetLastError();
             if (e != hipSuccess) { std::fprintf(stderr, "kernel error: %s\n", hipGetErrorString(e)); return false; }
             e = hipMemcpy(ref_o.data(), dout_ref, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost);
@@ -169,6 +208,64 @@ int main() {
                 if (!check_case(true, m, pos0, CAP)) return 1;
             }
         }
+        for (int m : {2, 7, 16}) {
+            if (!check_case(false, m, 1024, CAP) || !check_case(true, m, CAP + 31, CAP)) return 1;
+        }
+        // Draft attention includes all 16 proposed keys, even for row zero.
+        // Check the context/block transition and the wrapped history.
+        constexpr int DNH = 4 * NKV, DQDIM = DNH * HD;
+        constexpr int B = 16, parts = 8, count = DNH * B * parts;
+        float* partial;
+        CHECK(hipMalloc(&partial, count * (HD + 2) * sizeof(float)));
+        const auto* kb = dk + (SWA + rewind_guard) * KVDIM;
+        const auto* vb = dv + (SWA + rewind_guard) * KVDIM;
+        for (int ctx : {257, SWA, SWA + rewind_guard + 7}) {
+            dflash2_attn_noncausal<<<dim3(DNH, B), HD>>>(
+                dq, dk, dv, kb, vb, dout_ref, DNH, NKV, HD, ctx, B, SWA, scale);
+            gqa_attn_pf_wmma<1, true, true, true><<<dim3(NKV, B / 4, parts), HD>>>(
+                dq, dk, dv, nullptr, 0, dout_wmma, DNH, NKV, HD, ctx, SWA, SWA + rewind_guard, true, scale, B,
+                partial, partial + count, partial + 2 * count, {}, kb, vb);
+            gqa_decode_reduce<<<dim3(DNH, B), HD>>>(
+                partial, partial + count, partial + 2 * count, nullptr, dout_wmma, DNH, NKV, HD, parts);
+            CHECK(hipGetLastError());
+            CHECK(hipMemcpy(ref_o.data(), dout_ref, B * DQDIM * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK(hipMemcpy(wmma_o.data(), dout_wmma, B * DQDIM * sizeof(float), hipMemcpyDeviceToHost));
+            for (int i = 0; i < B * DQDIM; ++i) {
+                if (!(std::fabs(ref_o[i] - wmma_o[i]) < 5e-4f)) {
+                    std::fprintf(stderr, "Draft split mismatch ctx=%d idx=%d got=%g ref=%g\n",
+                                 ctx, i, wmma_o[i], ref_o[i]);
+                    return 1;
+                }
+            }
+        }
+        CHECK(hipFree(partial));
+
+        // A sibling and a descendant straddle the SWA ring boundary. Compare
+        // the branch result with a separate linear pass over the same keys.
+        constexpr int pos = CAP - 2;
+        const VerifyTree tree{{1, 3, 5, 13}};
+        gqa_attn_pf_wmma<1, true, true><<<dim3(NKV, 4, splits), HD>>>(
+            dq, dk, dv, dg, STRIDE, dout_wmma, NH, NKV, HD, pos, SWA, CAP, true, scale, 4,
+            pm, pl, po, tree);
+        gqa_decode_reduce<<<dim3(NH, 4), HD>>>(pm, pl, po, dg, dout_wmma, NH, NKV, HD, splits);
+        compact_path<<<1, KVDIM>>>(dk, dv, KVDIM, CAP, pos, tree.path[3]);
+        gqa_attn_pf_wmma<1, true, true><<<dim3(NKV, 1, splits), HD>>>(
+            dq + 3 * QDIM, dk, dv, dg + 3 * STRIDE, STRIDE, dout_ref,
+            NH, NKV, HD, pos + 2, SWA, CAP, true, scale, 1, pm, pl, po);
+        gqa_decode_reduce<<<dim3(NH, 1), HD>>>(
+            pm, pl, po, dg + 3 * STRIDE, dout_ref, NH, NKV, HD, splits);
+        CHECK(hipGetLastError());
+        CHECK(hipMemcpy(ref_o.data(), dout_ref, QDIM * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK(hipMemcpy(wmma_o.data(), dout_wmma + 3 * QDIM, QDIM * sizeof(float), hipMemcpyDeviceToHost));
+        for (int i = 0; i < QDIM; ++i) {
+            if (ref_o[i] != wmma_o[i]) {
+                std::fprintf(stderr, "SWA tree ring mismatch idx=%d got=%g ref=%g\n", i, wmma_o[i], ref_o[i]);
+                return 1;
+            }
+        }
+        CHECK(hipFree(pm));
+        CHECK(hipFree(pl));
+        CHECK(hipFree(po));
         CHECK(hipFree(dout_wmma));
         CHECK(hipFree(dout_ref));
         CHECK(hipFree(dv));
@@ -296,6 +393,87 @@ int main() {
         if (max_split_err >= 1e-4f) {
             std::fprintf(stderr, "INT8 split-K mismatch max_err=%g\n", max_split_err);
             return 1;
+        }
+        // Compare grouped verification with scalar attention across causal tile boundaries.
+        for (int m : {2, 7, 16}) {
+            constexpr int pos = 1019;
+            gqa_attn_gated_i8<<<dim3(NH, m), HD>>>(
+                dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, do8, NH, NKV, HD, pos, scale);
+            gqa_attn_pf_wmma_i8<1, true><<<dim3(NKV, m, NSPLIT), HD>>>(
+                dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, dw8, NH, NKV, HD, pos, scale, m,
+                dpm, dpl, dpo);
+            gqa_decode_reduce<<<dim3(NH, m), HD>>>(
+                dpm, dpl, dpo, dqkvg, dsk, NH, NKV, HD, NSPLIT);
+            CHECK(hipGetLastError());
+            CHECK(hipMemcpy(o8.data(), do8, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK(hipMemcpy(sk.data(), dsk, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+            for (int i = 0; i < m * QDIM; ++i) {
+                if (!std::isfinite(sk[i]) || std::fabs(o8[i] - sk[i]) >= 5e-3f) {
+                    std::fprintf(stderr, "INT8 grouped verify mismatch M=%d idx=%d got=%g ref=%g\n",
+                                 m, i, sk[i], o8[i]);
+                    return 1;
+                }
+            }
+        }
+        // A single graph must follow both branch changes and rewinds.
+        {
+            hipStream_t stream;
+            CHECK(hipStreamCreate(&stream));
+            StepGraph graph("verify");
+            int captures = 0;
+            constexpr int rows = 5;
+            const GraphStep cases[] = {
+                {1024, {{1, 3, 5, 13, 29}}},
+                {1039, {{1, 3, 7, 11, 19}}},
+                {991, {}},
+            };
+            for (const auto& current : cases) {
+                auto enqueue = [&](const GraphStep* step, float* dst) {
+                    gqa_attn_pf_wmma_i8<1, true><<<dim3(NKV, rows, NSPLIT), HD, 0, stream>>>(
+                        dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, dw8, NH, NKV, HD, current.pos,
+                        scale, rows, dpm, dpl, dpo, current.tree, step);
+                    gqa_decode_reduce<<<dim3(NH, rows), HD, 0, stream>>>(
+                        dpm, dpl, dpo, dqkvg, dst, NH, NKV, HD, NSPLIT);
+                };
+                enqueue(nullptr, do8);
+                graph.run(stream, current, [&](const GraphStep* step) {
+                    ++captures;
+                    enqueue(step, dsk);
+                });
+                CHECK(hipStreamSynchronize(stream));
+                CHECK(hipMemcpy(o8.data(), do8, rows * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                CHECK(hipMemcpy(sk.data(), dsk, rows * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                if (!std::equal(o8.begin(), o8.begin() + rows * QDIM, sk.begin())) {
+                    std::fprintf(stderr, "Stale graph inputs at position %d\n", current.pos);
+                    return 1;
+                }
+            }
+            graph.clear();
+            CHECK(hipStreamDestroy(stream));
+            if (captures != 1) return 1;
+            std::puts("Glimmer graph replay matches eager attention across branches and rewinds");
+        }
+
+        // A fork at the root, followed by two descendants on the second branch.
+        // Compare its last row with scalar attention over just the committed KV.
+        const VerifyTree tree{{1, 3, 5, 13, 29}};
+        constexpr int pos = 1024, m = 5;
+        gqa_attn_pf_wmma_i8<1, true><<<dim3(NKV, m, NSPLIT), HD>>>(
+            dq8, dk8, dv8, dks, dvs, dqkvg, STRIDE, dw8, NH, NKV, HD, pos, scale, m,
+            dpm, dpl, dpo, tree);
+        gqa_decode_reduce<<<dim3(NH, m), HD>>>(dpm, dpl, dpo, dqkvg, dsk, NH, NKV, HD, NSPLIT);
+        compact_path<<<1, KVDIM>>>(dk8, dv8, KVDIM, CAP, pos, tree.path[4], dks, dvs);
+        gqa_attn_gated_i8<<<dim3(NH, 1), HD>>>(
+            dq8 + 4 * QDIM, dk8, dv8, dks, dvs, dqkvg + 4 * STRIDE, STRIDE, do8,
+            NH, NKV, HD, pos + 3, scale);
+        CHECK(hipGetLastError());
+        CHECK(hipMemcpy(o8.data(), do8, QDIM * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK(hipMemcpy(sk.data(), dsk + 4 * QDIM, QDIM * sizeof(float), hipMemcpyDeviceToHost));
+        for (int i = 0; i < QDIM; ++i) {
+            if (!(std::fabs(o8[i] - sk[i]) < 5e-3f)) {
+                std::fprintf(stderr, "INT8 tree mismatch idx=%d got=%g ref=%g\n", i, sk[i], o8[i]);
+                return 1;
+            }
         }
         CHECK(hipFree(dvs)); CHECK(hipFree(dks)); CHECK(hipFree(dv8)); CHECK(hipFree(dk8));
         CHECK(hipFree(dv16)); CHECK(hipFree(dk16));

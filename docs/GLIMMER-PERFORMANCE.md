@@ -240,3 +240,160 @@ Trade-off: Scoria leads prefill by **+32–68%** and 8K wall time by
 **1.8–3.6 s** (with 100% deterministic greedy parity across modes), while
 `rdna-r689` leads plain decode (~17–22%), DFlash-2 decode (~16–31% via fewer
 wasted drafts), and 512-token wall time (~0.10–0.14 s).
+
+## DFlash-2 grouped verification and greedy trees
+
+RX 7900 XTX, UD-Q4_K_XL target, Q4_K_M draft, INT8 global KV and FP16
+sliding windows. Each cell below represents one scoria-run invocation with
+the same input IDs and 128 greedy output tokens. Context allocation was
+16,384 for the first two prompts and 1,048,576 for the last. All 384 final
+token IDs matched the original ca94115 binary on these prompts.
+
+| Prompt | Original tok/s | Grouped attention tok/s | Grouped + tree tok/s | Verify ms before → after | Tokens per step before → after |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 88.1 | 90.7 | 105.4 | 36.57 → 35.61 | 3.74 → 4.38 |
+| 8192 | 67.0 | 88.8 | 97.5 | 51.71 → 37.16 | 3.97 → 4.38 |
+| 32768 | 36.0 | 70.1 | 83.6 | 85.62 → 39.81 | 3.34 → 3.97 |
+
+Run with the target GGUF in MODEL, the draft GGUF in DRAFT and the prompt
+file directory in IDS. The server uses adaptive widths by default, so these
+CLI timings may differ from HTTP results.
+
+```sh
+for n in 512 8192 32768; do
+    ctx=16384
+    if [ "$n" = 32768 ]; then ctx=1048576; fi
+    build/scoria-run "$MODEL" --ids-file "$IDS/glim$n.ids" --gen 128 \
+        --ctx "$ctx" --kv 8 --dflash "$DRAFT"
+done
+```
+
+With at least 512 keys including the anchor, greedy verification can use
+multiple branches. Each row attends to the shared prefix and its own path.
+After the target chooses a path, Scoria compacts its KV entries and captured
+hidden states before draft injection. Sampling retains linear proposals.
+Set SCORIA_GLIMMER_LINEAR=1 to force linear proposals with grouped attention.
+
+SCORIA_GLIMMER_PROFILE=verify reports layer timings on exit. Profiling adds
+synchronization and excludes the output head. In an 8K grouped linear run,
+FFN gate/up and down together took 62% of measured layer time. Global and
+sliding-window attention together took 10%.
+
+## Small-batch Q4_K and draft attention
+
+Same hardware, GGUFs, greedy CLI and context allocations as above. Each
+number comes from one 128-token generation. All 384 generated IDs matched
+the grouped verification and tree baseline. Different FP32 reduction order
+and FP16 attention inputs can affect close decisions on other prompts.
+
+| Prompt | Tree baseline tok/s | Split-K GEMM tok/s | With grouped draft attention tok/s | Final draft ms/step | Final verify ms/step |
+|---|---:|---:|---:|---:|---:|
+| 512 | 105.4 | 117.6 | 118.5 | 5.57 | 31.62 |
+| 8192 | 97.5 | 106.7 | 110.0 | 6.35 | 33.69 |
+| 32768 | 83.6 | 90.6 | 93.5 | 6.28 | 36.45 |
+
+The small-batch path packs the input once into 16-column tiles. Eight
+waves share each group of 16 output columns and sum partial products in
+FP32. The 19,968 × 6,656 FFN down projection benefited most in isolation.
+The wide 6,656 × 39,936 gate/up matrix retains its earlier kernel.
+
+The drafter groups four query positions with four heads per KV head. It
+keeps a separate sliding-window start for each position and includes all
+16 draft keys. Partial results reuse idle FFN scratch. Run build/test_glimmer
+to check the split reduction, partial tiles and ring wrap against references.
+
+## Greedy tree width in scoria-serve
+
+The server previously started with eight nodes and expanded to 16 only
+after observing several rounds with high acceptance. For greedy requests
+with at least 512 keys including the anchor, the server now uses the full
+16-node tree when there is room. Both widths use the same matrix tile.
+Low acceptance can still trigger direct decode. Sampling, linear proposals
+and explicit SCORIA_GLIMMER_VERIFY overrides retain their previous policy.
+The greedy scoria-run CLI already used the full tree.
+
+The mixed benchmark uses four prompts each for code, reasoning, prose and
+sequence continuation. Eight prompts were used for tuning and eight for
+validation. Each server generated 128 tokens per prompt in order, with
+INT8 global KV and a 16,384-token context. Prompt lengths ranged from 673
+to 1,073 tokens. Throughput divides total tokens by total worker decode
+time, excluding prefill. Each configuration ran once. All 2,048 generated
+IDs agreed between server builds.
+
+| Prompts | Before tok/s | Full tree tok/s | Rounds before → after | Tokens per round before → after |
+|---|---:|---:|---:|---:|
+| Tuning | 134.88 | 155.92 | 208 → 174 | 4.88 → 5.84 |
+| Held out | 119.47 | 135.95 | 236 → 200 | 4.31 → 5.08 |
+| Combined | 126.71 | 145.25 | 444 → 374 | 4.58 → 5.43 |
+
+Replaying draft scores with both logits and selector terms multiplied by
+0.6 increased the number of rounds on the tuning set from 174 to 183.
+A depth-dependent factor of 1.2 × depth^−0.2 looked promising in replay,
+but a full-model check tied the original 200 rounds on the validation set.
+The default scoring function is unchanged.
+
+Run from the repository root with the pre-change server binary in OLD_SERVER.
+The script writes per-request metrics and token IDs to stdout and grouped
+summaries to stderr. Leave SCORIA_GLIMMER_VERIFY and SCORIA_GLIMMER_LINEAR
+unset to compare defaults.
+
+```sh
+python3 bench/glimmer_tree.py --model "$MODEL" --draft "$DRAFT" \
+    --server "$OLD_SERVER" > /tmp/glimmer-before.jsonl
+python3 bench/glimmer_tree.py --model "$MODEL" --draft "$DRAFT" \
+    --baseline /tmp/glimmer-before.jsonl > /tmp/glimmer-after.jsonl
+```
+
+The original three prompt files were also sent in order to each native
+worker with 1,048,576 context, INT8 global KV and normal prefix reuse.
+The following results are worker decode timings, one run per cell.
+
+| Prompt | Old worker tok/s | New worker tok/s | Rounds before → after |
+|---|---:|---:|---:|
+| 512 | 108.21 | 118.33 | 33 → 29 |
+| 8192 | 95.74 | 109.68 | 35 → 29 |
+| 32768 | 91.58 | 95.87 | 35 → 31 |
+
+All 384 output IDs agreed between workers. Compared with the independent
+cold CLI runs above, both workers matched 128, 109 and 54 token positions
+respectively. The inputs share prefixes and the worker retains state between
+requests. The source of the CLI differences was not isolated.
+
+## HIP graphs for DFlash-2
+
+The default captures the grouped draft layers and draft LM head, plus the
+target transformer layers for full 16-row verification with hidden-state
+capture. CPU token selection, embeddings, target head and KV compaction
+remain outside the graphs. A device buffer supplies the current position
+and branch paths on each replay. Verification recaptures when the attention
+split count, capture layers or output buffer changes. Partial verification
+windows and verification profiling use direct launches.
+
+Set SCORIA_GLIMMER_GRAPH before starting the process. Use `off` for direct
+launches, `draft` or `verify` to capture one stage, and `both` for the
+default. For example, compare the same server prompts with both settings.
+
+```sh
+SCORIA_GLIMMER_GRAPH=off python3 bench/glimmer_tree.py \
+    --model "$MODEL" --draft "$DRAFT" > /tmp/direct.jsonl
+SCORIA_GLIMMER_GRAPH=both python3 bench/glimmer_tree.py \
+    --model "$MODEL" --draft "$DRAFT" --baseline /tmp/direct.jsonl > /tmp/graphs.jsonl
+```
+
+On the RX 7900 XTX, a local timing harness alternated the four modes in one
+loaded model. It restarted generation at the same prompt boundary with the
+same first token for every trial. Each cell is median decode tok/s over three
+128-token runs with INT8 global KV and 1,048,576 context allocated. These
+are warm decode measurements. They exclude loading and prompt processing.
+All 36 outputs matched the corresponding pre-graph CLI token sequences.
+
+| Prompt | Direct | Draft only | Verify only | Both | Gain over direct |
+|---|---:|---:|---:|---:|---:|
+| 512 | 118.96 | 119.31 | 121.00 | 121.42 | 2.1% |
+| 8192 | 112.21 | 112.61 | 114.65 | 114.91 | 2.4% |
+| 32768 | 94.81 | 95.30 | 96.79 | 97.09 | 2.4% |
+
+The production worker completed the 16-prompt mixed suite at 147.10 tok/s
+versus the previous build's 145.25 tok/s. Both took 374 rounds and emitted
+the same 2,048 tokens. This is a single pass per build, including graph
+creation and changes in split count during generation.
