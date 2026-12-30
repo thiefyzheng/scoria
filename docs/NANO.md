@@ -14,6 +14,8 @@ prefix reuse in the same process, allowing expert reuse.
 | --- | ---: | ---: |
 | Scoria 06b9aeb, 16 GiB LRU | 6.61 | 8.13 |
 | Scoria HIP mixers, grouped experts, transfer overlap, 16 GiB LRU | 13.47 | 21.94 |
+| Scoria hybrid (global SoA LRU 16 GiB, 14T AVX2 CPU misses, 5060M=0) | 16.49 | 32.27 |
+| Scoria hybrid (global SoA LRU 16 GiB, 14T AVX2 CPU misses, 5060M=4L) | 18.32 | 41.48 |
 | RDNA llama.cpp 236bc7c, HIP default fit | 8.93 | 9.15 |
 | RDNA llama.cpp 236bc7c, HIP --moe-cache-fit | 13.85 | 48.96 |
 | RDNA llama.cpp 236bc7c, Vulkan RADV | 17.90 | 21.96 |
@@ -76,3 +78,28 @@ scheduler can divide misses between CPU computation and transfers.
 A useful next experiment for Scoria is to time the CPU cost of one
 nonresident pair against its transfer cost on this machine, including the
 effect of multiple concurrent misses.
+
+## Hybrid CPU-miss + RTX 5060M vault integration
+
+The merged hybrid engine keeps Codex's HIP mixer kernels (`src/kernels/nano.h`:
+`conv`, `delta`, `gate_norm`, `attention`) and `test_nano` / `nano_cache.py` /
+`nano_compare.py` interfaces, and adds:
+
+- Full GPU-resident dense backbone (`SoA Q8_0` + `F32`) and GPU argmax.
+- Global shared Tier-1 SoA `uint4` MXFP4 LRU cache (`5,140` slots at `16 GiB`,
+  up to 2 promotions/layer while filling and 1 once full with a 2-miss admission
+  filter for caches >= 64 slots).
+- Shortcut-MoE overlap dispatching router and latent projections before
+  attention/GDN and shared FFN.
+- Arrow Lake-P AVX2 `vpshufb` Tier-3 CPU miss execution (`src/nano_cpu.cpp`,
+  14 threads default) running concurrently with GPU cache hits.
+- Optional 4-layer static MXFP4 vault on RTX 5060M (`src/nano_5060m.cpp`,
+  `SCORIA_NANO_5060M=0..4`, CUDA Graph + dual-registered zero-copy staging).
+
+All 48 greedy output IDs in `bench/nano_compare.py` matched across both passes
+for `5060M=0` (`69.9%` / `93.2%` hits, `127.7` / `42.7 MiB/step`) and `5060M=4`
+(`79.7%` / `97.0%` hits, `102.5` / `22.4 MiB/step`). With `SCORIA_NANO_CACHE_MIB=0`
+and `5060M=0`, pure GPU dense + 14T CPU MoE measured `15.60` / `26.34 tok/s`
+(`bench/nano_cache.py`, `16.13` / `32.73 tok/s` with 16 GiB cache). For broader
+design research, coding-prompt benchmarks, and the Intel Arc iGPU / NPU probes,
+see [NANO-PERFORMANCE-RESEARCH.md](notes/NANO-PERFORMANCE-RESEARCH.md).

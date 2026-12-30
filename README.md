@@ -41,28 +41,36 @@ Tekken tokenizer and chat template. Supported reasoning efforts are `low`,
 including generation. At this length the attention indexer would select the
 entire causal prefix. Longer contexts require sparse selection.
 
-HIP runs matrix products, recurrent updates, multi-query attention and
-feed-forward activations. The CPU handles expert selection, residual stream
-mixing, routed output reduction and sampling. Use a host with at least 64 GiB RAM for the memory-mapped
-checkpoint. Each request starts with empty sequence state. There is no prefix
-cache or speculative decoding for this model.
+HIP runs the dense backbone (SoA Q8_0 + F32), Codex's verified mixer kernels
+(`src/kernels/nano.h`: conv, delta, gate_norm, attention), and a global Tier-1
+SoA `uint4` MXFP4 expert cache. Shortcut-MoE dispatches routing and latent
+projections before attention/GDN + shared FFN to overlap host dispatch. Tier-3
+cache misses execute on the CPU with AVX2 `vpshufb` (`src/nano_cpu.cpp`, 14T
+default) while GPU cache hits run concurrently. When built with
+`-DSCORIA_CUDA=ON`, up to 4 full MoE layers stay resident in an optional static
+RTX 5060M vault (`src/nano_5060m.cpp`). Use a host with at least 64 GiB RAM for
+the memory-mapped checkpoint. Each request starts with empty sequence state.
+There is no prefix cache or speculative decoding for this model.
 
-### Nano expert cache
+### Nano expert cache & offload
 
-Scoria keeps dense matrices on the GPU and caches MXFP4 up/down pairs across
-tokens and requests in one process. A miss transfers 3.1875 MiB. The least
-recently used pair is evicted when the cache is full.
+Scoria keeps dense matrices on the GPU and shares a global SoA `uint4` LRU
+cache across all non-5060M MoE layers. Promoting a missed pair uploads
+3.1875 MiB (up to 2 misses per layer while filling, 1 once full with a 2-miss
+admission filter for caches >= 64 slots).
 
-- `SCORIA_NANO_CACHE_MIB` sets the VRAM budget in MiB (default 16384, 0
-  disables caching). Scoria reserves room for dense matrices and 2 GiB of
-  headroom, rounds down to whole slots, and halves the allocation on GPU
-  out-of-memory errors. Check stderr for actual capacity.
-- `SCORIA_NANO_OVERLAP=1` (default) stages missed pairs in 31.875 MiB of
-  pinned RAM on a separate HIP stream. Resident pairs run in groups while
-  the next copy is in flight. Set to `0` for synchronous transfers. Caches
-  smaller than ten pairs always use synchronous transfers.
-- `SCORIA_NANO_CACHE_STATS=1` writes hits, misses, expert transfer bytes,
-  evictions and per-layer hit/miss counts to stderr after each token.
+- `SCORIA_NANO_CACHE_MIB` (alias `SCORIA_NANO_CACHE_MB`) sets the XTX VRAM
+  budget in MiB (default 16384, 0 disables caching). Scoria reserves 1.5 GiB
+  after dense uploads, rounds down to whole slots, and halves the allocation
+  on GPU out-of-memory errors. Check stderr for actual capacity.
+- `SCORIA_NANO_5060M` sets the number of static MoE layers offloaded to the
+  RTX 5060M (0..4, default 4 when built with `-DSCORIA_CUDA=ON`).
+- `SCORIA_NANO_FP16_5060M=1` uses FP16 staging I/O for the RTX 5060M vault.
+- `SCORIA_NANO_OVERLAP=0|1` is accepted and validated for compatibility with
+  earlier scripts.
+- `SCORIA_NANO_CACHE_STATS=1` writes per-step hits, misses, promoted bytes,
+  evictions and per-layer hit/miss counts to stderr.
+- `SCORIA_NANO_STATS=1` prints load time and end-to-end throughput summaries.
 
 Run the GPU checks and compare two identical greedy requests in each mode:
 
