@@ -166,3 +166,134 @@ def test_bin_scoria_via_symlink(tmp_path):
     link.symlink_to(launcher)
     r = subprocess.run([str(link), "--version"], capture_output=True, text=True, check=True)
     assert r.stdout.startswith(f"scoria {cli.VERSION}")
+
+
+class _FakeProc:
+    def __init__(self, cmd, exit_after=None, returncode=0):
+        self.cmd = cmd
+        self.exit_after = exit_after
+        self._polls = 0
+        self.returncode = None
+        self._target_rc = returncode
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        if self.terminated or self.killed:
+            if self.returncode is None:
+                self.returncode = -15 if self.terminated else -9
+            return self.returncode
+        self._polls += 1
+        if self.exit_after is not None and self._polls >= self.exit_after:
+            self.returncode = self._target_rc
+            return self.returncode
+        return None
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = -15 if self.terminated else -9
+        return self.returncode
+
+
+def test_ui_command_starts_children_prints_banner_and_opens_browser(monkeypatch, tmp_path, capsys):
+    root = tmp_path / "scoria"
+    root.mkdir()
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+
+    procs = []
+
+    def fake_popen(cmd):
+        p = _FakeProc(cmd)
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: True)
+
+    opened = []
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: opened.append(url))
+
+    # Stop cleanly on first sleep inside the watch loop by triggering SIGINT handler
+    def fake_sleep(_sec):
+        cli.signal.getsignal(cli.signal.SIGINT)(cli.signal.SIGINT, None)
+
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+
+    rc = cli.main([
+        "ui", "--port", "9095", "--api-port", "9090", "--host", "127.0.0.1",
+        "--models-dir", "/m1", "--models-dir", "/m2",
+        "--web-model", "/m3/extra.gguf", "--open",
+    ], root=str(root))
+    assert rc == 0
+    assert len(procs) == 2
+
+    serve_cmd, ui_cmd = procs[0].cmd, procs[1].cmd
+    assert serve_cmd[:6] == ["/usr/bin/python3", "-u", str(root / "tools" / "serve.py"), "--no-model", "--host", "127.0.0.1"]
+    assert serve_cmd[serve_cmd.index("--port") + 1] == "9090"
+    assert "/m1" in serve_cmd and "/m2" in serve_cmd and "/m3/extra.gguf" in serve_cmd
+    assert ui_cmd == [
+        "/usr/bin/python3", str(root / "tools" / "dashboard.py"),
+        "--host", "127.0.0.1", "--port", "9095", "--backend", "http://127.0.0.1:9090",
+    ]
+
+    out = capsys.readouterr().out
+    assert "WebUI:      http://127.0.0.1:9095/" in out
+    assert "Dashboard:  http://127.0.0.1:9095/dashboard" in out
+    assert "OpenAI API: http://127.0.0.1:9090/v1" in out
+    assert opened == ["http://127.0.0.1:9095/"]
+    assert procs[0].terminated and procs[1].terminated
+
+
+def test_ui_command_no_open_and_unexpected_exit_cleans_up(monkeypatch, tmp_path, capsys):
+    root = tmp_path / "scoria"
+    root.mkdir()
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+
+    procs = []
+
+    def fake_popen(cmd):
+        # First child (serve) stays alive; second child (dashboard) exits unexpectedly on first poll
+        exit_after = 1 if "dashboard.py" in cmd[1] else None
+        p = _FakeProc(cmd, exit_after=exit_after, returncode=3)
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: True)
+    opened = []
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: opened.append(url))
+
+    rc = cli.main(["ui"], root=str(root))
+    assert rc == 3
+    assert not opened
+    assert procs[0].terminated
+    assert "exited unexpectedly" in capsys.readouterr().err
+
+
+def test_ui_command_usage_and_early_exit(monkeypatch, tmp_path, capsys):
+    assert "ui [args...]" in cli.USAGE
+    root = tmp_path / "scoria"
+    root.mkdir()
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+
+    p = _FakeProc([], exit_after=1, returncode=2)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd: p)
+    monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: False)
+
+    rc = cli.main(["ui"], root=str(root))
+    assert rc == 2
+    assert "exited early" in capsys.readouterr().err
+
+
+def test_ui_command_help(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["help", "ui"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "--api-port" in out and "--models-dir" in out and "--open" in out

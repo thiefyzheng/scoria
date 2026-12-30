@@ -7,10 +7,14 @@ scoria checkout while keeping all extra flags verbatim.
 import argparse
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+import webbrowser
 
 VERSION = "0.3.2"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +25,7 @@ USAGE = """usage: scoria <command> [args...]
 
 Commands:
   serve [args...]      Start OpenAI-compatible HTTP server (tools/serve.py)
+  ui [args...]         Start WebUI + API server with no model loaded (load from browser)
   run [args...]        Run native CLI inference (build/scoria-run)
   info [args...]       Inspect a .scoria pack (build/scoria-info)
   dashboard [args...]  Start live telemetry dashboard (tools/dashboard.py)
@@ -35,6 +40,7 @@ Commands:
 
 Examples:
   scoria build
+  scoria ui --models-dir /path/to/models --open
   scoria serve /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash.gguf --ctx 1048576 --kv 8
   scoria dashboard --port 8095 --backend http://127.0.0.1:8090
   scoria status
@@ -176,6 +182,146 @@ def _cmd_status(args):
     return 0 if payload["online"] else 1
 
 
+def _display_host(host):
+    if host in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if host == "::":
+        return "::1"
+    return host
+
+
+def _url_host(host):
+    h = _display_host(host)
+    return f"[{h}]" if ":" in h and not h.startswith("[") else h
+
+
+def _wait_port(host, port, timeout=15.0, proc=None):
+    deadline = time.monotonic() + timeout
+    connect_host = _display_host(host)
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        try:
+            with socket.create_connection((connect_host, port), timeout=0.3):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def _stop_proc(proc, timeout=5.0):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    except OSError:
+        pass
+
+
+def _cmd_ui(args, root=ROOT):
+    ap = argparse.ArgumentParser(
+        prog="scoria ui",
+        description="Start the Scoria HTTP server and WebUI with no model loaded so you can pick and load one from the browser.",
+    )
+    ap.add_argument("--port", type=int, default=8095, help="WebUI/dashboard HTTP port (default: 8095)")
+    ap.add_argument("--api-port", type=int, default=8090, help="OpenAI API HTTP port (default: 8090)")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
+    ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
+                    help="directory to scan for compatible .gguf/.scoria models (repeatable)")
+    ap.add_argument("--web-model", action="append", default=[], metavar="PACK",
+                    help="additional compatible model file for the loader (repeatable)")
+    ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
+    ns = ap.parse_args(args)
+
+    url_host = _url_host(ns.host)
+    backend_url = f"http://{url_host}:{ns.api_port}"
+    web_url = f"http://{url_host}:{ns.port}/"
+    dash_url = f"http://{url_host}:{ns.port}/dashboard"
+    api_url = f"{backend_url}/v1"
+
+    serve_cmd = [
+        pick_python(root, need_ml=True), "-u", os.path.join(root, "tools", "serve.py"),
+        "--no-model", "--host", ns.host, "--port", str(ns.api_port),
+    ]
+    for d in ns.models_dir:
+        serve_cmd += ["--models-dir", d]
+    for wm in ns.web_model:
+        serve_cmd += ["--web-model", wm]
+
+    ui_cmd = [
+        pick_python(root, need_ml=False), os.path.join(root, "tools", "dashboard.py"),
+        "--host", ns.host, "--port", str(ns.port), "--backend", backend_url,
+    ]
+
+    stopping = False
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    serve_proc = None
+    ui_proc = None
+    try:
+        signal.signal(signal.SIGINT, _handle_stop)
+        signal.signal(signal.SIGTERM, _handle_stop)
+
+        serve_proc = subprocess.Popen(serve_cmd)
+        if not _wait_port(ns.host, ns.api_port, timeout=15.0, proc=serve_proc):
+            if serve_proc.poll() is not None:
+                print(f"scoria ui: API server exited early (code {serve_proc.returncode})", file=sys.stderr)
+                return serve_proc.returncode or 1
+            print(f"scoria ui: timed out waiting for API server on {api_url}", file=sys.stderr)
+            return 1
+
+        ui_proc = subprocess.Popen(ui_cmd)
+        if not _wait_port(ns.host, ns.port, timeout=15.0, proc=ui_proc):
+            if ui_proc.poll() is not None:
+                print(f"scoria ui: WebUI server exited early (code {ui_proc.returncode})", file=sys.stderr)
+                return ui_proc.returncode or 1
+            print(f"scoria ui: timed out waiting for WebUI server on {web_url}", file=sys.stderr)
+            return 1
+
+        print(
+            f"\nScoria UI is running:\n"
+            f"  WebUI:      {web_url}\n"
+            f"  Dashboard:  {dash_url}\n"
+            f"  OpenAI API: {api_url}\n"
+            f"Press Ctrl+C to stop.\n",
+            flush=True,
+        )
+        if ns.open:
+            webbrowser.open(web_url)
+
+        while not stopping:
+            srv_rc = serve_proc.poll()
+            if srv_rc is not None:
+                print(f"scoria ui: API server exited unexpectedly (code {srv_rc})", file=sys.stderr)
+                return srv_rc or 1
+            ui_rc = ui_proc.poll()
+            if ui_rc is not None:
+                print(f"scoria ui: WebUI server exited unexpectedly (code {ui_rc})", file=sys.stderr)
+                return ui_rc or 1
+            time.sleep(0.2)
+        return 0
+    finally:
+        _stop_proc(ui_proc)
+        _stop_proc(serve_proc)
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def _exec_target(argv, exec_fn):
     exec_fn(argv[0], argv)
     return 0
@@ -221,6 +367,9 @@ def main(argv=None, root=ROOT, exec_fn=os.execv):
             print(USAGE, end="")
             return 0
         return main([rest[0], "--help"], root=root, exec_fn=exec_fn)
+
+    if cmd == "ui":
+        return _cmd_ui(rest, root=root)
 
     if cmd == "build":
         return _cmd_build(rest, root=root)

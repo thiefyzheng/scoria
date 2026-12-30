@@ -127,6 +127,7 @@ scoria status
 |---|---|
 | `scoria build [--cuda] [-j N]` | Configure and build HIP binaries (`cmake`) |
 | `scoria serve [args...]` | Start the OpenAI-compatible HTTP server (`tools/serve.py`) |
+| `scoria ui [args...]` | Start WebUI + API server with no model loaded (`--models-dir`, `--open`) |
 | `scoria run [args...]` | Run native CLI inference (`build/scoria-run`) |
 | `scoria dashboard [args...]` | Start live telemetry dashboard & browser chat (`tools/dashboard.py`) |
 | `scoria chat [args...]` | Start standalone browser chat UI (`tools/chat_ui.py`) |

@@ -800,3 +800,242 @@ def test_status_idle_s_zero_while_busy_and_loader_get_nonblocking(monkeypatch, t
         h.do_GET()
         status_code = int(sock.getvalue().split()[1])
         assert status_code == 200
+
+
+# ----------------------------------------------------------------------------------------------- --no-model & dynamic switching
+def _write_fake_gguf(path, arch):
+    """Write a minimal valid GGUF header containing only general.architecture."""
+    import struct
+    key = b"general.architecture"
+    val = arch.encode("utf-8")
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+    kv = struct.pack("<Q", len(key)) + key + struct.pack("<IQ", 8, len(val)) + val
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + kv)
+    return path
+
+
+def _http_call(method, path, body=None, headers=None):
+    raw = json.dumps(body).encode() if body is not None else b""
+    hdrs = dict(headers or {})
+    if body is not None:
+        hdrs.setdefault("Content-Length", str(len(raw)))
+    sock = FakeSock()
+    h = mk_handler(sock)
+    h.command = method
+    h.path = path
+    h.headers = hdrs
+    h.rfile = io.BytesIO(raw)
+    if method == "GET":
+        h.do_GET()
+    else:
+        h.do_POST()
+    head, payload = sock.getvalue().split(b"\r\n\r\n", 1)
+    code = int(head.split(b" ", 2)[1])
+    return code, json.loads(payload)
+
+
+def test_init_requires_pack_unless_no_model(monkeypatch):
+    with pytest.raises(SystemExit):
+        serve.init([])
+
+    monkeypatch.setattr(serve, "WS", "/nonexistent-ws")
+    monkeypatch.setattr(serve, "ROOT", "/nonexistent-root")
+    serve.init(["--no-model", "--models-dir", "/nonexistent-models"])
+    assert serve.A.pack is None
+    assert serve.ENGINE.cmd is None
+    assert serve.ENGINE.p is None
+    assert serve.ENGINE.is_loaded() is False
+
+
+def test_no_model_http_endpoints(monkeypatch, tmp_path):
+    m_qwen = tmp_path / "qwen.scoria"
+    m_qwen.touch()
+    args = serve.build_parser().parse_args(["--no-model", "--models-dir", str(tmp_path)])
+    monkeypatch.setattr(serve, "A", args)
+    engine = serve.Engine()
+    monkeypatch.setattr(serve, "ENGINE", engine)
+
+    code, health = _http_call("GET", "/health")
+    assert code == 200 and health["status"] == "ok" and health["loaded"] is False and health["phase"] == "unloaded"
+
+    code, models = _http_call("GET", "/v1/models")
+    assert code == 200 and models == {"object": "list", "data": []}
+
+    code, loader = _http_call("GET", "/v1/scoria/loader")
+    assert code == 200 and loader["loaded"] is False and loader["model"] == -1
+    assert loader["models"] == ["qwen.scoria"]
+
+    code, load_err = _http_call("POST", "/load")
+    assert code == 400 and "No model selected" in load_err["error"]["message"]
+
+    code, chat_err = _http_call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+    assert code == 503 and "No model loaded" in chat_err["error"]["message"]
+
+    code, cache = _http_call("GET", "/cache")
+    assert code == 200 and cache["loaded"] is False and cache["entries"] == 0
+
+
+def test_web_models_discovery_filters_shards_helpers_depth_symlinks_and_arches(monkeypatch, tmp_path):
+    mdir = tmp_path / "models"
+    mdir.mkdir()
+    p_scoria = mdir / "pack.scoria"
+    p_scoria.touch()
+    p_glimmer = _write_fake_gguf(mdir / "glimmer" / "Muse-Glimmer-Q4.gguf", "muse-glimmer")
+    p_nano_1 = _write_fake_gguf(mdir / "a" / "b" / "NemoChonk-00001-of-00002.gguf", "nemochonk")
+    _write_fake_gguf(mdir / "a" / "b" / "NemoChonk-00002-of-00002.gguf", "nemochonk")  # secondary shard
+    _write_fake_gguf(mdir / "mmproj-Muse-Glimmer-f16.gguf", "clip")
+    _write_fake_gguf(mdir / "dflash-Muse-Glimmer.gguf", "muse-glimmer")
+    _write_fake_gguf(mdir / "llama.gguf", "llama")  # unsupported arch
+    _write_fake_gguf(mdir / "d1" / "d2" / "d3" / "qwen-depth3.gguf", "qwen4exp")
+    _write_fake_gguf(mdir / "d1" / "d2" / "d3" / "d4" / "too-deep.gguf", "qwen4exp")
+    sym = mdir / "linked.scoria"
+    sym.symlink_to(p_scoria)
+
+    extra = _write_fake_gguf(tmp_path / "extra" / "extra-glimmer.gguf", "muse-glimmer")
+
+    args = serve.build_parser().parse_args([
+        "--no-model", "--models-dir", str(mdir), "--models-dir", str(mdir), "--web-model", str(extra),
+    ])
+    monkeypatch.setattr(serve, "A", args)
+    found = [os.path.basename(p) for p in serve.web_models()]
+    assert "extra-glimmer.gguf" in found
+    assert "pack.scoria" in found
+    assert "Muse-Glimmer-Q4.gguf" in found
+    assert "NemoChonk-00001-of-00002.gguf" in found
+    assert "qwen-depth3.gguf" in found
+    assert "NemoChonk-00002-of-00002.gguf" not in found
+    assert "mmproj-Muse-Glimmer-f16.gguf" not in found
+    assert "dflash-Muse-Glimmer.gguf" not in found
+    assert "llama.gguf" not in found
+    assert "too-deep.gguf" not in found
+    assert "linked.scoria" not in found
+    assert len(found) == len(set(found))
+    assert p_glimmer.exists() and p_nano_1.exists()
+
+    # Default discovery with --no-model and no --models-dir uses deduplicated WS, ROOT, cwd
+    monkeypatch.setattr(serve, "WS", str(mdir))
+    monkeypatch.setattr(serve, "ROOT", str(mdir))
+    monkeypatch.chdir(mdir)
+    monkeypatch.setattr(serve, "A", serve.build_parser().parse_args(["--no-model"]))
+    default_found = [os.path.basename(p) for p in serve.web_models()]
+    assert "pack.scoria" in default_found and "Muse-Glimmer-Q4.gguf" in default_found
+    assert len(default_found) == len(set(default_found))
+
+
+def test_dynamic_arch_switching_and_custom_path(monkeypatch, tmp_path):
+    mdir = tmp_path / "models"
+    p_nano = _write_fake_gguf(mdir / "nano.gguf", "nemochonk")
+    p_glimmer = _write_fake_gguf(mdir / "glimmer.gguf", "muse-glimmer")
+    p_qwen = tmp_path / "custom" / "qwen.scoria"
+    p_qwen.parent.mkdir(parents=True)
+    p_qwen.touch()
+
+    class _DummyTok:
+        def __init__(self, path):
+            self.path = path
+            self.default_gen = {"temperature": 0.6}
+            self.eos_id = 1
+            self.eot_id = 2
+
+        def tokenize_segment(self, text, allow_special=False):
+            return [42]
+
+    monkeypatch.setitem(sys.modules, "gguf_tokenizer", types.SimpleNamespace(
+        peek_gguf_arch=lambda p: {"nano.gguf": "nemochonk", "glimmer.gguf": "muse-glimmer"}.get(os.path.basename(p), ""),
+        GgufTokenizer=_DummyTok,
+    ))
+    monkeypatch.setattr(serve, "_load_runtime_state", lambda pack, arch, args: {
+        "arch": arch,
+        "tok": _DummyTok(pack),
+        "q": None,
+        "gen": {"arch": arch},
+        "stops": [10, 11] if arch == "nemochonk" else [20, 21],
+        "think_o": 34 if arch == "nemochonk" else (-1 if arch == "muse-glimmer" else 99),
+        "think_c": 35 if arch == "nemochonk" else (-1 if arch == "muse-glimmer" else 100),
+        "tool_o": -1 if arch != "qwen4exp" else 101,
+        "think_budget_ids": [],
+        "tool_call_o": "<tool_call>",
+        "tool_call_c": "</tool_call>",
+        "model_id": serve.DEFAULT_MODEL_IDS[arch],
+        "vision": None,
+        "vision_lib": "",
+        "vision_swap": 0,
+    })
+
+    # Start with --no-model and incompatible Qwen flags set
+    args = serve.build_parser().parse_args([
+        "--no-model", "--models-dir", str(mdir), "--profile", "iq5", "--mtp", "3",
+        "--dflash", "/tmp/dflash.gguf", "--kv-stream", "--vision", "--no-vision",
+    ])
+    monkeypatch.setattr(serve, "A", args)
+    monkeypatch.setattr(serve, "MODEL_ARCH", "qwen4exp")
+    monkeypatch.setattr(serve, "TOK", None)
+    monkeypatch.setattr(serve, "Q", None)
+    monkeypatch.setattr(serve, "GEN", {})
+    monkeypatch.setattr(serve, "STOPS", [serve.IM_END, serve.EOT])
+    monkeypatch.setattr(serve, "THINK_O", None)
+    monkeypatch.setattr(serve, "THINK_C", None)
+    monkeypatch.setattr(serve, "TOOL_O", None)
+    monkeypatch.setattr(serve, "VISION", None)
+    monkeypatch.setattr(serve, "VISION_LIB", "")
+    monkeypatch.setattr(serve, "VISION_SWAP", 0)
+    monkeypatch.setattr(serve, "THINK_BUDGET_IDS", [])
+    monkeypatch.setattr(serve, "TOOL_CALL_O", "<tool_call>")
+    monkeypatch.setattr(serve, "TOOL_CALL_C", "</tool_call>")
+
+    engine = serve.Engine()
+    monkeypatch.setattr(serve, "ENGINE", engine)
+
+    fail_next = {"flag": False}
+
+    def fake_start():
+        if fail_next["flag"] and engine.cmd[1] == str(p_qwen):
+            raise RuntimeError("boom")
+        engine.p = object()
+
+    monkeypatch.setattr(engine, "_start_locked", fake_start)
+    monkeypatch.setattr(engine, "_stop_locked", lambda reason: setattr(engine, "p", None))
+    monkeypatch.setattr(engine, "is_loaded", lambda: engine.p is not None)
+
+    hdr = {"X-Scoria-Loader": "1"}
+    names = engine.loader()["models"]
+    nano_idx = names.index("nano.gguf")
+    glimmer_idx = names.index("glimmer.gguf")
+
+    # NemoChonk enforces ctx <= 2048 and kv == 0
+    assert _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 4096, "kv": 0}, hdr)[0] == 400
+    assert _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 2048, "kv": 8}, hdr)[0] == 400
+
+    # Valid load into NemoChonk clears incompatible flags
+    code, res = _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 2048, "kv": 0}, hdr)
+    assert code == 200 and res["loaded"] is True and res["arch"] == "nemochonk"
+    assert serve.MODEL_ARCH == "nemochonk" and serve.A.model_id == "nemochonk-nano-95b-a7b"
+    assert serve.THINK_O == 34 and serve.THINK_C == 35 and serve.STOPS == [10, 11]
+    assert "--profile" not in engine.cmd and "--mtp" not in engine.cmd and "--dflash" not in engine.cmd and "--kv-stream" not in engine.cmd
+
+    # Switch to Muse Glimmer
+    code, res = _http_call("POST", "/v1/scoria/loader", {"model": glimmer_idx, "ctx": 16384, "kv": 8}, hdr)
+    assert code == 200 and res["arch"] == "muse-glimmer"
+    assert serve.MODEL_ARCH == "muse-glimmer" and serve.A.model_id == "muse-glimmer-1.5-30b"
+    assert serve.THINK_O == -1 and serve.STOPS == [20, 21]
+
+    # Invalid custom path rejected cleanly
+    assert _http_call("POST", "/v1/scoria/loader", {"path": str(tmp_path / "missing.gguf"), "ctx": 4096, "kv": 0}, hdr)[0] == 400
+    not_model = tmp_path / "notes.txt"
+    not_model.write_text("hi")
+    assert _http_call("POST", "/v1/scoria/loader", {"path": str(not_model), "ctx": 4096, "kv": 0}, hdr)[0] == 400
+
+    # Failure during start rolls back without clobbering current arch/globals
+    fail_next["flag"] = True
+    assert _http_call("POST", "/v1/scoria/loader", {"path": str(p_qwen), "ctx": 8192, "kv": 0}, hdr)[0] == 500
+    assert serve.MODEL_ARCH == "muse-glimmer" and serve.A.pack == str(p_glimmer)
+    assert engine.is_loaded() is True
+
+    # Load custom path (Qwen4 .scoria) succeeds and registers in loader list
+    fail_next["flag"] = False
+    code, res = _http_call("POST", "/v1/scoria/loader", {"path": str(p_qwen), "ctx": 8192, "kv": 0}, hdr)
+    assert code == 200 and res["arch"] == "qwen4exp" and res["pack"] == str(p_qwen)
+    assert "qwen.scoria" in res["models"] and res["model"] == res["models"].index("qwen.scoria")
+    assert serve.MODEL_ARCH == "qwen4exp" and serve.A.model_id == "scoria-qwen4-35b-a3b"
+    assert p_nano.exists()

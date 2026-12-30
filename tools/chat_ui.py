@@ -104,7 +104,8 @@ textarea{flex:1;font:14.5px/1.5 var(--sans);resize:none;height:64px;padding:8px 
 <dialog id="loader" aria-labelledby="loaderTitle">
 <form id="settings">
 <strong id="loaderTitle">Model settings</strong>
-<label>Model<select id="weights" required></select></label>
+<label>Model<select id="weights"></select></label>
+<label>Or custom model path<input id="customPath" type="text" placeholder="/path/to/model.gguf or .scoria"></label>
 <label>Context length (tokens)<input id="context" type="number" min="256" max="1048576" required></label>
 <label>KV cache precision<select id="precision"><option value="0">Auto</option><option value="8">8 bit</option><option value="16">16 bit</option></select></label>
 <output id="loadStatus" aria-live="polite"></output>
@@ -205,20 +206,51 @@ function renderMd(src){
     while(i<lines.length&&!/^\s*$/.test(lines[i])&&!/^(```|#{1,4}\s|>|\s*[-*+]\s|\s*\d+\.\s|\s*([-*_])\2\2+\s*$)/.test(lines[i])){p.push(lines[i]);i++}
     out.push('<p>'+p.map(renderInline).join('<br>')+'</p>')}
   return out.join('')}
+function loaderPayload(modelVal,customPath,ctxVal,kvVal){
+  const p=String(customPath||'').trim(),cfg={ctx:Number(ctxVal),kv:Number(kvVal)};
+  if(p){cfg.path=p;return cfg}
+  cfg.model=Number(modelVal);return cfg}
+function shouldAutoOpenLoader(data){
+  return !!(data&&data.loaded===false&&Number(data.model)<0)}
 // ---- end pure stream helpers ----
 if(typeof document!=='undefined'){
 const log=document.getElementById('log'),inp=document.getElementById('in'),send=document.getElementById('send');
 let history=[],busy=false,ctl=null,chatGen=0;
 const byId=id=>document.getElementById(id);
-const loader=byId('loader'),weights=byId('weights'),context=byId('context'),precision=byId('precision'),
-  loadStatus=byId('loadStatus'),applyModel=byId('applyModel');
+const loader=byId('loader'),weights=byId('weights'),customPath=byId('customPath'),context=byId('context'),
+  precision=byId('precision'),loadStatus=byId('loadStatus'),applyModel=byId('applyModel');
 let loading=false;
+function applyLoaderData(data,clearPath){
+  const list=Array.isArray(data.models)?data.models:[];
+  weights.replaceChildren(...list.map((name,i)=>new Option(name,i)));
+  if(data.model>=0&&data.model<list.length)weights.value=data.model;
+  else if(list.length)weights.value=0;
+  context.value=data.ctx;precision.value=data.kv;
+  if(clearPath)customPath.value='';
+  if(shouldAutoOpenLoader(data)){
+    loadStatus.className='';
+    loadStatus.textContent=list.length?'Select a model to load (or enter a custom path).':'No models found automatically. Enter a custom model path to load.';
+    byId('openLoader').textContent='Select model';
+    byId('openLoader').title='No model loaded';
+  }else{
+    loadStatus.className='';
+    loadStatus.textContent=(data.loaded?'Loaded':'Unloaded')+' · '+data.ctx.toLocaleString()+' tokens. Changes apply to all chats.';
+    byId('openLoader').textContent='Model';
+    byId('openLoader').title=list[data.model]||'';
+  }
+}
 async function modelSettings(save){
   if(loading)return;
   let editable=save;
   loading=true;
-  const config={model:Number(weights.value),ctx:Number(context.value),kv:Number(precision.value)};
-  for(const field of [weights,context,precision,applyModel])field.disabled=true;
+  const config=save?loaderPayload(weights.value,customPath.value,context.value,precision.value):null;
+  if(save&&!config.path&&(!Number.isInteger(config.model)||config.model<0)){
+    loading=false;
+    loadStatus.className='err';
+    loadStatus.textContent='Select a model or enter a custom model path.';
+    return;
+  }
+  for(const field of [weights,customPath,context,precision,applyModel])field.disabled=true;
   loadStatus.className='';
   loadStatus.textContent=save?'Loading model…':'Reading settings…';
   try{
@@ -226,21 +258,29 @@ async function modelSettings(save){
       body:JSON.stringify(config)}:{cache:'no-store'});
     const data=await r.json();
     if(!r.ok)throw Error(data.error?.message||'Model loader unavailable on this server.');
-    weights.replaceChildren(...data.models.map((name,i)=>new Option(name,i)));
-    weights.value=data.model;context.value=data.ctx;precision.value=data.kv;
-    loadStatus.textContent=(data.loaded?'Loaded':'Unloaded')+' · '+data.ctx.toLocaleString()+' tokens. Changes apply to all chats.';
-    byId('openLoader').title=data.models[data.model];
+    applyLoaderData(data,save);
     editable=true;
   }catch(err){
     loadStatus.className='err';loadStatus.textContent=err.message;
   }finally{
     loading=false;
-    for(const field of [weights,context,precision,applyModel])field.disabled=!editable;
+    for(const field of [weights,customPath,context,precision,applyModel])field.disabled=!editable;
   }
 }
 byId('openLoader').onclick=()=>{loader.showModal();modelSettings(false)};
 byId('closeLoader').onclick=()=>loader.close();
 byId('settings').onsubmit=e=>{e.preventDefault();modelSettings(true)};
+(async()=>{
+  try{
+    const r=await fetch('/v1/scoria/loader',{cache:'no-store'});
+    if(!r.ok)return;
+    const data=await r.json();
+    if(shouldAutoOpenLoader(data)){
+      applyLoaderData(data,false);
+      if(!loader.open)loader.showModal();
+    }
+  }catch(_){}
+})();
 function el(cls){const d=document.createElement('div');d.className='msg '+cls;log.appendChild(d);return d}
 document.getElementById('clear').onclick=()=>{chatGen++;if(ctl)ctl.abort();history=[];log.innerHTML=''};
 inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit()}});

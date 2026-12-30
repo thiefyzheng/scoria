@@ -455,3 +455,30 @@ def test_new_chat_gen_guard_present():
     script = _script()
     assert "chatGen++" in script and "if(gen===chatGen)" in script
 
+
+def test_loader_custom_path_and_auto_open_markup():
+    p = chat_ui.PAGE
+    assert 'id="customPath"' in p
+    assert '<select id="weights"></select>' in p
+    assert "Select a model to load" in p
+    assert "shouldAutoOpenLoader" in p
+
+
+@needs_node
+def test_loader_helpers_payload_and_auto_open():
+    r = js("""
+R = {
+  dropdown: loaderPayload('2', '   ', '8192', '8'),
+  custom: loaderPayload('2', ' /models/foo.gguf ', '4096', '0'),
+  openUnloaded: shouldAutoOpenLoader({loaded: false, model: -1}),
+  closedUnloadedSelected: shouldAutoOpenLoader({loaded: false, model: 0}),
+  closedLoaded: shouldAutoOpenLoader({loaded: true, model: 0}),
+  closedNull: shouldAutoOpenLoader(null),
+};""")
+    assert r["dropdown"] == {"ctx": 8192, "kv": 8, "model": 2}
+    assert r["custom"] == {"ctx": 4096, "kv": 0, "path": "/models/foo.gguf"}
+    assert r["openUnloaded"] is True
+    assert r["closedUnloadedSelected"] is False
+    assert r["closedLoaded"] is False
+    assert r["closedNull"] is False
+

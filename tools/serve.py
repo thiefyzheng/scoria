@@ -23,7 +23,11 @@ def build_parser():
         description="OpenAI-compatible HTTP chat server backed by scoria-serve.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("pack", nargs="?", default=None, help="path to .gguf (first shard or single file) or .scoria model pack (optional with --setup)")
+    ap.add_argument("pack", nargs="?", default=None, help="path to .gguf (first shard or single file) or .scoria model pack (optional with --no-model or --setup)")
+    ap.add_argument("--no-model", action="store_true",
+                    help="start HTTP server with no model loaded so you can pick and load one from the WebUI")
+    ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
+                    help="directory to scan for compatible .gguf/.scoria models (repeatable; defaults to workspace/repo/cwd with --no-model)")
     ap.add_argument("--web-model", action="append", default=[], metavar="PACK",
                     help="additional compatible weights for the browser loader (repeatable)")
     ap.add_argument("--setup", action="store_true",
@@ -113,32 +117,172 @@ STARTED = time.time()   # wall clock at server start: the dashboard's "since res
 REQUEST_LOCK = threading.Lock()
 
 
+SUPPORTED_ARCHES = ("qwen4exp", "muse-glimmer", "nemochonk")
+DEFAULT_MODEL_IDS = {
+    "qwen4exp": "scoria-qwen4-35b-a3b",
+    "muse-glimmer": "muse-glimmer-1.5-30b",
+    "nemochonk": "nemochonk-nano-95b-a7b",
+}
+_AUTO_MODEL_IDS = set(DEFAULT_MODEL_IDS.values()) | {"qwen4-35b-a3b", ""}
+_SKIP_SCAN_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "__pycache__",
+    ".venv", "venv", "venv-conv", "build", "kvcache", ".cache", ".pytest_cache",
+}
+_SECOND_SHARD_RE = re.compile(r"-(?!00001-)\d{5}-of-\d{5}\.gguf$")
+
+
+def _is_model_filename(name):
+    low = name.lower()
+    if low.startswith("mmproj-") or low.startswith("dflash-"):
+        return False
+    if _SECOND_SHARD_RE.search(name):
+        return False
+    return low.endswith(".gguf") or low.endswith(".scoria")
+
+
+def _skip_gguf_val(f, vt):
+    if vt in (0, 1, 7):
+        f.seek(1, 1)
+    elif vt in (2, 3):
+        f.seek(2, 1)
+    elif vt in (4, 5, 6):
+        f.seek(4, 1)
+    elif vt in (10, 11, 12):
+        f.seek(8, 1)
+    elif vt == 8:
+        f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+    elif vt == 9:
+        et, cnt = struct.unpack("<IQ", f.read(12))
+        sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}.get(et)
+        if sz:
+            f.seek(cnt * sz, 1)
+        else:
+            for _ in range(cnt):
+                _skip_gguf_val(f, et)
+
+
+def _peek_gguf_arch(path):
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return ""
+            _, _, nkv = struct.unpack("<IQQ", f.read(20))
+            for _ in range(nkv):
+                k = f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8", errors="replace")
+                vt = struct.unpack("<I", f.read(4))[0]
+                if k == "general.architecture" and vt == 8:
+                    return f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8", errors="replace")
+                _skip_gguf_val(f, vt)
+    except Exception:
+        return ""
+    return ""
+
+
+def _model_arch(path):
+    p = str(path)
+    low = p.lower()
+    if low.endswith(".scoria"):
+        return "qwen4exp"
+    if low.endswith(".gguf"):
+        mod = sys.modules.get("gguf_tokenizer")
+        if mod is not None and hasattr(mod, "peek_gguf_arch"):
+            return mod.peek_gguf_arch(p)
+        return _peek_gguf_arch(p)
+    return ""
+
+
+def _scan_models_dir(base_dir, max_depth=3):
+    from pathlib import Path
+
+    found = []
+    base = Path(base_dir)
+    if not base.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(str(base), followlinks=False):
+        rel = os.path.relpath(dirpath, str(base))
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_SCAN_DIRS and not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
+            )
+        for fn in sorted(filenames):
+            if not _is_model_filename(fn):
+                continue
+            fp = os.path.join(dirpath, fn)
+            if os.path.islink(fp) or not os.path.isfile(fp):
+                continue
+            found.append(Path(fp))
+    return found
+
+
 def web_models():
     from pathlib import Path
 
-    root = Path(A.pack).absolute().parent
-    models = [A.pack]
-    candidates = [Path(p) for p in A.web_model]
-    if not candidates:
+    models = []
+    seen = set()
+
+    def add(p, skip_symlink=True):
+        p = Path(p)
+        if not p.is_file() or (skip_symlink and p.is_symlink()):
+            return
+        if not _is_model_filename(p.name):
+            return
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp in seen:
+            return
+        if _model_arch(rp) not in SUPPORTED_ARCHES:
+            return
+        seen.add(rp)
+        models.append(str(p))
+
+    def scan_roots(roots):
+        dir_seen = set()
+        for d in roots:
+            if not d:
+                continue
+            try:
+                rd = os.path.realpath(d)
+            except OSError:
+                continue
+            if rd in dir_seen:
+                continue
+            dir_seen.add(rd)
+            for p in _scan_models_dir(d, max_depth=3):
+                add(p, skip_symlink=True)
+
+    if A.pack:
+        models.append(A.pack)
+        try:
+            seen.add(Path(A.pack).resolve())
+        except OSError:
+            pass
+
+    for p in A.web_model:
+        add(p, skip_symlink=False)
+
+    if A.models_dir:
+        scan_roots(A.models_dir)
+    elif A.pack is None:
+        scan_roots((WS, ROOT, os.getcwd()))
+    elif not A.web_model:
         # GGUF repositories often keep each quantization in its own directory.
+        root = Path(A.pack).absolute().parent
         roots = [root]
         quant = re.compile(r"(?:UD-)?I?Q[0-9][A-Za-z0-9_-]*")
         if quant.fullmatch(root.name) and root.parent.name.lower().endswith("-gguf"):
             roots.extend(d for d in root.parent.iterdir() if d != root and quant.fullmatch(d.name)
                          and d.is_dir() and not d.is_symlink())
-        candidates = sorted(p for d in roots for p in d.glob("*") if not p.is_symlink())
-    for p in candidates:
-        if p.suffix not in (".gguf", ".scoria") or not p.is_file():
-            continue
-        if p.resolve() == Path(A.pack).resolve() or re.search(r"-(?!00001-)\d{5}-of-\d{5}\.gguf$", p.name):
-            continue
-        if p.suffix == ".gguf":
-            from gguf_tokenizer import peek_gguf_arch
-            if peek_gguf_arch(str(p)) != MODEL_ARCH:
-                continue
-        elif MODEL_ARCH != "qwen4exp":
-            continue
-        models.append(str(p))
+        for d in roots:
+            if d.is_dir():
+                for p in sorted(d.glob("*")):
+                    if not p.is_symlink():
+                        add(p, skip_symlink=True)
     return models
 
 
@@ -176,7 +320,7 @@ class Engine:
         return cmd
 
     def __init__(self):
-        self.cmd = self.command(A)
+        self.cmd = self.command(A) if A.pack else None
         self.p = None
         self.ctx = A.ctx
         self.lock = threading.Lock()
@@ -186,7 +330,8 @@ class Engine:
         self.phase_since = time.monotonic()
         self.phase_detail = {}
         self.last_drained = None   # set by _drain_locked() from the cancelled pass's closing D line (think budget)
-        if not A.lazy_load:
+        self._custom_models = []
+        if A.pack and not A.lazy_load:
             with self.lock:
                 self._start_locked()
         if A.idle_unload > 0:
@@ -194,36 +339,85 @@ class Engine:
             t.start()
 
     @cached_property
-    def models(self):
+    def _base_models(self):
         return web_models()
+
+    @property
+    def models(self):
+        base = list(self._base_models)
+        seen = set(base)
+        for p in getattr(self, "_custom_models", ()):
+            if p not in seen:
+                base.append(p)
+                seen.add(p)
+        return base
 
     def loader(self):
         pack, ctx, kv = A.pack, A.ctx, A.kv
         models = self.models
-        idx = models.index(pack) if pack in models else 0
+        idx = models.index(pack) if (pack is not None and pack in models) else -1
         return dict(models=[os.path.basename(p) for p in models],
-                    model=idx, ctx=ctx, kv=kv, loaded=self.is_loaded())
+                    model=idx, ctx=ctx, kv=kv, loaded=self.is_loaded(),
+                    pack=pack, arch=(MODEL_ARCH if pack else None))
 
     def configure(self, body):
-        global TOK, GEN, STOPS
-        if not isinstance(body, dict) or set(body) != {"model", "ctx", "kv"} or any(
-                type(v) is not int for v in body.values()):
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object with ctx, kv, and model or path")
+        allowed = {"model", "ctx", "kv", "path"}
+        if not set(body).issubset(allowed) or not {"ctx", "kv"}.issubset(body):
             raise ValueError("Expected integer model, ctx and kv")
-        index, ctx, kv = body["model"], body["ctx"], body["kv"]
-        if MODEL_ARCH == "nemochonk" and (ctx > 2048 or kv):
+        if type(body["ctx"]) is not int or type(body["kv"]) is not int:
+            raise ValueError("Expected integer model, ctx and kv")
+        ctx, kv = body["ctx"], body["kv"]
+        raw_path = body.get("path")
+        use_path = False
+        if raw_path is not None:
+            if type(raw_path) is not str:
+                raise ValueError("Invalid model path")
+            raw_path = raw_path.strip()
+            if raw_path:
+                use_path = True
+        if use_path:
+            pack_path = os.path.expanduser(raw_path)
+            if not os.path.isfile(pack_path):
+                raise ValueError(f"Model file not found: {pack_path}")
+            if not _is_model_filename(os.path.basename(pack_path)):
+                raise ValueError(f"Unsupported model file: {os.path.basename(pack_path)}")
+            pack = os.path.abspath(pack_path)
+        else:
+            if "model" not in body or type(body["model"]) is not int:
+                raise ValueError("Expected integer model, ctx and kv")
+            index = body["model"]
+            models = self.models
+            if not 0 <= index < len(models):
+                raise ValueError("Invalid model, context or KV precision")
+            pack = models[index]
+        target_arch = _model_arch(pack)
+        if target_arch not in SUPPORTED_ARCHES:
+            raise ValueError(f"Unsupported model architecture: {target_arch or 'unknown'}")
+        if target_arch == "nemochonk" and (ctx > 2048 or kv):
             raise ValueError("NemoChonk requires automatic KV precision and at most 2048 tokens")
-        if not 0 <= index < len(self.models) or not 256 <= ctx <= 1048576 or kv not in (0, 8, 16):
+        if not 256 <= ctx <= 1048576 or kv not in (0, 8, 16):
             raise ValueError("Invalid model, context or KV precision")
         if {"--ctx", "--kv"}.intersection(shlex.split(A.engine_args)):
             raise ValueError("Move --ctx and --kv out of --engine-args to use the loader")
-        pack = self.models[index]
         args = argparse.Namespace(**vars(A))
         args.pack, args.ctx, args.kv = pack, ctx, kv
+        if target_arch == "nemochonk":
+            args.profile = None
+            args.dflash = ""
+            args.mtp = None
+            args.kv_stream = None
+            args.mmproj = None
+        elif target_arch == "muse-glimmer" and MODEL_ARCH != "muse-glimmer":
+            args.mtp = None
+        elif target_arch == "qwen4exp" and MODEL_ARCH != "qwen4exp":
+            args.dflash = ""
+            args.mmproj = None
         cmd = self.command(args)
-        tokenizer = None
-        if pack != A.pack and MODEL_ARCH != "qwen4exp":
-            from gguf_tokenizer import GgufTokenizer
-            tokenizer = GgufTokenizer(pack)
+        need_runtime = (A.pack is None or target_arch != MODEL_ARCH
+                        or (pack != A.pack and target_arch != "qwen4exp"))
+        runtime = _load_runtime_state(pack, target_arch, args) if need_runtime else None
         with self.lock:
             if cmd != self.cmd:
                 previous = self.cmd, self.ctx
@@ -235,12 +429,19 @@ class Engine:
                 except Exception:
                     self.cmd, self.ctx = previous
                     self.set_phase("unloaded")
-                    if loaded:
+                    if loaded and previous[0]:
                         self._start_locked()
                     raise
                 A.pack, A.ctx, A.kv = pack, ctx, kv
-                if tokenizer is not None:
-                    TOK, GEN, STOPS = tokenizer, dict(tokenizer.default_gen), [tokenizer.eos_id, tokenizer.eot_id]
+                A.profile, A.dflash, A.mtp = args.profile, args.dflash, args.mtp
+                A.kv_stream, A.mmproj = args.kv_stream, args.mmproj
+                if runtime is not None:
+                    _apply_runtime_state(runtime)
+                    _VIS_EMB_CACHE.clear()
+                if use_path and pack not in self.models:
+                    if not hasattr(self, "_custom_models"):
+                        self._custom_models = []
+                    self._custom_models.append(pack)
             else:
                 self._start_locked()
             return self.loader()
@@ -256,6 +457,8 @@ class Engine:
     def _start_locked(self):
         if self.is_loaded():
             return 0.0
+        if not self.cmd:
+            raise RuntimeError("No model selected; use the WebUI model loader")
         self.set_phase("loading")
         t0 = time.monotonic()
         p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -1035,107 +1238,154 @@ def make_stream(thinking, stop=None, tools=None):
     return Stream(thinking, stop=stop, tools=tools)
 
 
-def init(argv=None):
-    """Parse args, load the tokenizer / chat encoder and start the engine (and optional vision encoder)."""
-    global A, TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, ENGINE, VISION, VISION_LIB, VISION_SWAP
-    global VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d, MODEL_ARCH, STOPS
-    ap = build_parser()
-    A = ap.parse_args(argv)
-    if not A.pack:
-        ap.error("the following arguments are required: pack (or pass --setup)")
-    if A.ctx is None:
-        A.ctx = default_ctx(A.profile)
-    A.think_budget = max(0, A.think_budget)   # negative = disabled, same as 0
-    sys.path.insert(0, HERE)
-    from gguf_tokenizer import GgufTokenizer, peek_gguf_arch
-    arch = peek_gguf_arch(A.pack) if A.pack.endswith(".gguf") else ""
-    if arch == "nemochonk":
-        if A.dflash or A.mtp or A.profile or A.kv or A.mmproj or A.kv_stream:
-            raise ValueError("NemoChonk requires the default text-only engine settings")
-        MODEL_ARCH = arch
-        A.ctx = min(A.ctx, 2048)
-        TOK = GgufTokenizer(A.pack)
-        GEN = dict(TOK.default_gen)
-        STOPS = [TOK.eos_id, TOK.eot_id]
-        THINK_O, THINK_C, TOOL_O = 34, 35, -1
-        if A.model_id in ("qwen4-35b-a3b", "scoria-qwen4-35b-a3b"):
-            A.model_id = "nemochonk-nano-95b-a7b"
-        VISION = None
-        ENGINE = Engine()
-        return
-    if arch == "muse-glimmer":
-        MODEL_ARCH = "muse-glimmer"
-        TOK = GgufTokenizer(A.pack)
-        GEN = dict(TOK.default_gen)
-        STOPS = [TOK.eos_id, TOK.eot_id]
-        THINK_O = THINK_C = TOOL_O = -1
-        if A.model_id in ("qwen4-35b-a3b", "scoria-qwen4-35b-a3b"):
-            A.model_id = "muse-glimmer-1.5-30b"
-        VISION = None
-        VISION_LIB = ""
-        VISION_SWAP = 0
-        if A.vision:
+def _init_qwen_vision(pack, args):
+    global VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+    if not args.vision:
+        return None, "", 0
+    vswap = args.vision_swap if args.vision_device == "cuda" else 0
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:
+        from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
+    except ImportError as e:
+        print(f"vision disabled (optional dependency missing: {e}; text serving works normally)",
+              file=sys.stderr, flush=True)
+        return None, "", 0
+    if args.vision_device == "cuda":
+        vlib = args.vision_lib or os.path.join(os.path.dirname(os.path.abspath(args.engine_bin)), "libscoria_vision.so")
+        if os.path.exists(vlib):
+            if vswap <= 0:
+                try:
+                    return VisionEncoder5060M(args.model_dir, vlib, mode=args.vision_mode), vlib, vswap
+                except Exception as e:
+                    print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
+                    return VisionEncoderCPU(args.model_dir, pack), vlib, vswap
+            print(f"5060M vision dynamic-swap enabled (suspend {vswap} layers on image)", flush=True)
+            return None, vlib, vswap
+        print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
+        return VisionEncoderCPU(args.model_dir, pack), "", vswap
+    enc = VisionEncoderCPU(args.model_dir, pack)
+    print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
+    return enc, "", vswap
+
+
+def _load_runtime_state(pack, target_arch, args):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    if target_arch == "nemochonk":
+        from gguf_tokenizer import GgufTokenizer
+        tok = GgufTokenizer(pack)
+        return {
+            "arch": "nemochonk", "tok": tok, "q": None, "gen": dict(tok.default_gen),
+            "stops": [tok.eos_id, tok.eot_id], "think_o": 34, "think_c": 35, "tool_o": -1,
+            "think_budget_ids": [], "tool_call_o": "<tool_call>", "tool_call_c": "</tool_call>",
+            "model_id": DEFAULT_MODEL_IDS["nemochonk"] if args.model_id in _AUTO_MODEL_IDS else args.model_id,
+            "vision": None, "vision_lib": "", "vision_swap": 0,
+        }
+    if target_arch == "muse-glimmer":
+        from gguf_tokenizer import GgufTokenizer
+        tok = GgufTokenizer(pack)
+        vis = None
+        if args.vision:
             from pathlib import Path
-            matches = list(Path(A.pack).parent.glob("mmproj-Muse-Glimmer*.gguf"))
-            if not A.mmproj and len(matches) > 1:
+            matches = list(Path(pack).parent.glob("mmproj-Muse-Glimmer*.gguf"))
+            if not args.mmproj and len(matches) > 1:
                 raise ValueError("multiple Glimmer projectors found, select one with --mmproj")
-            projector = A.mmproj or (matches[0] if matches else None)
+            projector = args.mmproj or (matches[0] if matches else None)
             if projector:
-                if A.vision_device == "cuda":
+                if args.vision_device == "cuda":
                     raise ValueError("use --vision-device 5060m for Glimmer GPU offload")
                 from glimmer_vision import GlimmerVision
-                lib = A.vision_lib or Path(A.engine_bin).with_name("libscoria_glimmer_vision.so")
-                VISION = GlimmerVision(lib, A.pack, projector, A.vision_device, TOK)
-                print(f"Glimmer vision enabled on {A.vision_device} ({projector})", flush=True)
-        ENGINE = Engine()
-        return
-    if A.vision_device == "5060m" or A.mmproj:
+                lib = args.vision_lib or Path(args.engine_bin).with_name("libscoria_glimmer_vision.so")
+                vis = GlimmerVision(lib, pack, projector, args.vision_device, tok)
+                print(f"Glimmer vision enabled on {args.vision_device} ({projector})", flush=True)
+        return {
+            "arch": "muse-glimmer", "tok": tok, "q": None, "gen": dict(tok.default_gen),
+            "stops": [tok.eos_id, tok.eot_id], "think_o": -1, "think_c": -1, "tool_o": -1,
+            "think_budget_ids": [], "tool_call_o": "<tool_call>", "tool_call_c": "</tool_call>",
+            "model_id": DEFAULT_MODEL_IDS["muse-glimmer"] if args.model_id in _AUTO_MODEL_IDS else args.model_id,
+            "vision": vis, "vision_lib": "", "vision_swap": 0,
+        }
+    if args.vision_device == "5060m" or args.mmproj:
         raise ValueError("--mmproj and --vision-device 5060m require Glimmer")
     from transformers import AutoTokenizer
     allow_optional_tokenizer_imports()
-    TOK = AutoTokenizer.from_pretrained(A.model_dir, trust_remote_code=True)
-    sys.path.insert(0, A.model_dir)
-    import encoding_qwen4 as Q
-    GEN = json.load(open(os.path.join(A.model_dir, "generation_config.json")))
-    THINK_O = TOK.tokenize_segment(Q.THINK_O, allow_special=True)[0]
-    THINK_C = TOK.tokenize_segment(Q.THINK_C, allow_special=True)[0]
-    global THINK_BUDGET_IDS
-    THINK_BUDGET_IDS = TOK.tokenize_segment(THINK_BUDGET_NOTE) + [THINK_C]   # the answer follows </think> directly
-    TOOL_O = TOK.tokenize_segment(Q.TOOL_CALL_O, allow_special=True)[0]
-    TOOL_CALL_O = getattr(Q, "TOOL_CALL_O", TOOL_CALL_O)
-    TOOL_CALL_C = getattr(Q, "TOOL_CALL_C", TOOL_CALL_C)
-    ENGINE = Engine()
-    VISION = None
-    VISION_LIB = ""
-    VISION_SWAP = A.vision_swap if A.vision_device == "cuda" else 0
-    if A.vision:
+    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    if args.model_dir not in sys.path:
+        sys.path.insert(0, args.model_dir)
+    import encoding_qwen4 as q_mod
+    gen = json.load(open(os.path.join(args.model_dir, "generation_config.json")))
+    think_o = tok.tokenize_segment(q_mod.THINK_O, allow_special=True)[0]
+    think_c = tok.tokenize_segment(q_mod.THINK_C, allow_special=True)[0]
+    think_budget_ids = tok.tokenize_segment(THINK_BUDGET_NOTE) + [think_c]
+    tool_o = tok.tokenize_segment(q_mod.TOOL_CALL_O, allow_special=True)[0]
+    vis, vlib, vswap = _init_qwen_vision(pack, args)
+    return {
+        "arch": "qwen4exp", "tok": tok, "q": q_mod, "gen": gen, "stops": [IM_END, EOT],
+        "think_o": think_o, "think_c": think_c, "tool_o": tool_o,
+        "think_budget_ids": think_budget_ids,
+        "tool_call_o": getattr(q_mod, "TOOL_CALL_O", "<tool_call>"),
+        "tool_call_c": getattr(q_mod, "TOOL_CALL_C", "</tool_call>"),
+        "model_id": DEFAULT_MODEL_IDS["qwen4exp"] if args.model_id in _AUTO_MODEL_IDS else args.model_id,
+        "vision": vis, "vision_lib": vlib, "vision_swap": vswap,
+    }
+
+
+def _apply_runtime_state(rt):
+    global TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, THINK_BUDGET_IDS
+    global MODEL_ARCH, STOPS, VISION, VISION_LIB, VISION_SWAP
+    MODEL_ARCH = rt["arch"]
+    TOK = rt["tok"]
+    Q = rt["q"]
+    GEN = rt["gen"]
+    STOPS = rt["stops"]
+    THINK_O = rt["think_o"]
+    THINK_C = rt["think_c"]
+    TOOL_O = rt["tool_o"]
+    THINK_BUDGET_IDS = rt["think_budget_ids"]
+    TOOL_CALL_O = rt["tool_call_o"]
+    TOOL_CALL_C = rt["tool_call_c"]
+    A.model_id = rt["model_id"]
+    VISION = rt["vision"]
+    VISION_LIB = rt["vision_lib"]
+    VISION_SWAP = rt["vision_swap"]
+
+
+def init(argv=None):
+    """Parse args, load the tokenizer / chat encoder and start the engine (and optional vision encoder)."""
+    global A, ENGINE
+    ap = build_parser()
+    A = ap.parse_args(argv)
+    if not A.pack and not A.no_model:
+        ap.error("the following arguments are required: pack (or pass --no-model or --setup)")
+    if A.ctx is None:
+        A.ctx = default_ctx(A.profile)
+    A.think_budget = max(0, A.think_budget)   # negative = disabled, same as 0
+    if HERE not in sys.path:
         sys.path.insert(0, HERE)
-        try:
-            from vision_5060m import VisionEncoder5060M, VisionEncoderCPU, compute_mrope_3d
-        except ImportError as e:
-            print(f"vision disabled (optional dependency missing: {e}; text serving works normally)",
-                  file=sys.stderr, flush=True)
-            VISION_SWAP = 0
-        else:
-            if A.vision_device == "cuda":
-                vlib = A.vision_lib or os.path.join(os.path.dirname(os.path.abspath(A.engine_bin)), "libscoria_vision.so")
-                if os.path.exists(vlib):
-                    VISION_LIB = vlib
-                    if VISION_SWAP <= 0:
-                        try:
-                            VISION = VisionEncoder5060M(A.model_dir, vlib, mode=A.vision_mode)
-                        except Exception as e:
-                            print(f"5060M vision encoder unavailable ({e}); falling back to CPU vision", file=sys.stderr, flush=True)
-                            VISION = VisionEncoderCPU(A.model_dir, A.pack)
-                    else:
-                        print(f"5060M vision dynamic-swap enabled (suspend {VISION_SWAP} layers on image)", flush=True)
-                else:
-                    print(f"{vlib} not found; falling back to CPU vision encoder", file=sys.stderr, flush=True)
-                    VISION = VisionEncoderCPU(A.model_dir, A.pack)
-            else:
-                VISION = VisionEncoderCPU(A.model_dir, A.pack)
-            if isinstance(VISION, VisionEncoderCPU):   # printed only when the CPU encoder is the one in use
-                print("CPU vision encoder enabled (lazy-loads on first image; pass --vision-device cuda for 5060M)", flush=True)
+    if not A.pack:
+        _apply_runtime_state({
+            "arch": "qwen4exp", "tok": None, "q": None, "gen": {}, "stops": [IM_END, EOT],
+            "think_o": None, "think_c": None, "tool_o": None, "think_budget_ids": [],
+            "tool_call_o": "<tool_call>", "tool_call_c": "</tool_call>",
+            "model_id": A.model_id, "vision": None, "vision_lib": "", "vision_swap": 0,
+        })
+        ENGINE = Engine()
+        return
+    arch = _model_arch(A.pack)
+    if arch == "nemochonk":
+        if A.dflash or A.mtp or A.profile or A.kv or A.mmproj or A.kv_stream:
+            raise ValueError("NemoChonk requires the default text-only engine settings")
+        A.ctx = min(A.ctx, 2048)
+        _apply_runtime_state(_load_runtime_state(A.pack, "nemochonk", A))
+        ENGINE = Engine()
+        return
+    if arch == "muse-glimmer":
+        _apply_runtime_state(_load_runtime_state(A.pack, "muse-glimmer", A))
+        ENGINE = Engine()
+        return
+    _apply_runtime_state(_load_runtime_state(A.pack, "qwen4exp", A))
+    ENGINE = Engine()
 
 
 def log(rec):
@@ -1172,6 +1422,8 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/v1/scoria/loader":
             return self._json(200, ENGINE.loader())
         if self.path.rstrip("/") in ("/v1/models", "/models"):
+            if A.pack is None:
+                return self._json(200, {"object": "list", "data": []})
             has_vis = bool(VISION is not None or (VISION_SWAP > 0 and VISION_LIB))
             return self._json(200, {"object": "list", "data": [{
                 "id": A.model_id, "object": "model", "owned_by": "scoria",
@@ -1190,7 +1442,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(403, {"error": {"message": "Missing loader header"}})
             try:
                 size = int(self.headers.get("Content-Length", 0))
-                if not 0 < size <= 1024:
+                if not 0 < size <= 4096:
                     self.close_connection = True
                     raise ValueError("Invalid configuration size")
                 body = json.loads(self.rfile.read(size))
@@ -1210,6 +1462,8 @@ class H(BaseHTTPRequestHandler):
             unloaded = ENGINE.unload("http")
             return self._json(200, {"unloaded": unloaded, **ENGINE.status()})
         if path == "/load":
+            if A.pack is None:
+                return self._json(400, {"error": {"message": "No model selected; use the WebUI model loader"}})
             try:
                 load_s = ENGINE.ensure_loaded()
                 return self._json(200, {"load_s": load_s, **ENGINE.status()})
@@ -1217,6 +1471,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(500, {"error": {"message": str(e)}})
         if not path.endswith("/chat/completions"):
             return self._json(404, {"error": "not found"})
+        if A.pack is None:
+            return self._json(503, {"error": {"message": "No model loaded. Open the WebUI to select and load a model."}})
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         except ValueError as e:
@@ -1518,9 +1774,11 @@ def main(argv=None):
         threading.Thread(target=srv.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
-    print(f"scoria serve on http://{A.host}:{A.port}/v1 ({A.model_id}, idle_unload={A.idle_unload}s)", flush=True)
+    label = A.model_id if A.pack else "no model loaded"
+    print(f"scoria serve on http://{A.host}:{A.port}/v1 ({label}, idle_unload={A.idle_unload}s)", flush=True)
     update_check.notify_async()
-    pack_check.notify_async(A.pack, A.profile, hw)
+    if A.pack:
+        pack_check.notify_async(A.pack, A.profile, hw)
     try:
         srv.serve_forever()
     finally:
