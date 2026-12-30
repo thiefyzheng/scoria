@@ -924,6 +924,38 @@ def test_loader_includes_arches_and_scan_skips_pytest_dirs(monkeypatch, tmp_path
     assert p_nano.exists() and p_glimmer.exists()
 
 
+def test_glimmer_missing_vision_lib_fallback_and_explicit_error(monkeypatch, tmp_path, capsys):
+    pack = _write_fake_gguf(tmp_path / "Muse-Glimmer-Q4.gguf", "muse-glimmer")
+    mmproj = _write_fake_gguf(tmp_path / "mmproj-Muse-Glimmer-f16.gguf", "clip")
+    fake_bin = tmp_path / "scoria-serve"
+    fake_bin.touch()
+
+    class _DummyTok:
+        eos_id = 1
+        eot_id = 2
+        default_gen = {}
+
+        def __init__(self, path):
+            self.path = path
+
+    def _boom(lib, *a):
+        raise FileNotFoundError(f"missing {lib}")
+
+    monkeypatch.setitem(sys.modules, "gguf_tokenizer", types.SimpleNamespace(GgufTokenizer=_DummyTok))
+    monkeypatch.setitem(sys.modules, "glimmer_vision", types.SimpleNamespace(GlimmerVision=_boom))
+
+    # Auto-discovered projector with missing .so -> degrades gracefully to text-only
+    args = serve.build_parser().parse_args([str(pack), "--engine-bin", str(fake_bin)])
+    state = serve._load_runtime_state(str(pack), "muse-glimmer", args)
+    assert state["arch"] == "muse-glimmer" and state["vision"] is None
+    assert "Glimmer vision disabled" in capsys.readouterr().err
+
+    # Explicit --mmproj with missing .so -> still raises
+    args_exp = serve.build_parser().parse_args([str(pack), "--engine-bin", str(fake_bin), "--mmproj", str(mmproj)])
+    with pytest.raises(FileNotFoundError):
+        serve._load_runtime_state(str(pack), "muse-glimmer", args_exp)
+
+
 def test_web_models_discovery_filters_shards_helpers_depth_symlinks_and_arches(monkeypatch, tmp_path):
     mdir = tmp_path / "models"
     mdir.mkdir()

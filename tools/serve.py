@@ -1302,10 +1302,14 @@ def _load_runtime_state(pack, target_arch, args):
             if projector:
                 if args.vision_device == "cuda":
                     raise ValueError("use --vision-device 5060m for Glimmer GPU offload")
-                from glimmer_vision import GlimmerVision
-                lib = args.vision_lib or Path(args.engine_bin).with_name("libscoria_glimmer_vision.so")
-                vis = GlimmerVision(lib, pack, projector, args.vision_device, tok)
-                print(f"Glimmer vision enabled on {args.vision_device} ({projector})", flush=True)
+                lib = Path(args.vision_lib or Path(args.engine_bin).with_name("libscoria_glimmer_vision.so"))
+                if not lib.exists() and not args.mmproj and not args.vision_lib:
+                    print(f"Glimmer vision disabled (missing {lib}; text serving works normally)",
+                          file=sys.stderr, flush=True)
+                else:
+                    from glimmer_vision import GlimmerVision
+                    vis = GlimmerVision(lib, pack, projector, args.vision_device, tok)
+                    print(f"Glimmer vision enabled on {args.vision_device} ({projector})", flush=True)
         return {
             "arch": "muse-glimmer", "tok": tok, "q": None, "gen": dict(tok.default_gen),
             "stops": [tok.eos_id, tok.eot_id], "think_o": -1, "think_c": -1, "tool_o": -1,
