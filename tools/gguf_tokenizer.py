@@ -75,6 +75,13 @@ _INKLING2_SPLIT = (
 )
 
 
+_TEKKEN_NUM3 = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
 class GgufTokenizer:
     def __init__(self, gguf_path: str):
         want = {
@@ -127,10 +134,11 @@ class GgufTokenizer:
 
         inkling = meta.get("tokenizer.ggml.pre") == "inkling2"
         tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_fallback=False, ignore_merges=inkling))
-        byte_level = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=not inkling)
-        if inkling:
+        tekken = meta.get("tokenizer.ggml.pre") == "tekken-num3"
+        byte_level = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=not (inkling or tekken))
+        if inkling or tekken:
             tok.pre_tokenizer = pre_tokenizers.Sequence([
-                pre_tokenizers.Split(Regex(_INKLING2_SPLIT), behavior="isolated"), byte_level,
+                pre_tokenizers.Split(Regex(_TEKKEN_NUM3 if tekken else _INKLING2_SPLIT), behavior="isolated"), byte_level,
             ])
         else:
             tok.pre_tokenizer = byte_level
@@ -156,6 +164,8 @@ class GgufTokenizer:
         env = ImmutableSandboxedEnvironment(extensions=["jinja2.ext.do"])
         env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
         env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
+        if self.arch == "nemochonk":
+            env.globals.update(bos_token=tokens[self.bos_id], eos_token=tokens[self.eos_id])
         # Strip HuggingFace-only `{%- generation %}` / `{%- endgeneration %}` tags not in standard Jinja2
         tmpl_src = self.chat_template.replace("{%- generation %}", "").replace("{%- endgeneration %}", "")
         tmpl_src = tmpl_src.replace("{% generation %}", "").replace("{% endgeneration %}", "")
@@ -173,6 +183,12 @@ class GgufTokenizer:
         return self._tok.decode(ids, skip_special_tokens=False)
 
     def render_chat(self, messages, tools=None, reasoning_effort="medium", add_generation_prompt=True):
+        if self.arch == "nemochonk":
+            if tools:
+                raise ValueError("NemoChonk supports text chat only")
+            effort = {"medium": "high", "xhigh": "max"}.get(reasoning_effort, reasoning_effort)
+            return self._tmpl.render(messages=messages, reasoning_effort=effort,
+                                     add_generation_prompt=add_generation_prompt)
         if reasoning_effort not in ("low", "medium", "high", "xhigh"):
             reasoning_effort = "low"
         # Glimmer's Jinja2 template requires tool_call.function.arguments to be a dict, not a JSON string

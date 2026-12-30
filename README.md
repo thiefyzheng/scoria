@@ -41,6 +41,32 @@ End-to-end agentic coding benchmark (real `pi` harness, 5-task multi-file Python
 - **Multimodal & optional second-GPU offload:** 3D mRoPE + OpenAI `image_url` support. Vision (ViT) runs lazily on **CPU by default** (zero XTX VRAM, pure ROCm build with no CUDA dependency), with an optional GPU vision mode (`--vision-device cuda` when built with `-DSCORIA_CUDA=ON`). Second-card prefill offload (`SCORIA_5060M_LAYERS`) is strictly **opt-in** and has only been tested on a secondary NVIDIA GPU (RTX 5060M) so far ([docs/EXP-5060M-COMBINED.md](docs/EXP-5060M-COMBINED.md)).
 - **Dashboard & chat UI:** `tools/dashboard.py` tracks live prefill/decode activity, prefix-cache hit rates, SSD block usage, and VRAM load/unload controls; `tools/chat_ui.py` is a lightweight browser UI with reasoning and tool-call rendering.
 
+## Experimental NemoChonk Nano 95B A7B Preview
+
+Use the first shard of the two-file `UD-Q4_K_XL` release. Scoria opens its sibling
+automatically. This path requires Q8_0 dense weights and MXFP4 experts. The
+`UD-IQ2_XXS` variant uses incompatible quantizations.
+
+```bash
+model=../NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
+build/scoria-run "$model" --ids 1,1000,2000 --gen 6
+python3 tools/serve.py "$model" --port 18096 --effort low
+```
+
+The OpenAI chat endpoint uses model ID `nemochonk-nano-95b-a7b` and the embedded
+Tekken tokenizer and chat template. Supported reasoning efforts are `low`,
+`high` and `max`. Text only, one sequence at a time, up to 2,048 tokens
+including generation. At this length the attention indexer would select the
+entire causal prefix. Longer contexts require sparse selection.
+
+This is a correctness-first implementation. HIP runs matrix products, while the
+CPU handles routing, recurrent state, attention and sampling. Dense matrices
+stay in VRAM after first use. The 50 GiB checkpoint is memory mapped and each
+MoE layer transfers ten selected expert pairs to the GPU per token. Expect
+substantial PCIe traffic. Use a host with at least 64 GiB RAM for testing.
+Each request starts with empty state. There is no prefix cache or speculative
+decoding for this model.
+
 ## Requirements
 
 - **GPU:** Single AMD RX 7900 XTX (24 GiB, `gfx1100`) with ROCm / HIP and `cmake >= 3.21`. No CUDA or second GPU required.

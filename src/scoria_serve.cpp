@@ -35,6 +35,7 @@
 #include "gguf_loader.h"
 #include "glimmer_dflash2.h"
 #include "glimmer_model.h"
+#include "nano.h"
 #include "model.h"
 #include "spec.h"
 
@@ -628,6 +629,23 @@ static void print_usage(FILE* f) {
             "                    [--no-lock] [-h|--help]\n");
 }
 
+static bool poll_cancel() {
+    if (std::cin.rdbuf()->in_avail() <= 0) {
+        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
+        if (poll(&pfd, 1, 0) <= 0) return false;
+        if ((pfd.revents & (POLLHUP | POLLERR)) && !(pfd.revents & POLLIN)) return true;
+        if (!(pfd.revents & POLLIN)) return false;
+    }
+    const int ch = std::cin.peek();
+    if (ch == std::char_traits<char>::eof()) return true;
+    if (ch == 'C') {
+        std::string dummy;
+        std::getline(std::cin, dummy);
+        return true;
+    }
+    return false;
+}
+
 static int serve_glimmer(const std::string& pack, int max_ctx, const std::string& dflash_path) {
     scoria::GlimmerOptions gopt;
     gopt.max_ctx = max_ctx;
@@ -644,22 +662,6 @@ static int serve_glimmer(const std::string& pack, int max_ctx, const std::string
     std::vector<float> v_logits;
     if (df) v_logits.resize((size_t)df->block_size() * V);
 
-    auto poll_cancel = []() -> bool {
-        if (std::cin.rdbuf()->in_avail() <= 0) {
-            struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-            if (poll(&pfd, 1, 0) <= 0) return false;
-            if ((pfd.revents & (POLLHUP | POLLERR)) && !(pfd.revents & POLLIN)) return true;
-            if (!(pfd.revents & POLLIN)) return false;
-        }
-        const int ch = std::cin.peek();
-        if (ch == std::char_traits<char>::eof()) return true;
-        if (ch == 'C') {
-            std::string dummy;
-            std::getline(std::cin, dummy);
-            return true;
-        }
-        return false;
-    };
 
     // Lower bound on safe rewind, including older, longer branches.
     int rewind_floor = 0;
@@ -993,6 +995,9 @@ int main(int argc, char** argv) {
     if (!pack) {
         print_usage(stderr);
         return 2;
+    }
+    if (scoria::peek_arch(pack) == "nemochonk") {
+        return scoria::serve_nano(pack, ctx_set ? opt.max_ctx : 2048, poll_cancel);
     }
     if (scoria::peek_arch(pack) == "muse-glimmer") {
         return serve_glimmer(pack, opt.max_ctx, glimmer_draft);

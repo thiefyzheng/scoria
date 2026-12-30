@@ -953,12 +953,9 @@ void build_job_parts(const GgufState& st, const GgufState::Job& j,
 
 }  // namespace
 
-std::unique_ptr<GgufState> gguf_load(const std::string& path,
-                                     std::string& config_json,
-                                     std::map<std::string, Tensor>& tensors) {
+static std::unique_ptr<GgufState> read_shards(const std::string& path, std::map<std::string, MetaVal>& meta) {
     auto st = std::make_unique<GgufState>();
     const auto shard_paths = find_gguf_shards(path);
-    std::map<std::string, MetaVal> meta;
 
     static const std::set<std::string> kWantMeta = {
         "general.architecture",
@@ -1025,7 +1022,7 @@ std::unique_ptr<GgufState> gguf_load(const std::string& path,
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = br.read_str();
             uint32_t vt = br.read<uint32_t>();
-            if (kWantMeta.count(key)) {
+            if (kWantMeta.count(key) || key.starts_with("nemochonk.")) {
                 MetaVal mv = read_meta_val(br, vt);
                 if (key == "general.alignment") align = (uint64_t)mv.i64;
                 meta[key] = std::move(mv);
@@ -1056,9 +1053,12 @@ std::unique_ptr<GgufState> gguf_load(const std::string& path,
             rt.shard_idx = si;
             uint64_t nelem = 1;
             for (auto d : ti.ne) nelem *= d;
-            auto tinfo = ggml_type_info(ti.type);
+            const bool nano = meta.count("general.architecture") && meta.at("general.architecture").str == "nemochonk";
+            if (nano && ti.type != 0 && ti.type != 8 && ti.type != 39)
+                throw std::runtime_error("NemoChonk requires Q8_0/MXFP4 GGUF (UD-Q4_K_XL), unsupported type " + std::to_string(ti.type));
+            auto tinfo = nano && ti.type == 39 ? TypeInfo{32, 17} : ggml_type_info(ti.type);
             rt.nbytes = (size_t)(nelem / tinfo.blck) * tinfo.bytes;
-            if (data_off + ti.off + rt.nbytes > sh->len)
+            if (data_off > sh->len || ti.off > sh->len - data_off || rt.nbytes > sh->len - data_off - ti.off)
                 throw std::runtime_error("GGUF tensor out of range: " + ti.name);
             rt.data = sh->map + data_off + ti.off;
             st->raw[rt.name] = std::move(rt);
@@ -1066,6 +1066,29 @@ std::unique_ptr<GgufState> gguf_load(const std::string& path,
         st->shards.push_back(std::move(sh));
     }
 
+    return st;
+}
+
+std::unique_ptr<GgufState> load_nano(const std::string& path) {
+    std::map<std::string, MetaVal> meta;
+    auto st = read_shards(path, meta);
+    if (meta["general.architecture"].str != "nemochonk" ||
+        meta["nemochonk.block_count"].i64 != 40 || meta["nemochonk.embedding_length"].i64 != 3072 ||
+        meta["nemochonk.expert_count"].i64 != 512 || meta["nemochonk.expert_used_count"].i64 != 10 ||
+        meta["nemochonk.router_bias_space"].str != "score" ||
+        meta["nemochonk.hyper_connection.count"].i64 != 3 || meta["nemochonk.moe_latent_size"].i64 != 768 ||
+        meta["nemochonk.expert_gating_func"].i64 != 2 || !meta["nemochonk.expert_weights_norm"].i64 ||
+        std::abs(meta["nemochonk.expert_weights_scale"].f64 - 3.16) > 1e-5 ||
+        meta["nemochonk.attention.indexer.top_k"].i64 != 2048)
+        throw std::runtime_error("Expected NemoChonk Nano 95B A7B Preview");
+    return st;
+}
+
+std::unique_ptr<GgufState> gguf_load(const std::string& path,
+                                     std::string& config_json,
+                                     std::map<std::string, Tensor>& tensors) {
+    std::map<std::string, MetaVal> meta;
+    auto st = read_shards(path, meta);
     // Detect architecture
     const std::string arch = meta.count("general.architecture") ? meta["general.architecture"].str : "qwen4exp";
     if (arch == "muse-glimmer") {

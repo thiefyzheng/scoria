@@ -66,6 +66,8 @@ struct GgufState {
 };
 
 // Parse GGUF file (and sibling shards if multi-shard), populate config_json, tensors, and GgufState.
+std::unique_ptr<GgufState> load_nano(const std::string& path);
+
 std::unique_ptr<GgufState> gguf_load(const std::string& path,
                                      std::string& config_json,
                                      std::map<std::string, Tensor>& tensors);

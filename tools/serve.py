@@ -491,6 +491,8 @@ def effort_of(body):
     e = body.get("reasoning_effort")
     if isinstance(body.get("reasoning"), dict):
         e = body["reasoning"].get("effort", e)
+    if MODEL_ARCH == "nemochonk" and e == "max":
+        return e
     if e is None:
         return A.effort
     return {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh",
@@ -723,6 +725,10 @@ class Stream:
             self.n_used += 1
             if t in self.eos:
                 continue
+            if MODEL_ARCH == "nemochonk" and t == THINK_O:
+                self.phase, self.buf, self.sent = "think", [], ""
+                self.counts["think"] += 1
+                continue
             if self.phase == "think" and t == self.think_c:
                 self.phase, self.buf, self.sent = "content", [], ""
                 self.counts["think"] += 1
@@ -946,6 +952,20 @@ def init(argv=None):
     sys.path.insert(0, HERE)
     from gguf_tokenizer import GgufTokenizer, peek_gguf_arch
     arch = peek_gguf_arch(A.pack) if A.pack.endswith(".gguf") else ""
+    if arch == "nemochonk":
+        if A.dflash or A.mtp or A.profile or A.kv or A.mmproj or A.kv_stream:
+            raise ValueError("NemoChonk requires the default text-only engine settings")
+        MODEL_ARCH = arch
+        A.ctx = min(A.ctx, 2048)
+        TOK = GgufTokenizer(A.pack)
+        GEN = dict(TOK.default_gen)
+        STOPS = [TOK.eos_id, TOK.eot_id]
+        THINK_O, THINK_C, TOOL_O = 34, 35, -1
+        if A.model_id in ("qwen4-35b-a3b", "scoria-qwen4-35b-a3b"):
+            A.model_id = "nemochonk-nano-95b-a7b"
+        VISION = None
+        ENGINE = Engine()
+        return
     if arch == "muse-glimmer":
         MODEL_ARCH = "muse-glimmer"
         TOK = GgufTokenizer(A.pack)
@@ -1056,7 +1076,7 @@ class H(BaseHTTPRequestHandler):
             has_vis = bool(VISION is not None or (VISION_SWAP > 0 and VISION_LIB))
             return self._json(200, {"object": "list", "data": [{
                 "id": A.model_id, "object": "model", "owned_by": "scoria",
-                "capabilities": {"vision": has_vis, "reasoning": True, "tools": True},
+                "capabilities": {"vision": has_vis, "reasoning": True, "tools": MODEL_ARCH != "nemochonk"},
             }]})
         if self.path.startswith("/health"):
             return self._json(200, ENGINE.status())
@@ -1094,6 +1114,8 @@ class H(BaseHTTPRequestHandler):
                     tools = []   # the template has no "don't call" switch; not advertising the tools is the closest match
                 stop = norm_stop(body.get("stop"))
                 effort = effort_of(body)
+                if MODEL_ARCH == "nemochonk" and images:
+                    raise ValueError("NemoChonk supports text chat only")
                 prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
                                                  return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
                 if prompt and isinstance(prompt[0], list):
@@ -1218,7 +1240,7 @@ class H(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 budget = A.think_budget if thinking else 0
             budget = max(0, budget)   # negative (CLI or request) = disabled, not "over budget on the first token"
-            if MODEL_ARCH == "muse-glimmer":  # Qwen thought-budget injection uses Qwen-only control tokens
+            if MODEL_ARCH != "qwen4exp":  # Qwen thought-budget injection uses Qwen-only control tokens
                 budget = 0
             if vision_arg is not None:   # the engine consumes the image embeddings file: a resume could not resend it
                 budget = 0
@@ -1311,7 +1333,7 @@ class H(BaseHTTPRequestHandler):
                    "predicted_per_second": n_gen / dec_s, "steps": done.get("steps", 0)}
         log({"t": time.time(), "prompt": len(prompt), **info, **done, "tok_s": round(n_gen / dec_s, 1),
              "phases": st.counts, "tool_calls": len(tool_calls), "temp": temp, "top_p": top_p, "top_k": top_k,
-             "effort": "think" if thinking else "off", "wall_s": round(time.time() - t0, 2),
+             "effort": effort_of(body) if MODEL_ARCH == "nemochonk" else ("think" if thinking else "off"), "wall_s": round(time.time() - t0, 2),
              **({"stop_hit": True} if st.stopped else {}),
              **({"text": text, "ids": list(prompt), "gen": list(gen)} if os.environ.get("SCORIA_LOG_TEXT") else {})})
         try:

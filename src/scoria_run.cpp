@@ -2,6 +2,7 @@
 // and dump the logits of every fed position (for comparison with ref/ref_forward.py).
 // usage: scoria-run PACK --ids 1,2,3 [--gen N] [--dump logits.bin] [--ctx N]
 #include <algorithm>
+#include "nano.h"
 #include <chrono>
 #include <unistd.h>
 #include <hip/hip_runtime.h>
@@ -101,6 +102,15 @@ int main(int argc, char** argv) {
     if (!pack || argc < 3) {
         print_usage(stderr);
         return 2;
+    }
+    if (scoria::peek_arch(pack) == "nemochonk") {
+        if (ids.empty() || gen < 0 || seek || batch || prefill_chunk || n_agents || dflash_path ||
+            kv_set || kv_stream != -1 || cache_g_set || !profile.empty() || ctx <= 0 ||
+            ids.size() + gen > (size_t)std::min(ctx, 2048)) {
+            fprintf(stderr, "NemoChonk supports --ids/--ids-file, --gen, --quiet, --dump and up to 2048 tokens total\n");
+            return 2;
+        }
+        return scoria::run_nano(pack, ids, gen, dump, quiet);
     }
     if (scoria::peek_arch(pack) == "muse-glimmer") {
         const int outputs = n_agents > 0 && gen <= 0 ? 32 : std::max(0, gen);
