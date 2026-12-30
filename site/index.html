@@ -6,7 +6,7 @@
 <title>scoria — GGUF-first RDNA 3 inference engine (RX 7900 XTX)</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
 <link rel="canonical" href="https://scoria.wzh.ng/">
-<meta name="description" content="GGUF-first C++/HIP inference engine for Qwen4-35B-A3B and Muse Glimmer 1.5 30B on AMD RX 7900 XTX (24 GiB, gfx1100). Runs standard GGUFs directly with zero extra disk space: Qwen4 up to 256 tok/s MTP-3 / 5,933 pp, Glimmer 1.5 up to 1,415 pp / 86 tok/s DFlash-2 (7.94s 8K wall vs 9.49s rdna-boosts), plus optional .scoria IQ5 packs.">
+<meta name="description" content="GGUF-first C++/HIP inference engine for Qwen4-35B-A3B and Muse Glimmer 1.5 30B on AMD RX 7900 XTX (24 GiB, gfx1100), built for eGPUs (PCIe 4.0 x4). Runs standard GGUFs directly with zero extra disk space: Qwen4 up to 256 tok/s MTP-3 / 5,933 pp, Glimmer 1.5 up to 1,415 pp / 121.4 tok/s CLI / 147.1 tok/s mixed server (1M ctx), plus optional .scoria IQ5 packs.">
 <style>
 :root{
   --bg:#0e1013;
@@ -107,11 +107,12 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
 <body>
 <div class="wrap">
   <header>
-    <div class="title"><img src="/favicon.svg?v=2" alt="" width="24" height="24">scoria<span class="ver">v0.2.2 &middot; gfx1100</span></div>
+    <div class="title"><img src="/favicon.svg?v=2" alt="" width="24" height="24">scoria<span class="ver">v0.3.0 &middot; gfx1100</span></div>
     <nav class="links">
       <a href="#models">models</a>
       <a href="#qwen4">qwen4</a>
       <a href="#glimmer">glimmer</a>
+      <a href="#egpu">egpu</a>
       <a href="#setup">setup</a>
       <a href="#quality">quality</a>
       <a href="#notes">notes</a>
@@ -123,7 +124,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
   <main>
     <h1>GGUF-first C++/HIP inference engine for Qwen4-35B-A3B &amp; Muse Glimmer 1.5 30B on RX 7900 XTX.</h1>
     <p class="intro">
-      Runs <strong>standard GGUFs directly</strong> &mdash; streamed &amp; repacked into VRAM on the fly with <strong>zero conversion and zero extra disk space</strong> &mdash; for both <strong>Qwen4-35B-A3B</strong> (MoE + MTP-3, up to <strong>1M context</strong>) and <strong>Muse Glimmer 1.5 30B</strong> (dense 30B GQA + DFlash-2, up to <strong>512K context</strong>), plus optional <strong>5.31 bpw <code>.scoria</code> IQ5 packs</strong> for Qwen4.
+      Runs <strong>standard GGUFs directly</strong> &mdash; streamed &amp; repacked into VRAM on the fly with <strong>zero conversion and zero extra disk space</strong> &mdash; for both <strong>Qwen4-35B-A3B</strong> (MoE + MTP-3, up to <strong>1M context</strong>) and <strong>Muse Glimmer 1.5 30B</strong> (dense 30B GQA + DFlash-2, up to <strong>1M context</strong>), plus optional <strong>5.31 bpw <code>.scoria</code> IQ5 packs</strong> for Qwen4.
       No CUDA required on Linux + ROCm. <strong>eGPU / OCuLink / PCIe &times;4 ready:</strong> all layers stay 100% VRAM-resident (~16 KiB/tok over PCIe). Inspired by <a href="https://github.com/jesdga95/basalt">Basalt</a>, built specifically for RDNA 3's
       <code>v_wmma_f32_16x16x16_f16</code> and 96 MiB Infinity Cache.
     </p>
@@ -180,9 +181,9 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     <div class="specs">
       <div><span>Qwen4 GGUF (UD-Q4_K_M)</span><span>5,933 prefill &middot; 256 tok/s MTP-3</span></div>
       <div><span>Qwen4 .scoria (<code>iq5</code>)</span><span>~163 plain &middot; ~209&ndash;290 tok/s MTP</span></div>
-      <div><span>Glimmer 1.5 GGUF (8K / 512)</span><span>1,302 / 1,415 pp &middot; 77&ndash;86 tok/s DFlash-2</span></div>
-      <div><span>Glimmer 1.5 8K wall (128 gen)</span><span>7.94 s vs 11.55 s r689 (9.49 s r536)</span></div>
-      <div><span>long context (24 GiB VRAM)</span><span>1M Qwen4 (KV stream) &middot; 512K Glimmer</span></div>
+      <div><span>Glimmer 1.5 GGUF (512 / 8K / 32K)</span><span>1,415 / 1,302 pp &middot; 121 / 115 / 97 tok/s</span></div>
+      <div><span>Glimmer 1.5 mixed server (16 prompts)</span><span>147.1 tok/s (DFlash-2 + HIP graphs)</span></div>
+      <div><span>long context (24 GiB VRAM)</span><span>1M Qwen4 (KV stream) &middot; 1M Glimmer (INT8)</span></div>
       <div><span>eGPU / PCIe 4.0 &times;4 ready</span><span>zero expert spill (~16 KiB/tok)</span></div>
       <div><span>optional .scoria packs</span><span><a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">48 / 47 GB IQ5 packs on HF</a></span></div>
       <div><span>iq5 quality vs UD-Q4_K_XL</span><span>-13% code KLD &middot; -9% wiki KLD</span></div>
@@ -206,9 +207,9 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
         <p class="meta">Dense 30B, 16:1 GQA + gated attn + 3:1 SWA/Global, Inkling2 tokenizer read from GGUF.</p>
         <dl>
           <dt>formats</dt><dd>direct GGUF (zero conversion)</dd>
-          <dt>speculative</dt><dd>DFlash-2 (86 / 77 tok/s srv &middot; 112 CLI)</dd>
+          <dt>speculative</dt><dd>DFlash-2 (121 / 115 / 97 CLI &middot; 147 srv)</dd>
           <dt>512 / 8K pp</dt><dd>1,415 / 1,302 tok/s (1,362 @ C=512)</dd>
-          <dt>context</dt><dd>512K in 24 GiB VRAM + GPU rewind</dd>
+          <dt>context</dt><dd>1M in 24 GiB VRAM (INT8 global KV)</dd>
           <dt>vision</dt><dd>optional mtmd (CPU or 5060M)</dd>
         </dl>
       </div>
@@ -254,7 +255,20 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
         </tbody>
       </table>
     </div>
-    <p class="note"><strong>Honest trade-off:</strong> Scoria leads prefill by <strong>+32&ndash;68%</strong> (<code>1,415 / 1,302</code> tok/s), leads 8K wall time by <strong>3.6 s</strong> vs <code>r689</code> default (<strong>1.8 s</strong> vs <code>GGML_CUDA_MMB_KQUANT_I8=0</code>, 1-run diag: <code>957.8 / 986.8 pp</code>, <code>109.8 / 88.2 tg</code>, <code>1.693 / 9.765 s</code> wall), and maintains <strong>100% deterministic greedy parity</strong> across plain and draft modes. <code>rdna-boosts r689</code> wins plain decode (<code>48.5 / 47.7</code> vs <code>41.5 / 39.0</code>), DFlash-2 decode (<code>112.7 / 89.9</code> via fewer wasted drafts: 138&ndash;153 vs 224&ndash;231), and 512p wall time (<code>1.737 s</code> vs <code>1.834 s</code>). CLI 3-pair A/B medians at <code>C=256</code> hit <strong>1,310.4 tok/s</strong> 8K prefill (<strong>1.75&times;</strong> over prior Scoria, 9/9 exact token parity) and <strong>111.8 tok/s</strong> on 512/256 (<code>AL=4.81</code>, 16.44 GiB VRAM); <code>--prefill 512</code> hits <strong>1,361.8 tok/s</strong> at 8K. Full data: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/GLIMMER-PERFORMANCE.md">docs/GLIMMER-PERFORMANCE.md</a> &amp; <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/glimmer-engines.csv">glimmer-engines.csv</a>.</p>
+    <p class="note"><strong>Earlier pre-v0.3.0 baseline comparison (<code>ca94115</code> era):</strong> Scoria led prefill by <strong>+32&ndash;68%</strong> (<code>1,415 / 1,302</code> tok/s), led 8K wall time by <strong>3.6 s</strong> vs <code>r689</code> default (<strong>1.8 s</strong> vs <code>GGML_CUDA_MMB_KQUANT_I8=0</code>, 1-run diag: <code>957.8 / 986.8 pp</code>, <code>109.8 / 88.2 tg</code>, <code>1.693 / 9.765 s</code> wall), and maintained <strong>100% deterministic greedy parity</strong> across plain and draft modes, while <code>rdna-boosts r689</code> led decode in that earlier comparison. Full data: <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/GLIMMER-PERFORMANCE.md">docs/GLIMMER-PERFORMANCE.md</a> &amp; <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/glimmer-engines.csv">glimmer-engines.csv</a>.</p>
+
+    <h3>v0.3.0 DFlash-2 + HIP graphs<span class="tag">1M ctx, per-32 INT8 global KV</span></h3>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>prompt</th><th class="num">pre-v0.3.0</th><th class="num">graphs off</th><th class="num">graphs on</th><th class="num">gain</th></tr></thead>
+        <tbody>
+          <tr class="me"><td>512</td><td class="num">88.1 tok/s</td><td class="num">119.0 tok/s</td><td class="num ok">121.4 tok/s</td><td class="num ok">+38%</td></tr>
+          <tr class="me"><td>8192</td><td class="num">67.0 tok/s</td><td class="num">112.2 tok/s</td><td class="num ok">114.9 tok/s</td><td class="num ok">+71%</td></tr>
+          <tr class="me"><td>32768</td><td class="num">36.0 tok/s</td><td class="num">94.8 tok/s</td><td class="num ok">97.1 tok/s</td><td class="num ok">2.70&times;</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Warm CLI 3-run medians (128 greedy tokens, <code>1,048,576</code> context allocated). On the 16-prompt mixed server suite (<code>bench/glimmer_tree.py</code>), v0.3.0 reaches <strong>147.1 tok/s</strong> (coding 132.0, reasoning 146.9, prose 129.6, repetitive 183.9) with 100% deterministic token parity; set <code>SCORIA_GLIMMER_GRAPH=off</code> to disable graphs.</p>
 
     <p class="note"><strong>Older packs (whole pack vs BF16, 6 &times; 512 wiki tokens):</strong> <code>q5-stream</code> (<code>g5u5d5</code>, 5.25 bpw experts, deprecated) KLD 0.0460, top-1 92.0%; <code>g4u5d5</code> (5.00 bpw experts) KLD 0.0610, top-1 90.4%. <code>q5k-max</code> is built from a Q5_K GGUF (not a published pack).</p>
 
@@ -275,6 +289,15 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--rule);display
     <p class="note"><strong>The name, piece by piece:</strong> <code>iqks3</code> = experts in <strong>IQ5_KS</strong> for all <strong>3</strong> projections (gate, up, down) as the base; <code>dk20</code> = <strong>d</strong>own upgraded to IQ5_<strong>K</strong> (5.5 bpw) in the first <strong>20</strong> layers; <code>hcu10</code> = the <strong>h</strong>yper-<strong>c</strong>onnection <code>input_mix_weight_<strong>u</strong>p</code> tensors kept in f16 in the first <strong>10</strong> layers; <code>h6</code> = lm_<strong>h</strong>ead in 6-bit <code>q6g32</code>; <code>mq4</code> = the <strong>M</strong>TP draft layer's experts in <strong>Q4</strong>_K (they only draft, so 4 bits frees 75 MiB of VRAM); <code>i8g64</code> = everything else int8, as in the other packs.</p>
     <p class="note">Code KLD is 13% lower than UD-Q4_K_XL and 17% lower than <code>g5u5d5</code>; wiki KLD 9% and 22% lower (paired per-chunk comparison). Plain decode and MTP verify time match <code>g5u5d5</code> (same card, stock VRAM clock); it runs <code>--profile iq5</code> at 262K. Full recipe, converter command and imatrix: <a href="https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria">model card</a>. The research behind it (GPTQ, Hadamard rotation, calibration, IQK and trellis types, per-layer sweeps): <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/notes/QUANT-RESEARCH.md">QUANT-RESEARCH.md</a>.</p>
 
+    <h2 id="egpu">Built for eGPUs (PCIe 4.0 &times;4 / OCuLink / USB4)</h2>
+    <p class="note">Scoria was developed and benchmarked end-to-end on a single RX 7900 XTX over a <strong>PCIe 4.0 &times;4 (~7 GB/s)</strong> link &mdash; the same bandwidth envelope as OCuLink and USB4 eGPU docks.</p>
+    <ul class="plain">
+      <li><strong>Zero offloading cliff:</strong> Generic engines that spill MoE experts or dense layers across PCIe collapse to ~40&ndash;70 tok/s on &times;4 links. Scoria keeps all 40 Qwen4 layers + MTP (or all 52 Glimmer 1.5 layers + DFlash-2 + up to 1M INT8 global KV) 100% resident in 24 GiB VRAM.</li>
+      <li><strong>Minimal steady-state PCIe traffic:</strong> Qwen4-35B-A3B only fetches its host-RAM PLE lookups (~16 KiB/token); Muse Glimmer 1.5 30B transfers essentially zero weight or KV traffic over PCIe during steady-state decode.</li>
+      <li><strong>Long-context KV streaming flies on &times;4:</strong> For Qwen4 above VRAM KV capacity (up to 1M ctx), sparse QSA attention only reads the top-2048 tokens per step through a direct-mapped GPU hot-group cache in VRAM, sustaining <strong>74.8 tok/s at 1M context</strong> (bit-exact) and <strong>3,782&ndash;5,221 tok/s</strong> long-context prefill.</li>
+      <li><strong>Honest trade-off:</strong> Only cold startup feels the &times;4 link (~6&ndash;7 s <code>.scoria</code> <code>mmap</code> upload, ~10&ndash;15 s direct streaming GGUF repack). Once loaded, steady-state prefill and decode match an internal &times;16 slot; use <code>--cache-dir</code> (SSD prefix cache) and keep <code>--idle-unload 0</code> to avoid repeated reloads.</li>
+    </ul>
+
     <h2 id="setup">Setup (Linux + ROCm &mdash; GGUF-first, optional .scoria)</h2>
     <p class="note"><strong>Already have a Qwen4-35B-A3B or Muse Glimmer 1.5 30B GGUF?</strong> Build and run it directly &mdash; zero conversion, zero extra disk space (in-memory streaming repack on startup; Glimmer loads its Inkling2 tokenizer directly from the GGUF with no <code>--model-dir</code> needed):</p>
     <div class="code"><button class="cp" data-t="c_gguf">copy</button><pre id="c_gguf">git clone https://github.com/thiefyzheng/scoria.git && cd scoria
@@ -284,8 +307,8 @@ pip install -r requirements.txt
 # Qwen4-35B-A3B (MoE + MTP-3)
 python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --model-dir /path/to/tokenizer-dir --profile iq5 --port 8090
 
-# Muse Glimmer 1.5 30B (dense 30B + DFlash-2, 512K context)
-python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 524288 --port 8090</pre></div>
+# Muse Glimmer 1.5 30B (dense 30B + DFlash-2, 1M context)
+python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 1048576 --kv 8 --port 8090</pre></div>
     <p class="note"><strong>Or use the one-liner for optional tuned <code>.scoria</code> packs</strong> (<a href="https://scoria.wzh.ng/install.sh">inspect script</a> &mdash; zero <code>sudo</code>, prompts before downloading):</p>
     <div class="code"><button class="cp" data-t="c0">copy</button><pre id="c0">curl -fsSL https://scoria.wzh.ng/install.sh | bash</pre></div>
     <p class="note">Or pick your host config below for manual commands. Using Claude Code / Pi / Codex / Cursor? Point it at <a href="https://github.com/thiefyzheng/scoria/blob/main/docs/AGENT-SETUP.md">docs/AGENT-SETUP.md</a>.</p>
@@ -332,11 +355,11 @@ python3 convert/convert.py --model /path/to/your-Qwen4-35B-A3B --out custom-q5k.
 
     <h2 id="notes">Implementation Notes</h2>
     <ul class="plain">
-      <li><strong>Muse Glimmer 1.5 30B + DFlash-2:</strong> 16:1 GQA FP16 WMMA Flash Attention (<code>gqa_attn_pf_wmma</code>) + 256-thread <code>v_perm_b32</code> swizzled Q4_K prefill GEMM, single-GPU DFlash-2 speculative decoding with adaptive verify width and exact GPU top-16 selector, built-in GGUF Inkling2 tokenizer, GPU prefix rewind, 512K context in 24 GiB VRAM, and optional <code>mtmd</code> vision (<a href="https://github.com/thiefyzheng/scoria/blob/main/docs/GLIMMER-VISION.md">docs/GLIMMER-VISION.md</a>).</li>
+      <li><strong>Muse Glimmer 1.5 30B + DFlash-2:</strong> 16:1 GQA FP16 WMMA Flash Attention (<code>gqa_attn_pf_wmma</code>) + 256-thread <code>v_perm_b32</code> swizzled Q4_K prefill GEMM, single-GPU DFlash-2 speculative decoding (grouped WMMA verify/draft attention, 8-wave split-K Q4_K GEMM, 16-node greedy tree verification, exact GPU top-16 selector, and HIP graph capture/replay), built-in GGUF Inkling2 tokenizer, GPU prefix rewind, per-image hash prefix reuse, <strong>1M context</strong> in 24 GiB VRAM (per-32 INT8 global KV), and optional <code>mtmd</code> vision (<a href="https://github.com/thiefyzheng/scoria/blob/main/docs/GLIMMER-VISION.md">docs/GLIMMER-VISION.md</a>).</li>
       <li><strong>Host-RAM QSA KV streaming + 8K macro-batch prefill:</strong> Qwen4's 10 QSA layers attend to top-2048 tokens per step. Full FP16/INT8 KV sits in mapped pinned host RAM while indexer keys stay in VRAM, fronted by a direct-mapped GPU hot-group cache. Bit-for-bit identical (<code>0.000e+00</code> max diff) to VRAM-only KV up to 1M context. Prefill runs in 8,192-token macro batches (<code>BM=128</code> grouped MoE) with VRAM KV staging (borrowing MTP experts' VRAM when MTP is loaded and restoring them byte-exact afterward), reaching 5,760 tok/s at 8K and 3,782 tok/s at 250K.</li>
       <li><strong>Serving, think budgets &amp; prefix cache:</strong> <code>tools/serve.py</code> + <code>scoria-serve</code> implement OpenAI streaming chat completions, thinking tags, <code>--think-budget</code> (closes runaway <code>&lt;think&gt;</code> blocks and resumes from KV without re-prefilling), <code>stop</code> sequences, JSON/XML <code>tool_calls</code> (with case-variant name mapping and markup recovery), built-in MTP draft vocab, instant cancel on disconnect, <code>/unload</code> &amp; <code>/load</code>, a 512-token content-addressed SSD prefix cache (saved asynchronously after replies), live pack/update notices, and <code>--update</code>.</li>
       <li><strong>Vision &amp; optional 2nd GPU:</strong> 3D mRoPE + <code>image_url</code> run lazily on CPU directly from the <code>.scoria</code> pack by default (zero XTX VRAM, zero safetensors shards, zero CUDA). Opt-in <code>-DSCORIA_CUDA=ON</code> supports secondary NVIDIA GPU ViT and prefill offload for <code>iq5</code> and <code>g5u5d5</code>/<code>g4u5d5</code> packs (tested on RTX 5060M only).</li>
-      <li><strong>Companion tools:</strong> zero-dependency live telemetry dashboard (<code>tools/dashboard.py</code> on <code>:8095</code>) and browser chat UI (<code>tools/chat_ui.py</code> on <code>:8096</code>).</li>
+      <li><strong>Companion tools:</strong> zero-dependency live telemetry dashboard (<code>tools/dashboard.py</code> on <code>:8095</code>) and browser chat UI (<code>tools/chat_ui.py</code> on <code>:8096</code>) with aligned Chat/Dashboard navigation and a built-in browser model loader (weights, context length up to 1M, KV precision).</li>
     </ul>
   </main>
 
@@ -355,11 +378,11 @@ function update() {
   if (isG) {
     const withDf = st.gmode === "draft";
     document.getElementById("why").textContent = withDf
-      ? "-> direct GGUF + DFlash-2: zero conversion, built-in GGUF Inkling2 tokenizer, 512K ctx in 24 GiB VRAM (~16.4 GiB @ 9K ctx)."
-      : "-> direct GGUF (target-only): zero conversion, built-in GGUF Inkling2 tokenizer, 512K ctx in 24 GiB VRAM (~14.6 GiB @ 9K ctx).";
+      ? "-> direct GGUF + DFlash-2: zero conversion, built-in GGUF Inkling2 tokenizer, 1M ctx in 24 GiB VRAM (INT8 global KV, ~23.25 GiB VRAM)."
+      : "-> direct GGUF (target-only): zero conversion, built-in GGUF Inkling2 tokenizer, 1M ctx in 24 GiB VRAM (INT8 global KV).";
     document.getElementById("c2").textContent = withDf
-      ? `python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \\\n  --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 524288 --port 8090`
-      : `python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --ctx 524288 --port 8090`;
+      ? `python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \\\n  --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --ctx 1048576 --kv 8 --port 8090`
+      : `python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --ctx 1048576 --kv 8 --port 8090`;
     return;
   }
   let pack, prof, why;

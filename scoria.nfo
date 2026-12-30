@@ -3,7 +3,7 @@
   ██╔════╝██╔════╝██╔═══██╗██╔══██╗██║██╔══██╗
   ███████╗██║     ██║   ██║██████╔╝██║███████║   Qwen4-35B-A3B & Muse Glimmer 1.5 30B // gfx1100 // RDNA 3
   ╚════██║██║     ██║   ██║██╔══██╗██║██╔══██║   GGUF-First C++/HIP Inference Engine
-  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.2.2 :: Single AMD Radeon RX 7900 XTX (24 GiB)
+  ███████║╚██████╗╚██████╔╝██║  ██║██║██║  ██║   v0.3.0 :: Single AMD Radeon RX 7900 XTX (24 GiB)
   ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝
 
   ==========================================================================================================
@@ -49,14 +49,14 @@
     Qwen4 GGUF   : 157-167 tok/s plain // 256 tok/s MTP 3 (UD-Q4_K_M) // 5,933 tok/s 8K prefill
     Qwen4 iq5    : ~163 tok/s stock (~174 OC) // ~209 tok/s MTP 3 (24-prompt bench)
     Qwen4 Long   : 5,221 / 4,597 / 3,782 tok/s @ 61K / 131K / 250K // 1M ctx: 74.8 tok/s (22.3 GiB)
-    Glimmer 1.5  : 1,415 / 1,302 pp tok/s @ 512/8K // 86.3 / 77.3 tg tok/s DFlash-2 (UD-Q4_K_XL)
-    Glimmer Wall : 7.94 s 8K wall (128 gen) vs 11.55 s r689 (9.49 s r536) // 512K ctx in 24 GiB
+    Glimmer 1.5  : 1,415 / 1,302 pp @ 512/8K // 121.4 / 114.9 / 97.1 tg @ 512/8K/32K (DFlash-2)
+    Glimmer 1M   : 147.1 tok/s mixed suite // 1M ctx in 24 GiB (INT8 global KV, ~23.25 GiB VRAM)
 
   [ QUICK START ]
     $ git clone https://github.com/thiefyzheng/scoria.git && cd scoria
     $ cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 && cmake --build build -j
     $ python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --profile iq5
-    $ python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash.gguf --ctx 524288
+    $ python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --dflash /path/to/dflash.gguf --ctx 1048576 --kv 8
     $ python3 tools/serve.py --setup       # or download optional tuned .scoria packs
     $ python3 tools/serve.py --update      # pull + rebuild later; the server tells you when one is out
 

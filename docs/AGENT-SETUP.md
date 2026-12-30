@@ -2,13 +2,13 @@
 
 Want your coding agent (**Claude Code, Pi, Codex, Cursor, Aider, Antigravity**) to install, build, download weights, and smoke-test `scoria` for you? Paste this prompt into your agent inside the cloned `scoria` directory:
 
-> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading the ~48 GB (44.7 GiB) weight pack.
+> Read `docs/AGENT-SETUP.md` and follow every step to set up `scoria` on this Linux machine. Ask me before running any `sudo` command or downloading large weight files (`.scoria` packs are ~48 GB / 44.7 GiB).
 
 ---
 
 ## Runbook for AI Agents
 
-Follow these steps in order. Do **not** run `sudo` or download the ~48 GB (44.7 GiB) `.scoria` pack without asking the user to confirm first.
+Follow these steps in order. Do **not** run `sudo` or download large weight files / the ~48 GB (44.7 GiB) `.scoria` pack without asking the user to confirm first. Scoria is **GGUF-first**: if the user already has a Qwen4-35B-A3B or Muse Glimmer 1.5 30B GGUF, use **Option A** in Step 4 with zero conversion and zero extra disk space; otherwise use **Option B** for the optional tuned Qwen4 `.scoria` pack.
 
 ### Step 1: Hardware & Linux Preflight
 Run the built-in hardware scanner in dry-run mode:
@@ -53,7 +53,23 @@ pip install -r requirements.txt
 pip install huggingface_hub
 ```
 
-### Step 4: Download the Recommended `.scoria` Pack + Tokenizer Files
+### Step 4: Model Weights (GGUF-first, or optional `.scoria` pack)
+
+#### Option A: Existing GGUF (zero conversion, zero extra disk space)
+Point `tools/serve.py` directly at any single- or multi-shard `qwen4exp` or `muse-glimmer` GGUF:
+
+```bash
+# Muse Glimmer 1.5 30B + DFlash-2 (1M context with INT8 global KV, tokenizer embedded in GGUF)
+python3 tools/serve.py /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+    --dflash /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+    --ctx 1048576 --kv 8 --port 8090
+
+# Qwen4-35B-A3B GGUF (pass the first shard if multi-shard)
+python3 tools/serve.py /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --model-dir /path/to/tokenizer-dir --profile iq5 --port 8090
+```
+
+#### Option B: Download the Optional Tuned Qwen4 `.scoria` Pack + Tokenizer Files
 Use the pack and `--profile` recommended by `python3 tools/serve.py --setup --dry-run`:
 
 | Detected Host | Pack | Preset | Notes |
