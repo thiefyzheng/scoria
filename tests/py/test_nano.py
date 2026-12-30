@@ -42,9 +42,10 @@ def test_nano_expert_cache(tmp_path):
 
     cmd = [str(ROOT / "build/scoria-run"), os.environ["SCORIA_NANO_GGUF"],
            "--ids", "1,1000,2000,1032,1049,1046,1390,18135,55960", "--quiet"]
-    for mib in (0, 4, 4096):
-        dump = tmp_path / str(mib)
-        env = dict(os.environ, SCORIA_NANO_CACHE_STATS="1", SCORIA_NANO_CACHE_MIB=str(mib))
+    for mib, overlap in ((0, 0), (4, 1), (32, 1), (4096, 0), (4096, 1)):
+        dump = tmp_path / f"{mib}-{overlap}"
+        env = dict(os.environ, SCORIA_NANO_CACHE_STATS="1", SCORIA_NANO_CACHE_MIB=str(mib),
+                   SCORIA_NANO_OVERLAP=str(overlap))
         run = subprocess.run(cmd + ["--dump", str(dump)], check=True, env=env, capture_output=True, text=True)
         stats = re.findall(r"hits=(\d+) misses=(\d+) bytes=(\d+) evictions=(\d+)", run.stderr)
         assert len(stats) == 9
@@ -57,8 +58,8 @@ def test_nano_expert_cache(tmp_path):
             assert all(row[0] == "0" and row[3] == "0" for row in stats)
         else:
             assert dump.read_bytes() == baseline
-            if mib == 4:
-                assert int(stats[0][3]) == 279
+            if mib in (4, 32):
+                assert int(stats[0][3]) == (279 if mib == 4 else 270)
                 assert all(row[0] == "0" for row in stats)
             else:
                 assert any(int(row[0]) > 0 for row in stats)

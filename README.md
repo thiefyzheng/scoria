@@ -59,8 +59,9 @@ Tekken tokenizer and chat template. Supported reasoning efforts are `low`,
 including generation. At this length the attention indexer would select the
 entire causal prefix. Longer contexts require sparse selection.
 
-HIP runs matrix products. The CPU handles routing, recurrent state, attention
-and sampling. Use a host with at least 64 GiB RAM for the memory-mapped
+HIP runs matrix products, recurrent updates, multi-query attention and
+feed-forward activations. The CPU handles expert selection, residual stream
+mixing, routed output reduction and sampling. Use a host with at least 64 GiB RAM for the memory-mapped
 checkpoint. Each request starts with empty sequence state. There is no prefix
 cache or speculative decoding for this model.
 
@@ -74,12 +75,18 @@ recently used pair is evicted when the cache is full.
   disables caching). Scoria reserves room for dense matrices and 2 GiB of
   headroom, rounds down to whole slots, and halves the allocation on GPU
   out-of-memory errors. Check stderr for actual capacity.
+- `SCORIA_NANO_OVERLAP=1` (default) stages missed pairs in 31.875 MiB of
+  pinned RAM on a separate HIP stream. Resident pairs run in groups while
+  the next copy is in flight. Set to `0` for synchronous transfers. Caches
+  smaller than ten pairs always use synchronous transfers.
 - `SCORIA_NANO_CACHE_STATS=1` writes hits, misses, expert transfer bytes,
   evictions and per-layer hit/miss counts to stderr after each token.
 
 Run the GPU checks and compare two identical greedy requests in each mode:
 
 ```bash
+cmake --build build --target test_nano
+build/test_nano
 SCORIA_NANO_GGUF="$model" pytest -q tests/py/test_nano.py
 python3 bench/nano_cache.py "$model" --mib 16384 --tokens 48
 ```
@@ -87,6 +94,8 @@ python3 bench/nano_cache.py "$model" --mib 16384 --tokens 48
 The benchmark excludes the first generated token from decode throughput
 because prefill produces it. Pass two repeats the same routes and measures
 warm-cache reuse. Results depend on the prompt, available VRAM and PCIe link.
+
+For a cross-engine comparison, see [Nano benchmarks](docs/NANO.md).
 
 ## Requirements
 

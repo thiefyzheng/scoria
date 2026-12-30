@@ -1,6 +1,7 @@
 // NemoChonk Nano 95B Preview. Single-sequence reference path. Keep dense matrices
 // on device and stage only the ten selected experts from each mmap'd bank.
 #include "nano.h"
+#include "kernels/nano.h"
 #include "gguf_loader.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -36,20 +37,42 @@ struct Buffer {
     Buffer& operator=(const Buffer&) = delete;
 };
 
-// One wave per output. MXFP4 packs elements i and i+16 into one byte.
+// Four wave32 rows per block on gfx1100. Passing the resident pointers
+// by value avoids a separate descriptor upload for each group of experts.
+struct ExpertGroup { const uint8_t* pairs[10]{}; };
+
+template<int width>
+__global__ void expert_product(ExpertGroup group, const float* x, float* out) {
+    constexpr bool up = width == 768;
+    constexpr int rows = up ? 4096 : 768;
+    const auto* w = group.pairs[blockIdx.y] + (up ? 0 : 4096*768/32*17);
+    if (!up) x += blockIdx.y*width;
+    int lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
+    float sum = 0;
+    for (int i = lane; i < width; i += 32) {
+        const auto* b = w + (row*width + i)/32*17;
+        int code = (b[1 + lane%16] >> (lane < 16 ? 0 : 4)) & 15;
+        constexpr float levels[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+        float a = ldexpf(levels[code & 7], int(b[0]) - 127);
+        sum += ((code & 8) ? -a : a) * x[i];
+    }
+    for (int d = 16; d; d /= 2) sum += __shfl_down(sum, d, 32);
+    if (!lane) {
+        if (up) {
+            sum = 16.f * tanhf(fmaxf(0.f, sum)/16.f);
+            sum *= sum;
+        }
+        out[blockIdx.y*rows + row] = sum;
+    }
+}
+
 __global__ void product(const uint8_t* w, int type, int width, const float* x, float* out) {
     int lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
     float sum = 0;
     for (int i = lane; i < width; i += 32) {
         size_t index = size_t(row) * width + i;
         float a;
-        if (type == 39) {
-            const auto* b = w + index / 32 * 17;
-            int code = (b[1 + lane % 16] >> (lane < 16 ? 0 : 4)) & 15;
-            constexpr float levels[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
-            a = ldexpf(levels[code & 7], int(b[0]) - 127);
-            if (code & 8) a = -a;
-        } else if (type == 8) {
+        if (type == 8) {
             const auto* b = w + index / 32 * 34;
             a = float(*reinterpret_cast<const _Float16*>(b)) * int8_t(b[2 + lane]);
         } else {
@@ -74,11 +97,48 @@ void normalize(float* x, int n, const float* weight = nullptr) {
 float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 
 struct History {
-    Vec conv, state, keys, values;
+    Buffer storage;
+    int pos = 0;
+
+    float* next(size_t floats) {
+        if (pos >= 2048) throw std::runtime_error("Nano history exhausted");
+        if (!storage.p) check(hipMalloc(&storage.p, floats*sizeof(float)));
+        if (!pos) check(hipMemsetAsync(storage.p, 0, floats*sizeof(float)));
+        ++pos;
+        return reinterpret_cast<float*>(storage.p);
+    }
 };
 
-// Each slot owns both MXFP4 projections. Only one FFN runs at a time and
-// its final device-to-host copy completes before another slot can be reused.
+// Use a nonblocking transfer stream with one pinned host slice per routed
+// expert. The compute stream waits only for the pair it is about to consume.
+struct Transfers {
+    hipStream_t stream = nullptr;
+    hipEvent_t ready = nullptr;
+    uint8_t* pinned = nullptr;
+
+    void init(size_t bytes) {
+        check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+        check(hipEventCreateWithFlags(&ready, hipEventDisableTiming));
+        auto status = hipHostMalloc(&pinned, bytes);
+        if (status == hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            pinned = nullptr;
+            fprintf(stderr, "NemoChonk: pinned staging unavailable, using synchronous copies\n");
+        } else check(status);
+    }
+
+    ~Transfers() {
+        if (stream) {
+            (void)hipStreamSynchronize(stream);
+            (void)hipStreamDestroy(stream);
+        }
+        if (ready) (void)hipEventDestroy(ready);
+        if (pinned) (void)hipHostFree(pinned);
+    }
+};
+
+// A layer selects ten distinct IDs. With >=10 slots, LRU cannot evict a
+// member of the current group before its final synchronous result download.
 struct ExpertCache {
     static constexpr size_t matrix = 4096 * 768 / 32 * 17;
     static constexpr size_t pair = 2 * matrix;
@@ -87,6 +147,7 @@ struct ExpertCache {
     std::list<Entry> lru;
     std::vector<std::list<Entry>::iterator> index;
     Buffer slab;
+    Transfers transfers;
     size_t capacity = 0;
     bool trace = false;
     unsigned hits[40]{}, misses[40]{}, evictions = 0;
@@ -116,11 +177,20 @@ struct ExpertCache {
             capacity /= 2;
         }
         for (size_t slot = 0; slot < capacity; ++slot) lru.push_back({-1, slot});
+        const char* overlap = std::getenv("SCORIA_NANO_OVERLAP");
+        if (overlap && std::string_view(overlap) != "0" && std::string_view(overlap) != "1")
+            throw std::runtime_error("SCORIA_NANO_OVERLAP must be 0 or 1");
+        if (capacity >= 10 && (!overlap || std::string_view(overlap) == "1"))
+            transfers.init(10*pair);
         fprintf(stderr, "NemoChonk expert cache: %zu slots (%.1f MiB)\n", capacity, capacity*pair/double(MiB));
     }
 
-    uint8_t* get(int layer, int expert, const GgufRawTensor& up, const GgufRawTensor& down) {
-        if (layer < 0 || layer >= 40 || expert < 0 || expert >= 512)
+    bool resident(int layer, int expert) const {
+        return index.at(layer*512 + expert) != lru.end();
+    }
+
+    uint8_t* get(int rank, int layer, int expert, const GgufRawTensor& up, const GgufRawTensor& down) {
+        if (layer < 0 || layer >= 40 || expert < 0 || expert >= 512 || rank < 0 || rank >= 10)
             throw std::runtime_error("invalid expert cache key");
         if (!capacity) {
             if (trace) ++misses[layer];
@@ -141,9 +211,18 @@ struct ExpertCache {
             victim->key = -1;
         }
         auto* dst = slab.p + victim->slot*pair;
-        check(hipMemcpy(dst, up.data + expert*matrix, matrix, hipMemcpyHostToDevice));
-        check(hipMemcpy(dst + matrix, down.data + expert*matrix, matrix, hipMemcpyHostToDevice));
-        // Publish only after both transfers succeed.
+        auto& copy = transfers;
+        if (copy.pinned) {
+            auto* host = copy.pinned + rank*pair;
+            std::memcpy(host, up.data + expert*matrix, matrix);
+            std::memcpy(host + matrix, down.data + expert*matrix, matrix);
+            check(hipMemcpyAsync(dst, host, pair, hipMemcpyHostToDevice, copy.stream));
+            check(hipEventRecord(copy.ready, copy.stream));
+            check(hipStreamWaitEvent(nullptr, copy.ready, 0));
+        } else {
+            check(hipMemcpy(dst, up.data + expert*matrix, matrix, hipMemcpyHostToDevice));
+            check(hipMemcpy(dst + matrix, down.data + expert*matrix, matrix, hipMemcpyHostToDevice));
+        }
         victim->key = key;
         it = victim;
         lru.splice(lru.begin(), lru, victim);
@@ -168,7 +247,7 @@ struct ExpertCache {
 struct Nano {
     std::unique_ptr<GgufState> model;
     std::map<string, Buffer> dense;
-    Buffer staging{ExpertCache::matrix}, input{12288 * sizeof(float)}, output{262144 * sizeof(float)};
+    Buffer staging{ExpertCache::pair}, input{12288 * sizeof(float)}, output{262144 * sizeof(float)};
     ExpertCache cache;
     History history[40];
     Vec streams = Vec(3072 * 3);
@@ -198,28 +277,34 @@ struct Nano {
         if (t.nbytes != expected) throw std::runtime_error("invalid byte count for " + t.name);
     }
 
-    Vec mm(string name, const Vec& x, int rows, int expert = -1, uint8_t* resident = nullptr) {
+    uint8_t* device(const GgufRawTensor& t) {
+        auto [it, fresh] = dense.try_emplace(t.name, t.nbytes);
+        if (fresh) check(hipMemcpy(it->second.p, t.data, t.nbytes, hipMemcpyHostToDevice));
+        return it->second.p;
+    }
+
+    const float* device_weights(string name, size_t count) {
+        weights(name, count);
+        return reinterpret_cast<const float*>(device(tensor(name)));
+    }
+
+    void project(string name, const float* x, int width, float* dst, int rows) {
         auto& t = tensor(name);
-        int width = x.size();
-        validate(t, width, rows, expert >= 0);
-        uint8_t* ptr = resident;
-        if (expert >= 0) {
-            if (!ptr) {
-                ptr = staging.p;
-                check(hipMemcpy(ptr, t.data + ExpertCache::matrix * expert,
-                                ExpertCache::matrix, hipMemcpyHostToDevice));
-            }
-        } else {
-            auto [it, fresh] = dense.try_emplace(t.name, t.nbytes);
-            ptr = it->second.p;
-            if (fresh) check(hipMemcpy(ptr, t.data, t.nbytes, hipMemcpyHostToDevice));
-        }
-        check(hipMemcpy(input.p, x.data(), width * sizeof(float), hipMemcpyHostToDevice));
-        product<<<rows/4,128>>>(ptr, t.type, width, (float*)input.p, (float*)output.p);
+        validate(t, width, rows, false);
+        product<<<rows/4,128>>>(device(t), t.type, width, x, dst);
         check(hipGetLastError());
+    }
+
+    Vec download(const float* ptr, int rows) {
         Vec y(rows);
-        check(hipMemcpy(y.data(), output.p, rows * sizeof(float), hipMemcpyDeviceToHost));
+        check(hipMemcpy(y.data(), ptr, rows*sizeof(float), hipMemcpyDeviceToHost));
         return y;
+    }
+
+    Vec mm(string name, const Vec& x, int rows) {
+        check(hipMemcpy(input.p, x.data(), x.size()*sizeof(float), hipMemcpyHostToDevice));
+        project(name, reinterpret_cast<float*>(input.p), x.size(), reinterpret_cast<float*>(output.p), rows);
+        return download(reinterpret_cast<float*>(output.p), rows);
     }
 
     Vec read(string name, string norm) {
@@ -240,83 +325,85 @@ struct Nano {
         }
     }
 
-    Vec recurrent(const Vec& x, History& h) {
-        Vec qkv = mm("attn_q", x, 3072);
-        auto append = [&](const Vec& v) { qkv.insert(qkv.end(), v.begin(), v.end()); };
-        append(mm("attn_k", x, 9216));
-        append(mm("attn_v", x, 4608));
-        auto filter = weights("ssm_conv1d", 4*16896);
-        h.conv.resize(3*16896);
-        for (int i = 0; i < 16896; ++i) {
-            float* c = &h.conv[3*i];
-            float z = dot(c, filter+4*i, 3) + qkv[i]*filter[4*i+3];
-            c[0] = c[1]; c[1] = c[2]; c[2] = qkv[i];
-            qkv[i] = z * sigmoid(z);
+    Vec mixer(const Vec& x, History& h, bool recurrent) {
+        auto* src = reinterpret_cast<float*>(input.p);
+        auto* q = reinterpret_cast<float*>(output.p);
+        check(hipMemcpy(src, x.data(), 3072*sizeof(float), hipMemcpyHostToDevice));
+        if (recurrent) {
+            constexpr int channels = 16896;
+            float* hist = h.next(3*channels + 24*64*128);
+            auto* gate = q + channels;
+            auto* alpha = gate + 1536;
+            auto* beta = alpha + 24;
+            project("attn_q", src, 3072, q, 3072);
+            project("attn_k", src, 3072, q+3072, 9216);
+            project("attn_v", src, 3072, q+12288, 4608);
+            project("attn_gate", src, 3072, gate, 1536);
+            project("ssm_alpha", src, 3072, alpha, 24);
+            project("ssm_beta", src, 3072, beta, 72);
+            nano::conv<<<channels/128,128>>>(q, hist, device_weights("ssm_conv1d", 4*channels));
+            nano::delta<<<384,128>>>(q, hist+3*channels, gate, alpha, beta,
+                                    device_weights("ssm_dt.bias", 24), device_weights("ssm_a", 24));
+            nano::gate_norm<<<24,32>>>(gate, device_weights("ssm_norm", 1536));
+            project("attn_output", gate, 1536, src, 3072);
+        } else {
+            auto* keys = h.next(2*2048*256);
+            auto* values = keys + 2048*256;
+            int offset = (h.pos-1)*256;
+            project("attn_q", src, 3072, q, 4096);
+            project("attn_k", src, 3072, keys+offset, 256);
+            project("attn_v", src, 3072, values+offset, 256);
+            nano::attention<<<16,256>>>(q, keys, values, h.pos, q+4096);
+            project("attn_output", q+4096, 4096, src, 3072);
         }
-        Vec gate = mm("attn_gate", x, 1536);
-        Vec alpha = mm("ssm_alpha", x, 24), beta = mm("ssm_beta", x, 72);
-        auto dt = weights("ssm_dt.bias", 24), a = weights("ssm_a", 24);
-        auto norm = weights("ssm_norm", 1536);
-        h.state.resize(24*64*128);
-        for (int head = 0; head < 24; ++head) {
-            float* q = &qkv[head*128];
-            normalize(q, 128);
-            float u = alpha[head] + dt[head];
-            float decay = expf(a[head] * (std::max(u, 0.f) + log1pf(expf(-fabsf(u)))));
-            // Three ordered rank-one updates share one decay and one final query.
-            for (int r = 0; r < 3; ++r) {
-                int j = r*24 + head;
-                float* k = &qkv[3072+j*128];
-                normalize(k, 128);
-                float b = sigmoid(beta[j]);
-                for (int v = 0; v < 64; ++v) {
-                    int idx = head*64 + v;
-                    float* s = &h.state[idx*128];
-                    if (!r) for (int l = 0; l < 128; ++l) s[l] *= decay;
-                    float delta = b * (qkv[12288+j*64+v] - dot(s, k, 128));
-                    for (int l = 0; l < 128; ++l) s[l] += k[l]*delta;
-                    if (r == 2) gate[idx] *= sigmoid(gate[idx]) * dot(s, q, 128) / sqrtf(128.f);
-                }
+        return download(src, 3072);
+    }
+
+    Vec ffn(const Vec& x, string suffix) {
+        int hidden = suffix.empty() ? 12288 : 4096;
+        auto* src = reinterpret_cast<float*>(input.p);
+        auto* tmp = reinterpret_cast<float*>(output.p);
+        check(hipMemcpy(src, x.data(), x.size()*sizeof(float), hipMemcpyHostToDevice));
+        project("ffn_up"+suffix, src, x.size(), tmp, hidden);
+        nano::activate<<<hidden/128,128>>>(tmp);
+        project("ffn_down"+suffix, tmp, hidden, src, x.size());
+        return download(src, x.size());
+    }
+
+    Vec experts(const Vec& latent, int layer, const int* order) {
+        auto& up = tensor("ffn_up_exps");
+        auto& down = tensor("ffn_down_exps");
+        validate(up, 768, 4096, true);
+        validate(down, 4096, 768, true);
+        auto* src = reinterpret_cast<float*>(input.p);
+        auto* tmp = reinterpret_cast<float*>(output.p);
+        auto* out = tmp+10*4096;
+        ExpertGroup group;
+        int begin = 0;
+        auto flush = [&](int end) {
+            if (end == begin) return;
+            expert_product<768><<<dim3(1024, end-begin),128>>>(group, src, tmp);
+            expert_product<4096><<<dim3(192, end-begin),128>>>(group, tmp, out+begin*768);
+            begin = end;
+        };
+        check(hipMemcpy(src, latent.data(), 768*sizeof(float), hipMemcpyHostToDevice));
+        constexpr size_t bytes = ExpertCache::matrix;
+        for (int j = 0; j < 10; ++j) {
+            int e = order[j];
+            // Dispatch the previous group before queuing a wait on this miss.
+            if (cache.capacity < 10 || !cache.resident(layer, e)) flush(j);
+            if (j && cache.capacity < 10) check(hipStreamSynchronize(nullptr));
+            auto* pair = cache.get(j, layer, e, up, down);
+            if (!pair) {
+                pair = staging.p;
+                check(hipMemcpy(pair, up.data + e*bytes, bytes, hipMemcpyHostToDevice));
+                check(hipMemcpy(pair+bytes, down.data + e*bytes, bytes, hipMemcpyHostToDevice));
             }
-            normalize(&gate[head*64], 64, norm+head*64);
+            group.pairs[j-begin] = pair;
         }
-        return mm("attn_output", gate, 3072);
-    }
-
-    Vec attention(const Vec& x, History& h) {
-        // For <= 2048 tokens the indexer's top-k includes the whole causal prefix.
-        auto q = mm("attn_q", x, 4096);
-        auto k = mm("attn_k", x, 256), v = mm("attn_v", x, 256);
-        h.keys.insert(h.keys.end(), k.begin(), k.end());
-        h.values.insert(h.values.end(), v.begin(), v.end());
-        Vec y(4096), scores(h.keys.size()/256);
-        for (int head = 0; head < 16; ++head) {
-            for (size_t j = 0; j < scores.size(); ++j)
-                scores[j] = dot(&q[256*head], &h.keys[256*j], 256)/16.f;
-            float peak = *std::max_element(scores.begin(), scores.end()), sum = 0;
-            for (auto& s : scores) { s = expf(s-peak); sum += s; }
-            for (size_t j = 0; j < scores.size(); ++j)
-                for (int d = 0; d < 256; ++d)
-                    y[256*head+d] += scores[j]/sum * h.values[256*j+d];
-        }
-        return mm("attn_output", y, 3072);
-    }
-
-    Vec ffn(const Vec& x, string suffix, int expert = -1, int layer = -1) {
-        uint8_t* pair = nullptr;
-        if (expert >= 0) {
-            auto& up = tensor("ffn_up_exps");
-            auto& down = tensor("ffn_down_exps");
-            validate(up, 768, 4096, true);
-            validate(down, 4096, 768, true);
-            pair = cache.get(layer, expert, up, down);
-        }
-        Vec y = mm("ffn_up"+suffix, x, suffix.empty() ? 12288 : 4096, expert, pair);
-        for (float& v : y) {
-            v = 16.f * tanhf(std::max(0.f, v) / 16.f);
-            v *= v;
-        }
-        return mm("ffn_down"+suffix, y, x.size(), expert, pair ? pair + ExpertCache::matrix : nullptr);
+        flush(10);
+        check(hipGetLastError());
+        return download(out, 10*768);
     }
 
     Vec moe(const Vec& x, const Vec& shortcut, int layer) {
@@ -331,10 +418,10 @@ struct Nano {
         float sum = 0;
         for (int j = 0; j < 10; ++j) sum += prob[order[j]];
         Vec latent = mm("ffn_latent_down", shortcut, 768), routed(768);
+        auto y_all = experts(latent, layer, order);
         for (int j = 0; j < 10; ++j) {
             int e = order[j];
-            auto y = ffn(latent, "_exps", e, layer);
-            for (int i = 0; i < 768; ++i) routed[i] += y[i]*prob[e]*3.16f/sum;
+            for (int i = 0; i < 768; ++i) routed[i] += y_all[768*j+i]*prob[e]*3.16f/sum;
         }
         normalize(routed.data(), 768, weights("ffn_routed_norm", 768));
         auto y = mm("ffn_latent_up", routed, 3072);
@@ -356,7 +443,7 @@ struct Nano {
             x = read("attn", "attn_norm");
             Vec shortcut;
             if (has("hc_moe_read")) shortcut = read("moe", "ffn_pre_exp_norm");
-            write("attn", has("ssm_a") ? recurrent(x, history[i]) : attention(x, history[i]));
+            write("attn", mixer(x, history[i], has("ssm_a")));
             if (has("ffn_norm")) {
                 x = read("ffn", "ffn_norm");
                 write("ffn", shortcut.empty() ? ffn(x, "") : moe(x, shortcut, i));
@@ -461,7 +548,7 @@ int serve_nano(const char* path, int ctx, bool (*cancel)()) try {
         std::vector<int> prompt(n);
         for (auto& id : prompt)
             if (!(ss >> id) || id < 0 || id >= 262144) throw std::runtime_error("invalid prompt token");
-        for (auto& h : model.history) h = {};
+        for (auto& h : model.history) h.pos = 0;
         auto start = Clock::now();
         Vec logits;
         bool cancelled = false;
@@ -486,6 +573,8 @@ int serve_nano(const char* path, int ctx, bool (*cancel)()) try {
                generated, elapsed(start), generated);
         fflush(stdout);
     } catch (const std::exception& e) {
+        // Drain outstanding copies before reusing a pinned slice on a new request.
+        check(hipDeviceSynchronize());
         std::cout << "E " << e.what() << std::endl;
     }
     return 0;
