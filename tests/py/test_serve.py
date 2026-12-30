@@ -772,3 +772,31 @@ def test_web_loader(monkeypatch, tmp_path):
     assert post(model=0, ctx=32768) == 500
     assert starts[0] == starts[2]
     assert engine.loader()["loaded"] and engine.ctx == 8192 and args.pack == str(second)
+
+
+def test_status_idle_s_zero_while_busy_and_loader_get_nonblocking(monkeypatch, tmp_path):
+    first = tmp_path / "first.scoria"
+    first.touch()
+    args = serve.build_parser().parse_args([str(first), "--lazy-load", "--ctx", "4096"])
+    monkeypatch.setattr(serve, "A", args)
+    engine = serve.Engine()
+    engine.p = object()
+    monkeypatch.setattr(engine, "is_loaded", lambda: True)
+    monkeypatch.setattr(serve, "ENGINE", engine)
+
+    engine.last_used = serve.time.monotonic() - 42.0
+    engine.set_phase("idle")
+    assert engine.status()["idle_s"] >= 40.0
+    for active in ("prefilling", "decoding", "vision", "draining", "loading"):
+        engine.set_phase(active)
+        assert engine.status()["idle_s"] == 0.0
+
+    # GET /v1/scoria/loader must respond without blocking on ENGINE.lock
+    with engine.lock:
+        sock = FakeSock()
+        h = mk_handler(sock)
+        h.path = "/v1/scoria/loader"
+        h.headers = {}
+        h.do_GET()
+        status_code = int(sock.getvalue().split()[1])
+        assert status_code == 200

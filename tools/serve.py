@@ -198,8 +198,11 @@ class Engine:
         return web_models()
 
     def loader(self):
-        return dict(models=[os.path.basename(p) for p in self.models],
-                    model=self.models.index(A.pack), ctx=A.ctx, kv=A.kv, loaded=self.is_loaded())
+        pack, ctx, kv = A.pack, A.ctx, A.kv
+        models = self.models
+        idx = models.index(pack) if pack in models else 0
+        return dict(models=[os.path.basename(p) for p in models],
+                    model=idx, ctx=ctx, kv=kv, loaded=self.is_loaded())
 
     def configure(self, body):
         global TOK, GEN, STOPS
@@ -308,6 +311,7 @@ class Engine:
         phase = self.phase
         if not loaded and phase not in ("loading", "unloaded"):
             phase = "unloaded"
+        active = phase in ("prefilling", "decoding", "vision", "loading", "draining")
         return {
             "status": "ok",
             "loaded": loaded,
@@ -315,7 +319,7 @@ class Engine:
             "phase_s": round(now - self.phase_since, 1),
             "phase_detail": dict(self.phase_detail),
             "ctx": self.ctx,
-            "idle_s": round(now - self.last_used, 1) if loaded else None,
+            "idle_s": 0.0 if (loaded and active) else (round(now - self.last_used, 1) if loaded else None),
             "idle_unload_s": A.idle_unload,
             "last_load_s": self.last_load_s,
             "started": STARTED,
@@ -326,12 +330,16 @@ class Engine:
             time.sleep(5)
             if not self.is_loaded():
                 continue
+            if self.phase in ("prefilling", "decoding", "vision", "loading", "draining"):
+                continue
             if time.monotonic() - self.last_used < A.idle_unload:
                 continue
             if not self.lock.acquire(blocking=False):
                 continue
             try:
-                if self.is_loaded() and (time.monotonic() - self.last_used >= A.idle_unload):
+                if (self.is_loaded()
+                        and self.phase not in ("prefilling", "decoding", "vision", "loading", "draining")
+                        and (time.monotonic() - self.last_used >= A.idle_unload)):
                     self._stop_locked(f"idle {A.idle_unload}s")
             finally:
                 self.lock.release()
@@ -1140,9 +1148,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/scoria/loader":
-            with ENGINE.lock:
-                settings = ENGINE.loader()
-            return self._json(200, settings)
+            return self._json(200, ENGINE.loader())
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             has_vis = bool(VISION is not None or (VISION_SWAP > 0 and VISION_LIB))
             return self._json(200, {"object": "list", "data": [{
@@ -1215,8 +1221,22 @@ class H(BaseHTTPRequestHandler):
                 if prompt and isinstance(prompt[0], list):
                     prompt = prompt[0]
                 if images and MODEL_ARCH == "muse-glimmer":
+                    if VISION is None:
+                        raise ValueError("vision is disabled on this server")
+                    ENGINE.set_phase("vision", {"images": len(images), "done": 0})
                     tv0 = time.time()
-                    prompt, vision_arg = VISION.prepare(prompt, (load_pil_image(u) for u in images), ENGINE.ctx)
+                    try:
+                        if hasattr(VISION, "prepare_urls"):
+                            prompt, vision_arg = VISION.prepare_urls(
+                                prompt, images, load_pil_image, ENGINE.ctx,
+                                on_progress=lambda done, total: ENGINE.set_phase(
+                                    "vision", {"images": total, "done": done}))
+                        else:
+                            prompt, vision_arg = VISION.prepare(prompt, (load_pil_image(u) for u in images), ENGINE.ctx)
+                    finally:
+                        ENGINE.last_used = time.monotonic()
+                        if ENGINE.phase == "vision":
+                            ENGINE.set_phase("idle" if ENGINE.is_loaded() else "unloaded")
                     shm_path = vision_arg[0]
                     vision_ms = (time.time() - tv0) * 1000.0
                 elif images and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):

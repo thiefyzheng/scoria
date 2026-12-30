@@ -166,3 +166,85 @@ def test_glimmer_image_identity_and_cleanup(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         v.prepare([9], [1], 4)
     assert not list(tmp_path.iterdir())
+
+
+def test_glimmer_vision_url_and_disk_cache(monkeypatch, tmp_path):
+    import threading
+    from collections import OrderedDict
+    import glimmer_vision as gv
+    import pytest
+    np = pytest.importorskip("numpy")
+    Image = pytest.importorskip("PIL.Image")
+
+    disk_dir = tmp_path / "disk"
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    create = gv.tempfile.NamedTemporaryFile
+    monkeypatch.setattr(gv.tempfile, "NamedTemporaryFile",
+                        lambda **opts: create(**{**opts, "dir": shm_dir}))
+
+    v = gv.GlimmerVision.__new__(gv.GlimmerVision)
+    v.tokens = (8, 9, 10)
+    v.width = 4
+    v.lock = threading.Lock()
+    v.cache = OrderedDict()
+    v.hash_cache = {}
+    v.url_cache = {}
+    v.disk_index = {}
+    v.ram_cache_bytes = 16  # tiny: forces spill to disk cache for 2x4 float32 (32 bytes)
+    v.disk_cache_bytes = 1024 * 1024
+    v.disk_cache_dir = str(disk_dir)
+    v.proj_tag = "testproj"
+
+    encode_calls = []
+
+    def make_fake_encode(inst):
+        def fake_encode_rgb(key, w, h, rgb):
+            if key in inst.cache:
+                inst.cache.move_to_end(key)
+                return inst.cache[key], inst.hash_cache[key]
+            hit = inst._load_disk_locked(key)
+            if hit is not None:
+                return hit
+            encode_calls.append(key)
+            rows = np.full((2, 4), float(rgb[0, 0, 0]), dtype=np.float32)
+            import hashlib
+            rh = hashlib.sha256(rows).hexdigest()
+            inst._save_disk_locked(key, rows, rh)
+            inst._store_ram_locked(key, rows, rh)
+            return rows, rh
+        return fake_encode_rgb
+
+    v._encode_rgb_locked = make_fake_encode(v)
+
+    load_calls = []
+
+    def loader(url):
+        load_calls.append(url)
+        val = 1 if url == "u1" else 2
+        return Image.fromarray(np.full((4, 4, 3), val, dtype=np.uint8))
+
+    progress = []
+    exp1, (name1, key1) = v.prepare_urls([9, 9], ["u1", "u2"], loader, 100,
+                                          on_progress=lambda d, t: progress.append((d, t)))
+    Path(name1).unlink()
+    assert exp1 == [8, -1, -2, 10, 8, -3, -4, 10]
+    assert progress == [(0, 2), (1, 2), (2, 2)]
+    assert len(load_calls) == 2 and len(encode_calls) == 2
+
+    # Second call hits url_cache + disk cache: zero reloads, zero re-encodes!
+    exp2, (name2, key2) = v.prepare_urls([9, 9], ["u1", "u2"], loader, 100)
+    Path(name2).unlink()
+    assert exp2 == exp1 and key2 == key1
+    assert len(load_calls) == 2 and len(encode_calls) == 2
+
+    # New instance with empty url_cache/RAM cache still hits disk cache after loader
+    v2 = gv.GlimmerVision.__new__(gv.GlimmerVision)
+    v2.tokens, v2.width = v.tokens, v.width
+    v2.lock, v2.cache, v2.hash_cache, v2.url_cache, v2.disk_index = threading.Lock(), OrderedDict(), {}, {}, {}
+    v2.ram_cache_bytes, v2.disk_cache_bytes, v2.disk_cache_dir, v2.proj_tag = 4096, v.disk_cache_bytes, str(disk_dir), "testproj"
+    v2._encode_rgb_locked = make_fake_encode(v2)
+    _, (name3, key3) = v2.prepare_urls([9], ["u1"], loader, 100)
+    Path(name3).unlink()
+    assert key3 == key1.split(",")[0]
+    assert len(load_calls) == 3 and len(encode_calls) == 2
