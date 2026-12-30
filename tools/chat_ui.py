@@ -41,7 +41,7 @@ PAGE = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 html{background:var(--bg);color:var(--txt)}
 body{margin:0;font:15px/1.6 var(--sans);-webkit-font-smoothing:antialiased;background:var(--bg);color:var(--txt);display:flex;flex-direction:column;height:100vh}
-header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap}
+header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap;min-height:54px}
 .brand{display:inline-flex;align-items:center;gap:8px;font:700 17px/1 var(--mono);letter-spacing:.02em;color:#f3f6fa}
 .brand img{display:block}
 .nav{display:inline-flex;gap:0;font:12.5px/1 var(--mono);margin-right:auto}

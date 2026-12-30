@@ -574,11 +574,10 @@ PAGE = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 html{background:var(--bg);color:var(--txt)}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
-.wrap{max-width:1180px;margin:0 auto;padding:20px 20px 56px}
-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--bd);margin-bottom:18px}
-h1{font:700 18px/1 var(--mono);letter-spacing:.02em;margin:0;color:#f3f6fa;display:inline-flex;align-items:center;gap:8px}
-h1 img{display:block}
-h1 .dot{color:var(--red)}
+.wrap{max-width:1180px;margin:0 auto;padding:18px 20px 56px}
+header{display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--bd);background:var(--card);flex-wrap:wrap;min-height:54px}
+.brand{display:inline-flex;align-items:center;gap:8px;font:700 17px/1 var(--mono);letter-spacing:.02em;color:#f3f6fa}
+.brand img{display:block}
 .nav{display:inline-flex;gap:0;font:12.5px/1 var(--mono)}
 .nav a{color:var(--muted);text-decoration:none;padding:5px 10px;border:1px solid var(--bd);background:var(--bg)}
 .nav a+a{border-left:none}
@@ -646,9 +645,9 @@ tbody tr:last-child td{border-bottom:none}
 .tag.tool_calls{color:var(--blue);border-color:#234063}
 .tag.error{color:var(--bad);border-color:#632420}
 .foot{color:var(--muted);font:11.5px/1.4 var(--mono);margin-top:22px;padding-top:12px;border-top:1px solid var(--bd);text-align:center}
-</style></head><body><div class="wrap">
+</style></head><body>
 <header>
-  <h1><img src="/favicon.svg" alt="" width="20" height="20">scoria <span class="dot">·</span> stats</h1>
+  <span class="brand"><img src="/favicon.svg" alt="" width="20" height="20"><b>scoria</b></span>
   <nav class="nav" aria-label="Views"><a href="/">Chat</a><a href="/dashboard" class="on">Dashboard</a></nav>
   <div class="status"><span class="led" id="led"></span><span id="srv">checking…</span></div>
   <button id="btn-vram" type="button" class="btn" onclick="toggleModel()" style="display:none"></button>
@@ -668,6 +667,7 @@ tbody tr:last-child td{border-bottom:none}
     <button id="btn-pause" type="button" class="btn sm" onclick="togglePause()" aria-pressed="false">Pause</button>
   </div>
 </header>
+<div class="wrap">
 <div id="banner" class="banner" role="alert" style="display:none"><span id="banner-msg"></span><button type="button" class="banner-x" onclick="hideBanner()" aria-label="Dismiss">&times;</button></div>
 
 <div class="grid kpis" id="kpis"></div>
