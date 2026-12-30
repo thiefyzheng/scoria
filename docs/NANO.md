@@ -14,8 +14,10 @@ prefix reuse in the same process, allowing expert reuse.
 | --- | ---: | ---: |
 | Scoria 06b9aeb, 16 GiB LRU | 6.61 | 8.13 |
 | Scoria HIP mixers, grouped experts, transfer overlap, 16 GiB LRU | 13.47 | 21.94 |
-| Scoria hybrid (global SoA LRU 16 GiB, 14T AVX2 CPU misses, 5060M=0) | 16.49 | 32.27 |
-| Scoria hybrid (global SoA LRU 16 GiB, 14T AVX2 CPU misses, 5060M=4L) | 18.32 | 41.48 |
+| Scoria hybrid v1 (global SoA LRU 16 GiB, 14T AVX2 CPU, 5060M=0) | 16.49 | 32.27 |
+| Scoria hybrid v1 (global SoA LRU 16 GiB, 14T AVX2 CPU, 5060M=4L) | 18.32 | 41.48 |
+| Scoria hybrid v2 (`fdot2` + `v_perm_b32` + async DMA, 5060M=0) | 34.52 | 55.49 |
+| Scoria hybrid v2 (`fdot2` + `v_perm_b32` + async DMA, 5060M=4L) | 38.57 | 61.44 |
 | RDNA llama.cpp 236bc7c, HIP default fit | 8.93 | 9.15 |
 | RDNA llama.cpp 236bc7c, HIP --moe-cache-fit | 13.85 | 48.96 |
 | RDNA llama.cpp 236bc7c, Vulkan RADV | 17.90 | 21.96 |
@@ -97,9 +99,26 @@ The merged hybrid engine keeps Codex's HIP mixer kernels (`src/kernels/nano.h`:
   `SCORIA_NANO_5060M=0..4`, CUDA Graph + dual-registered zero-copy staging).
 
 All 48 greedy output IDs in `bench/nano_compare.py` matched across both passes
-for `5060M=0` (`69.9%` / `93.2%` hits, `127.7` / `42.7 MiB/step`) and `5060M=4`
-(`79.7%` / `97.0%` hits, `102.5` / `22.4 MiB/step`). With `SCORIA_NANO_CACHE_MIB=0`
-and `5060M=0`, pure GPU dense + 14T CPU MoE measured `15.60` / `26.34 tok/s`
-(`bench/nano_cache.py`, `16.13` / `32.73 tok/s` with 16 GiB cache). For broader
-design research, coding-prompt benchmarks, and the Intel Arc iGPU / NPU probes,
-see [NANO-PERFORMANCE-RESEARCH.md](notes/NANO-PERFORMANCE-RESEARCH.md).
+for v1 and v2 on both `5060M=0` and `5060M=4`.
+
+### Hybrid v2 mainline XTX-only upgrades
+
+Three GPU + PCIe upgrades in `src/nano.cpp` lifted XTX-only performance
+substantially while keeping `1.45 s` startup and exact 48-token greedy parity:
+
+- Packed `h2_t` LDS + `ld_nt_u4` + `__builtin_amdgcn_fdot2` in `k_q8_gemv`.
+- Exact FP16 E2M1 decode via `__builtin_amdgcn_perm` (`v_perm_b32`) + `fdot2`
+  in `k_moe_up_cached` / `k_moe_down_cached`, with zero-atomic per-hit output
+  and fused `k_reduce_and_rms_norm_768`.
+- Dedicated background DMA stream (`st_dma`) with a 4-slot pinned staging ring
+  and worker thread for asynchronous cache promotions (`cap >= 64`; up to 4
+  promotions/layer while filling, 1 once full; deterministic sync fallback for
+  small caches `< 64` slots).
+
+In `bench/nano_cache.py` (`5060M=0`), v2 measured `27.09` / `28.31 tok/s` at
+`0 MiB` cache and **`34.35` / `56.11 tok/s`** at `16384 MiB` (`73.4%` / `96.5%`
+hits, `146.7` / `31.2 MiB/step`). In `bench/nano_compare.py`, v2 measured
+**`34.52` / `55.49 tok/s`** (`5060M=0`, `72.3%` / `96.2%` hits) and
+**`38.57` / `61.44 tok/s`** (`5060M=4`, `82.5%` / `98.7%` hits). For the
+46-token C++20 coding prompt and research notes, see
+[NANO-PERFORMANCE-RESEARCH.md](notes/NANO-PERFORMANCE-RESEARCH.md).

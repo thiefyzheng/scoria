@@ -39,9 +39,9 @@ def test_nano_greedy():
 def test_nano_expert_cache(tmp_path):
     """Compare logits across cache sizes and optional 5060M vault.
 
-    Hybrid CPU AVX2 vs GPU SoA MXFP4 reduction order differs at ~1e-5 FP32, so
-    verify exact argmax, exact top-5 IDs, and max |logit_diff| < 5e-3 rather
-    than bit-exact bytes.
+    GPU cached kernels use FP16 fdot2 activations while CPU AVX2 misses use
+    FP32 (mae ~1e-3, max |diff| ~1e-2). Verify exact argmax, exact top-5 IDs
+    for all 9 positions, max |logit_diff| < 2.5e-2, and mae < 3e-3.
     """
     from array import array
     import re
@@ -89,7 +89,10 @@ def test_nano_expert_cache(tmp_path):
             baseline = logits
             base_top5 = [top5_ids(baseline, p) for p in range(n_pos)]
         else:
-            max_diff = max(abs(a - b) for a, b in zip(logits, baseline))
-            assert max_diff < 5e-3, f"max logit diff {max_diff} for mib={mib} overlap={overlap} 5060m={use_5060}"
+            diffs = [abs(a - b) for a, b in zip(logits, baseline)]
+            max_diff = max(diffs)
+            mae = sum(diffs) / len(diffs)
+            assert max_diff < 2.5e-2, f"max logit diff {max_diff} for mib={mib} overlap={overlap} 5060m={use_5060}"
+            assert mae < 3e-3, f"mae {mae} for mib={mib} overlap={overlap} 5060m={use_5060}"
             for p in range(n_pos):
                 assert top5_ids(logits, p) == base_top5[p]

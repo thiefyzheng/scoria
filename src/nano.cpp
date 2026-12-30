@@ -19,21 +19,25 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace scoria {
@@ -85,41 +89,46 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+using h2_t = _Float16 __attribute__((ext_vector_type(2)));
+using v4i_t = int __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint4 ld_nt_u4(const void* p) {
+    v4i_t v = __builtin_nontemporal_load(reinterpret_cast<const v4i_t*>(p));
+    uint4 u;
+    __builtin_memcpy(&u, &v, 16);
+    return u;
+}
+
 __device__ __forceinline__ float hip_e8m0_to_f32(uint8_t e) {
-    uint32_t bits = (e == 0) ? 0x00400000u : ((uint32_t)e << 23);
+    uint32_t bits = (e == 0) ? 0x00200000u : ((uint32_t)e << 23);
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ float hip_decode_e2m1_2x(uint32_t nib) {
-    constexpr uint64_t kLut = 0x0c08060403020100ull;
-    uint32_t mag = (uint32_t)((kLut >> ((nib & 7u) << 3)) & 0xffu);
-    uint32_t fbits = __float_as_uint((float)mag) ^ ((nib & 8u) << 28);
-    return __uint_as_float(fbits);
+// Exact FP16 E2M1 pair decode via v_perm_b32 + fdot2 (nibble-pair order: lo=elem j, hi=elem j+16).
+__device__ __forceinline__ float hip_dot_mxfp4_block_fdot2(uint4 c, uint8_t eb, const h2_t* x2) {
+    constexpr uint32_t kLo = 0x3E3C3800u;  // FP16 hi bytes for {0, 0.5, 1, 1.5}
+    constexpr uint32_t kHi = 0x46444240u;  // FP16 hi bytes for {2, 3, 4, 6}
+    const uint32_t ws[4] = {c.x, c.y, c.z, c.w};
+    float acc = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t word = ws[w];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t u = (word >> (8 * k)) & 0xffu;
+            const uint32_t sel = ((u & 0x07u) << 8) | ((u & 0x70u) << 20);
+            const uint32_t pk = __builtin_amdgcn_perm(kHi, kLo, sel)
+                              ^ (((u & 0x08u) << 12) | ((u & 0x80u) << 24));
+            h2_t q;
+            __builtin_memcpy(&q, &pk, 4);
+            acc = __builtin_amdgcn_fdot2(q, x2[4 * w + k], acc, false);
+        }
+    }
+    return acc * hip_e8m0_to_f32(eb);
 }
 
-__device__ __forceinline__ float hip_dot_word_mxfp4(uint32_t w, float4 xlo, float4 xhi) {
-    float s = 0.0f;
-    s = fmaf(hip_decode_e2m1_2x((w      ) & 15u), xlo.x, s);
-    s = fmaf(hip_decode_e2m1_2x((w >>  4) & 15u), xhi.x, s);
-    s = fmaf(hip_decode_e2m1_2x((w >>  8) & 15u), xlo.y, s);
-    s = fmaf(hip_decode_e2m1_2x((w >> 12) & 15u), xhi.y, s);
-    s = fmaf(hip_decode_e2m1_2x((w >> 16) & 15u), xlo.z, s);
-    s = fmaf(hip_decode_e2m1_2x((w >> 20) & 15u), xhi.z, s);
-    s = fmaf(hip_decode_e2m1_2x((w >> 24) & 15u), xlo.w, s);
-    s = fmaf(hip_decode_e2m1_2x((w >> 28) & 15u), xhi.w, s);
-    return s;
-}
-
-__device__ __forceinline__ float hip_dot_mxfp4_block_u4(uint4 c, uint8_t eb, const float4* x4) {
-    float bsum = hip_dot_word_mxfp4(c.x, x4[0], x4[4])
-               + hip_dot_word_mxfp4(c.y, x4[1], x4[5])
-               + hip_dot_word_mxfp4(c.z, x4[2], x4[6])
-               + hip_dot_word_mxfp4(c.w, x4[3], x4[7]);
-    return bsum * (0.5f * hip_e8m0_to_f32(eb));
-}
-
-// Coalesced int4 SoA Q8_0 GEMV: 1 warp per row, 16 int8s (half a Q8_0 block) per lane per step.
-template <bool USE_LDS, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT>
+// Coalesced int4 SoA Q8_0 GEMV: packed h2_t LDS + ld_nt_u4 + __builtin_amdgcn_fdot2.
+template <int LDS_HALVES, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT>
 __global__ void __launch_bounds__(256) k_q8_gemv(
     const int4* __restrict__ codes,
     const _Float16* __restrict__ scales,
@@ -128,14 +137,15 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
     const float* __restrict__ res,
     float* __restrict__ y,
     float* __restrict__ y_copy) {
-    __shared__ __align__(16) float xs[USE_LDS ? 4096 : 1];
-    if constexpr (USE_LDS) {
-        const float4* x4 = reinterpret_cast<const float4*>(x);
-        float4* xs4 = reinterpret_cast<float4*>(xs);
-        const int n4 = K >> 2;
-        for (int i = threadIdx.x; i < n4; i += 256) xs4[i] = x4[i];
-        __syncthreads();
+    __shared__ __align__(16) h2_t xs2[LDS_HALVES];
+    const int n_pairs = K >> 1;
+    const float2* xf2 = reinterpret_cast<const float2*>(x);
+    for (int i = threadIdx.x; i < n_pairs; i += 256) {
+        const float2 p = xf2[i];
+        xs2[i] = h2_t{(_Float16)p.x, (_Float16)p.y};
     }
+    __syncthreads();
+
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
@@ -145,16 +155,25 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
     const int n_blk = K >> 5;
     const int4* cr = codes + (size_t)row * n_half;
     const _Float16* sr = scales + (size_t)row * n_blk;
-    const float* xp_base = USE_LDS ? xs : x;
+    const h2_t off = {(_Float16)1152.0f, (_Float16)1152.0f};
 
     float sum = 0.0f;
     for (int h = lane; h < n_half; h += 32) {
-        const int4 v = cr[h];
-        const int8_t* b = reinterpret_cast<const int8_t*>(&v);
-        const float* xp = xp_base + (h << 4);
+        const uint4 v = ld_nt_u4(cr + h);
+        const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
+        const h2_t* xp2 = xs2 + (h << 3);
         float acc = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) acc = fmaf((float)b[j], xp[j], acc);
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t ux = ws[w] ^ 0x80808080u;
+            const uint32_t b0 = (ux & 0xffu) | ((ux & 0xff00u) << 8) | 0x64006400u;
+            const uint32_t b1 = ((ux >> 16) & 0xffu) | ((ux >> 8) & 0x00ff0000u) | 0x64006400u;
+            h2_t q0, q1;
+            __builtin_memcpy(&q0, &b0, 4);
+            __builtin_memcpy(&q1, &b1, 4);
+            acc = __builtin_amdgcn_fdot2(q0 - off, xp2[2 * w], acc, false);
+            acc = __builtin_amdgcn_fdot2(q1 - off, xp2[2 * w + 1], acc, false);
+        }
         sum = fmaf(acc, (float)sr[h >> 1], sum);
     }
     sum = warp_sum(sum);
@@ -300,19 +319,21 @@ __global__ void __launch_bounds__(512) k_router_topk(
     }
 }
 
-// Coalesced SoA uint4 MXFP4 cached MoE pass 1: indexed by XTX cache slot_ids[slot].
+// Coalesced SoA uint4 MXFP4 cached MoE pass 1: v_perm_b32 + fdot2 with nibble-pair h2_t LDS.
 __global__ void __launch_bounds__(256) k_moe_up_cached(
     const uint4* __restrict__ up_codes,
     const uint8_t* __restrict__ up_scales,
     const float* __restrict__ x_in,
     const int* __restrict__ slot_ids,
     float* __restrict__ h_out) {
-    __shared__ __align__(16) float xs[kHidden];
+    __shared__ __align__(16) h2_t xs2[kHidden / 2];
     const int hit = blockIdx.y;
     const int slot = slot_ids[hit];
-    const float4* x4 = reinterpret_cast<const float4*>(x_in);
-    float4* xs4 = reinterpret_cast<float4*>(xs);
-    for (int i = threadIdx.x; i < (kHidden >> 2); i += 256) xs4[i] = x4[i];
+    for (int i = threadIdx.x; i < (kHidden / 2); i += 256) {
+        const int b = i >> 4;
+        const int j = i & 15;
+        xs2[i] = h2_t{(_Float16)x_in[b * 32 + j], (_Float16)x_in[b * 32 + 16 + j]};
+    }
     __syncthreads();
 
     const int lane8 = threadIdx.x & 7;
@@ -321,7 +342,7 @@ __global__ void __launch_bounds__(256) k_moe_up_cached(
     float sum = 0.0f;
     #pragma unroll
     for (int b = lane8; b < 24; b += 8) {
-        sum += hip_dot_mxfp4_block_u4(up_codes[base_blk + b], up_scales[base_blk + b], xs4 + b * 8);
+        sum += hip_dot_mxfp4_block_fdot2(ld_nt_u4(up_codes + base_blk + b), up_scales[base_blk + b], xs2 + b * 16);
     }
     sum += __shfl_xor(sum, 4, 32);
     sum += __shfl_xor(sum, 2, 32);
@@ -329,21 +350,24 @@ __global__ void __launch_bounds__(256) k_moe_up_cached(
     if (lane8 == 0) h_out[(size_t)hit * kInter + row] = d_act(sum);
 }
 
-// Coalesced SoA uint4 MXFP4 cached MoE pass 2.
+// Coalesced SoA uint4 MXFP4 cached MoE pass 2: v_perm_b32 + fdot2, zero-atomic per-hit output.
 __global__ void __launch_bounds__(256) k_moe_down_cached(
     const uint4* __restrict__ down_codes,
     const uint8_t* __restrict__ down_scales,
     const float* __restrict__ h_in,
     const int* __restrict__ slot_ids,
     const float* __restrict__ hit_wts,
-    float* __restrict__ out) {
-    __shared__ __align__(16) float hs[kInter];
+    float* __restrict__ out_parts) {
+    __shared__ __align__(16) h2_t hs2[kInter / 2];
     const int hit = blockIdx.y;
     const int slot = slot_ids[hit];
     const float w = hit_wts[hit];
-    const float4* h4 = reinterpret_cast<const float4*>(h_in + (size_t)hit * kInter);
-    float4* hs4 = reinterpret_cast<float4*>(hs);
-    for (int i = threadIdx.x; i < 1024; i += 256) hs4[i] = h4[i];
+    const float* hp = h_in + (size_t)hit * kInter;
+    for (int i = threadIdx.x; i < (kInter / 2); i += 256) {
+        const int b = i >> 4;
+        const int j = i & 15;
+        hs2[i] = h2_t{(_Float16)hp[b * 32 + j], (_Float16)hp[b * 32 + 16 + j]};
+    }
     __syncthreads();
 
     const int warp = threadIdx.x >> 5;
@@ -357,11 +381,44 @@ __global__ void __launch_bounds__(256) k_moe_down_cached(
         float sum = 0.0f;
         #pragma unroll
         for (int b = lane; b < 128; b += 32) {
-            sum += hip_dot_mxfp4_block_u4(down_codes[base_blk + b], down_scales[base_blk + b], hs4 + b * 8);
+            sum += hip_dot_mxfp4_block_fdot2(ld_nt_u4(down_codes + base_blk + b), down_scales[base_blk + b], hs2 + b * 16);
         }
         sum = warp_sum(sum);
-        if (lane == 0) atomicAdd(&out[row], sum * w);
+        if (lane == 0) out_parts[(size_t)hit * kHidden + row] = sum * w;
     }
+}
+
+__global__ void __launch_bounds__(256) k_reduce_and_rms_norm_768(
+    const float* __restrict__ parts,
+    int n_hits,
+    const float* __restrict__ cpu_out,
+    int has_cpu,
+    const float* __restrict__ w,
+    float* __restrict__ out) {
+    __shared__ float buf[kHidden];
+    __shared__ float sm[8];
+    int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < kHidden; i += 256) {
+        float v = has_cpu ? cpu_out[i] : 0.0f;
+        for (int h = 0; h < n_hits; ++h) v += parts[(size_t)h * kHidden + i];
+        buf[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < 8) ? sm[lane] : 0.0f;
+        t += __shfl_xor(t, 4, 32);
+        t += __shfl_xor(t, 2, 32);
+        t += __shfl_xor(t, 1, 32);
+        if (lane == 0) sm[0] = rsqrtf(t / (float)kHidden + 1e-5f);
+    }
+    __syncthreads();
+    float sc = sm[0];
+    for (int i = tid; i < kHidden; i += 256) out[i] = buf[i] * sc * w[i];
 }
 
 __global__ void k_rms_norm_768(float* __restrict__ x, const float* __restrict__ w) {
@@ -388,10 +445,6 @@ __global__ void k_rms_norm_768(float* __restrict__ x, const float* __restrict__ 
 __global__ void k_copy_f32(const float* __restrict__ in, float* __restrict__ out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = in[i];
-}
-__global__ void k_add_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += src[i];
 }
 __global__ void k_f32_to_f16(const float* __restrict__ in, _Float16* __restrict__ out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -503,21 +556,61 @@ struct LayerWeights {
     const uint8_t* down_exps_host = nullptr;
 };
 
-// Global shared SoA uint4 LRU cache across all non-5060M MoE layers.
+// Global shared SoA uint4 LRU cache across all non-5060M MoE layers, with
+// dedicated background DMA stream + 4-slot pinned staging ring (when cap >= 64).
 struct GlobalExpertCache {
+    static constexpr int kPromoRing = 4;
+    static constexpr size_t kPromoMaxQ = 8;
     struct SlotNode { int key; int slot; };
+    struct PromoJob {
+        int key = -1;
+        int slot = -1;
+        const uint8_t* up_src = nullptr;
+        const uint8_t* dn_src = nullptr;
+    };
+    struct RingSlot {
+        uint8_t* up_c = nullptr;
+        uint8_t* up_s = nullptr;
+        uint8_t* dn_c = nullptr;
+        uint8_t* dn_s = nullptr;
+        hipEvent_t ev = nullptr;
+        bool in_use = false;
+        int key = -1;
+        int slot = -1;
+    };
+
     int cap = 0;
     int n_used = 0;
     std::list<SlotNode> lru;
-    std::vector<int> slot_of;                         // [40 * 512], -1 if not cached
+    std::vector<int> slot_of;                           // [40 * 512], -1 if not resident
     std::vector<std::list<SlotNode>::iterator> iter_of; // [40 * 512]
-    std::vector<uint8_t> misses;                      // [40 * 512]
+    std::vector<std::list<SlotNode>::iterator> node_of_slot; // [cap]
+    std::vector<uint8_t> misses;                        // [40 * 512]
+    std::vector<uint8_t> slot_in_dma;                   // [cap]
+    std::vector<uint8_t> key_in_dma;                    // [40 * 512]
     DevBuf up_codes, up_scales, down_codes, down_scales;
+
+    // Background promoter state
+    bool async_enabled = false;
+    hipStream_t st_dma = nullptr;
+    RingSlot ring[kPromoRing]{};
+    int next_ring = 0;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_drain;
+    std::deque<PromoJob> job_q;
+    std::vector<std::pair<int, int>> done_q;
+    bool stop_req = false;
+    bool drain_req = false;
+    std::thread worker;
+
+    ~GlobalExpertCache() { stop_promoter(); }
 
     void init(size_t requested_mib) {
         slot_of.assign(kLayers * kExperts, -1);
         iter_of.assign(kLayers * kExperts, lru.end());
         misses.assign(kLayers * kExperts, 0);
+        key_in_dma.assign(kLayers * kExperts, 0);
 
         size_t vfree = 0, vtot = 0;
         HIPCK(hipMemGetInfo(&vfree, &vtot));
@@ -545,7 +638,170 @@ struct GlobalExpertCache {
             (void)hipGetLastError();
             cap /= 2;
         }
-        for (int s = 0; s < cap; ++s) lru.push_back({-1, s});
+        node_of_slot.resize(cap);
+        slot_in_dma.assign(cap, 0);
+        for (int s = 0; s < cap; ++s) {
+            lru.push_back({-1, s});
+            node_of_slot[s] = std::prev(lru.end());
+        }
+        if (cap > 0) {
+            HIPCK(hipStreamCreateWithFlags(&st_dma, hipStreamNonBlocking));
+            const int n_ring = (cap >= 64) ? kPromoRing : 1;
+            for (int r = 0; r < n_ring; ++r) {
+                HIPCK(hipHostMalloc(&ring[r].up_c, kExpCodesBytes, hipHostMallocDefault));
+                HIPCK(hipHostMalloc(&ring[r].up_s, kExpScalesBytes, hipHostMallocDefault));
+                HIPCK(hipHostMalloc(&ring[r].dn_c, kExpCodesBytes, hipHostMallocDefault));
+                HIPCK(hipHostMalloc(&ring[r].dn_s, kExpScalesBytes, hipHostMallocDefault));
+                HIPCK(hipEventCreateWithFlags(&ring[r].ev, hipEventDisableTiming));
+            }
+            if (cap >= 64) {
+                async_enabled = true;
+                worker = std::thread([this] { worker_loop(); });
+            }
+        }
+    }
+
+    void reap_ring_locked_or_free(bool wait_all) {
+        std::vector<std::pair<int, int>> ready;
+        for (int r = 0; r < kPromoRing; ++r) {
+            auto& rs = ring[r];
+            if (!rs.in_use) continue;
+            if (wait_all) {
+                (void)hipEventSynchronize(rs.ev);
+                ready.emplace_back(rs.key, rs.slot);
+                rs.in_use = false;
+            } else if (hipEventQuery(rs.ev) == hipSuccess) {
+                ready.emplace_back(rs.key, rs.slot);
+                rs.in_use = false;
+            }
+        }
+        if (!ready.empty()) {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& kv : ready) done_q.push_back(kv);
+        }
+    }
+
+    void worker_loop() {
+        (void)hipSetDevice(0);
+        for (;;) {
+            PromoJob job;
+            bool has_job = false;
+            bool do_drain = false;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                while (!stop_req && !drain_req && job_q.empty()) {
+                    bool any_in_use = false;
+                    for (int r = 0; r < kPromoRing; ++r) any_in_use |= ring[r].in_use;
+                    if (any_in_use) {
+                        lk.unlock();
+                        reap_ring_locked_or_free(false);
+                        lk.lock();
+                        if (!stop_req && !drain_req && job_q.empty()) {
+                            cv_work.wait_for(lk, std::chrono::microseconds(200));
+                        }
+                    } else {
+                        cv_work.wait(lk);
+                    }
+                }
+                if (!job_q.empty()) {
+                    job = job_q.front();
+                    job_q.pop_front();
+                    has_job = true;
+                } else if (drain_req) {
+                    do_drain = true;
+                } else if (stop_req) {
+                    break;
+                }
+            }
+            if (has_job) {
+                reap_ring_locked_or_free(false);
+                int r = next_ring++ & (kPromoRing - 1);
+                auto& rs = ring[r];
+                if (rs.in_use) {
+                    (void)hipEventSynchronize(rs.ev);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        done_q.emplace_back(rs.key, rs.slot);
+                    }
+                    rs.in_use = false;
+                }
+                nano_repack_mxfp4_soa_expert(job.up_src, rs.up_c, rs.up_s);
+                nano_repack_mxfp4_soa_expert(job.dn_src, rs.dn_c, rs.dn_s);
+                (void)hipMemcpyAsync(up_codes.p + (size_t)job.slot * kExpCodesBytes, rs.up_c, kExpCodesBytes, hipMemcpyHostToDevice, st_dma);
+                (void)hipMemcpyAsync(up_scales.p + (size_t)job.slot * kExpScalesBytes, rs.up_s, kExpScalesBytes, hipMemcpyHostToDevice, st_dma);
+                (void)hipMemcpyAsync(down_codes.p + (size_t)job.slot * kExpCodesBytes, rs.dn_c, kExpCodesBytes, hipMemcpyHostToDevice, st_dma);
+                (void)hipMemcpyAsync(down_scales.p + (size_t)job.slot * kExpScalesBytes, rs.dn_s, kExpScalesBytes, hipMemcpyHostToDevice, st_dma);
+                (void)hipEventRecord(rs.ev, st_dma);
+                rs.key = job.key;
+                rs.slot = job.slot;
+                rs.in_use = true;
+                reap_ring_locked_or_free(false);
+            } else if (do_drain) {
+                reap_ring_locked_or_free(true);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    drain_req = false;
+                }
+                cv_drain.notify_all();
+            }
+        }
+        reap_ring_locked_or_free(true);
+    }
+
+    void poll_completed() {
+        if (!async_enabled) return;
+        std::vector<std::pair<int, int>> ready;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (done_q.empty()) return;
+            ready.swap(done_q);
+        }
+        for (auto [key, slot] : ready) {
+            auto vit = node_of_slot[slot];
+            vit->key = key;
+            slot_of[key] = slot;
+            iter_of[key] = vit;
+            slot_in_dma[slot] = 0;
+            key_in_dma[key] = 0;
+            lru.splice(lru.begin(), lru, vit);
+        }
+    }
+
+    void drain_promotions() {
+        if (!async_enabled) return;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            drain_req = true;
+            cv_work.notify_all();
+            cv_drain.wait(lk, [this] { return !drain_req; });
+        }
+        poll_completed();
+    }
+
+    void stop_promoter() {
+        if (worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop_req = true;
+                cv_work.notify_all();
+            }
+            worker.join();
+        }
+        async_enabled = false;
+        poll_completed();
+        for (int r = 0; r < kPromoRing; ++r) {
+            if (ring[r].ev)   { (void)hipEventDestroy(ring[r].ev); ring[r].ev = nullptr; }
+            if (ring[r].up_c) { (void)hipHostFree(ring[r].up_c); ring[r].up_c = nullptr; }
+            if (ring[r].up_s) { (void)hipHostFree(ring[r].up_s); ring[r].up_s = nullptr; }
+            if (ring[r].dn_c) { (void)hipHostFree(ring[r].dn_c); ring[r].dn_c = nullptr; }
+            if (ring[r].dn_s) { (void)hipHostFree(ring[r].dn_s); ring[r].dn_s = nullptr; }
+            ring[r].in_use = false;
+        }
+        if (st_dma) {
+            (void)hipStreamSynchronize(st_dma);
+            (void)hipStreamDestroy(st_dma);
+            st_dma = nullptr;
+        }
     }
 
     int lookup_and_touch(int layer, int expert) {
@@ -564,15 +820,18 @@ struct GlobalExpertCache {
 
     bool should_promote(int layer, int expert) const {
         if (cap <= 0) return false;
+        int key = layer * kExperts + expert;
+        if (slot_of[key] >= 0 || key_in_dma[key]) return false;
         if (n_used < cap || cap < 64) return true;
-        return misses[layer * kExperts + expert] >= 2;
+        return misses[key] >= 2;
     }
 
-    // Pick an LRU victim slot not present in `protected_slots[0..n_prot-1]`.
-    int pick_and_assign(int layer, int expert, const int* protected_slots, int n_prot, uint32_t& evictions) {
+    // Pick an LRU victim slot not in `protected_slots[0..n_prot-1]` and not currently in DMA.
+    int pick_victim_slot(const int* protected_slots, int n_prot, uint32_t& evictions, std::list<SlotNode>::iterator& out_vit) {
         if (cap <= 0) return -1;
         auto rit = lru.rbegin();
         for (; rit != lru.rend(); ++rit) {
+            if (slot_in_dma[rit->slot]) continue;
             bool busy = false;
             for (int p = 0; p < n_prot; ++p) {
                 if (protected_slots[p] == rit->slot) { busy = true; break; }
@@ -580,22 +839,63 @@ struct GlobalExpertCache {
             if (!busy) break;
         }
         if (rit == lru.rend()) return -1;
-        auto vit = std::prev(rit.base());
-        int old_key = vit->key;
+        out_vit = std::prev(rit.base());
+        int old_key = out_vit->key;
         if (old_key >= 0) {
             slot_of[old_key] = -1;
             iter_of[old_key] = lru.end();
+            out_vit->key = -1;
             ++evictions;
         } else {
             ++n_used;
         }
+        return out_vit->slot;
+    }
+
+    bool enqueue_async(int layer, int expert, const uint8_t* up_bank, const uint8_t* down_bank,
+                       const int* protected_slots, int n_prot, uint32_t& evictions) {
+        if (!async_enabled) return false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (job_q.size() >= kPromoMaxQ) return false;
+        }
+        std::list<SlotNode>::iterator vit;
+        int slot = pick_victim_slot(protected_slots, n_prot, evictions, vit);
+        if (slot < 0) return false;
         int key = layer * kExperts + expert;
+        slot_in_dma[slot] = 1;
+        key_in_dma[key] = 1;
+        misses[key] = 0;
+        lru.splice(lru.begin(), lru, vit);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            job_q.push_back({key, slot,
+                             up_bank + (size_t)expert * kExpRawBytes,
+                             down_bank + (size_t)expert * kExpRawBytes});
+        }
+        cv_work.notify_one();
+        return true;
+    }
+
+    int promote_sync(int layer, int expert, const uint8_t* up_bank, const uint8_t* down_bank,
+                     const int* protected_slots, int n_prot, uint32_t& evictions, hipStream_t st) {
+        std::list<SlotNode>::iterator vit;
+        int slot = pick_victim_slot(protected_slots, n_prot, evictions, vit);
+        if (slot < 0) return -1;
+        int key = layer * kExperts + expert;
+        auto& rs = ring[0];
+        nano_repack_mxfp4_soa_expert(up_bank + (size_t)expert * kExpRawBytes, rs.up_c, rs.up_s);
+        nano_repack_mxfp4_soa_expert(down_bank + (size_t)expert * kExpRawBytes, rs.dn_c, rs.dn_s);
+        HIPCK(hipMemcpyAsync(up_codes.p + (size_t)slot * kExpCodesBytes, rs.up_c, kExpCodesBytes, hipMemcpyHostToDevice, st));
+        HIPCK(hipMemcpyAsync(up_scales.p + (size_t)slot * kExpScalesBytes, rs.up_s, kExpScalesBytes, hipMemcpyHostToDevice, st));
+        HIPCK(hipMemcpyAsync(down_codes.p + (size_t)slot * kExpCodesBytes, rs.dn_c, kExpCodesBytes, hipMemcpyHostToDevice, st));
+        HIPCK(hipMemcpyAsync(down_scales.p + (size_t)slot * kExpScalesBytes, rs.dn_s, kExpScalesBytes, hipMemcpyHostToDevice, st));
         vit->key = key;
-        slot_of[key] = vit->slot;
+        slot_of[key] = slot;
         iter_of[key] = vit;
         misses[key] = 0;
         lru.splice(lru.begin(), lru, vit);
-        return vit->slot;
+        return slot;
     }
 };
 
@@ -621,7 +921,7 @@ struct NanoEngine {
     // State buffers
     DevBuf d_streams, d_x, d_shortcut, d_y, d_qkv, d_gate, d_alpha, d_beta;
     DevBuf d_q_attn, d_y_attn;
-    DevBuf d_ffn_h, d_rlogits, d_latent, d_routed, d_shared, d_moe_h, d_logits;
+    DevBuf d_ffn_h, d_rlogits, d_latent, d_routed, d_routed_parts, d_shared, d_moe_h, d_logits;
     DevBuf d_conv, d_state, d_kv_k, d_kv_v;
     DevBuf d_arg_i, d_arg_v, d_arg_out;
     DevBuf d_ids_fb, d_wts_fb, d_lat_fb, d_slot_fb, d_hwts_fb, d_cpu_fb;
@@ -639,12 +939,6 @@ struct NanoEngine {
     int* h_slot_ids = nullptr;
     float* h_hit_wts = nullptr;
     float* h_cpu_out = nullptr;
-
-    // Pinned host staging for dynamic XTX cache promotions
-    uint8_t* pin_up_c = nullptr;
-    uint8_t* pin_up_s = nullptr;
-    uint8_t* pin_dn_c = nullptr;
-    uint8_t* pin_dn_s = nullptr;
 
     // Optional RTX 5060M 4-layer static vault
 #ifdef SCORIA_CUDA
@@ -716,10 +1010,10 @@ struct NanoEngine {
                    const float* res = nullptr, float* y_copy = nullptr) {
         int grid = (m.N + 7) / 8;
         if (m.K <= 4096) {
-            k_q8_gemv<true, APPLY_ACT, ADD_RES, COPY_OUT><<<grid, 256, 0, st>>>(
+            k_q8_gemv<2048, APPLY_ACT, ADD_RES, COPY_OUT><<<grid, 256, 0, st>>>(
                 (const int4*)m.codes.p, (const _Float16*)m.scales.p, x, m.N, m.K, res, y, y_copy);
         } else {
-            k_q8_gemv<false, APPLY_ACT, ADD_RES, COPY_OUT><<<grid, 256, 0, st>>>(
+            k_q8_gemv<6144, APPLY_ACT, ADD_RES, COPY_OUT><<<grid, 256, 0, st>>>(
                 (const int4*)m.codes.p, (const _Float16*)m.scales.p, x, m.N, m.K, res, y, y_copy);
         }
     }
@@ -772,11 +1066,6 @@ struct NanoEngine {
         h_slot_ids = (int*)(sb + kNanoOffSlotIds);
         h_hit_wts  = (float*)(sb + kNanoOffHitWts);
         h_cpu_out  = (float*)(sb + kNanoOffCpuOut);
-
-        HIPCK(hipHostMalloc(&pin_up_c, kExpCodesBytes, hipHostMallocDefault));
-        HIPCK(hipHostMalloc(&pin_up_s, kExpScalesBytes, hipHostMallocDefault));
-        HIPCK(hipHostMalloc(&pin_dn_c, kExpCodesBytes, hipHostMallocDefault));
-        HIPCK(hipHostMalloc(&pin_dn_s, kExpScalesBytes, hipHostMallocDefault));
 
         // Optional RTX 5060M 4-layer vault (blk.3, 4, 5, 7)
 #ifdef SCORIA_CUDA
@@ -893,6 +1182,7 @@ struct NanoEngine {
         d_rlogits  = DevBuf(kExperts * sizeof(float));
         d_latent   = DevBuf(kHidden * sizeof(float));
         d_routed   = DevBuf(kHidden * sizeof(float));
+        d_routed_parts = DevBuf((size_t)kTopK * kHidden * sizeof(float));
         d_shared   = DevBuf(kEmb * sizeof(float));
         d_moe_h    = DevBuf((size_t)kTopK * kInter * sizeof(float));
         d_logits   = DevBuf((size_t)kVocab * sizeof(float));
@@ -930,11 +1220,8 @@ struct NanoEngine {
     }
 
     ~NanoEngine() {
+        cache.stop_promoter();
         if (st) (void)hipStreamSynchronize(st);
-        if (pin_up_c) (void)hipHostFree(pin_up_c);
-        if (pin_up_s) (void)hipHostFree(pin_up_s);
-        if (pin_dn_c) (void)hipHostFree(pin_dn_c);
-        if (pin_dn_s) (void)hipHostFree(pin_dn_s);
         if (stage_buf) {
             (void)hipHostUnregister(stage_buf);
             std::free(stage_buf);
@@ -945,6 +1232,7 @@ struct NanoEngine {
 
     void reset_state() {
         pos = 0;
+        cache.drain_promotions();
         HIPCK(hipMemsetAsync(d_conv.p, 0, d_conv.bytes, st));
         HIPCK(hipMemsetAsync(d_state.p, 0, d_state.bytes, st));
         HIPCK(hipStreamSynchronize(st));
@@ -1100,6 +1388,7 @@ struct NanoEngine {
             HIPCK(hipEventSynchronize(ev_latent));
 
             // 4. Execute routed experts
+            bool fused_norm_done = false;
 #ifdef SCORIA_CUDA
             if (cu_slot >= 0 && cu) {
                 cu->launch_layer(cu_slot, fp16_5060m);
@@ -1117,10 +1406,11 @@ struct NanoEngine {
             } else
 #endif
             {
+                cache.poll_completed();
                 int n_hits = 0, n_miss = 0;
                 int miss_ids[kTopK];
                 float miss_wts[kTopK];
-                int protected_slots[kTopK + 2];
+                int protected_slots[kTopK + 4];
                 int n_prot = 0;
                 for (int j = 0; j < kTopK; ++j) {
                     int e = h_ids[j];
@@ -1143,7 +1433,6 @@ struct NanoEngine {
                 step_hits[i] += (unsigned)n_hits;
                 step_misses[i] += (unsigned)n_miss;
 
-                HIPCK(hipMemsetAsync(d_routed.p, 0, kHidden * sizeof(float), st));
                 if (n_hits > 0) {
                     if (!hip_mapped) {
                         HIPCK(hipMemcpyAsync(d_slot_fb.p, h_slot_ids, (size_t)n_hits * sizeof(int), hipMemcpyHostToDevice, st));
@@ -1154,7 +1443,7 @@ struct NanoEngine {
                         (const float*)d_latent.p, hd_slot_ids, (float*)d_moe_h.p);
                     k_moe_down_cached<<<dim3(kHidden / 16, n_hits), 256, 0, st>>>(
                         (const uint4*)cache.down_codes.p, cache.down_scales.p,
-                        (const float*)d_moe_h.p, hd_slot_ids, hd_hit_wts, (float*)d_routed.p);
+                        (const float*)d_moe_h.p, hd_slot_ids, hd_hit_wts, (float*)d_routed_parts.p);
                 }
 
                 // Run Tier-3 CPU misses concurrently with XTX GPU hit kernels!
@@ -1165,36 +1454,56 @@ struct NanoEngine {
                     if (!hip_mapped) {
                         HIPCK(hipMemcpyAsync(d_cpu_fb.p, h_cpu_out, kHidden * sizeof(float), hipMemcpyHostToDevice, st));
                     }
-                    k_add_f32<<<3, 256, 0, st>>>((float*)d_routed.p, hd_cpu_out, kHidden);
                 }
 
-                // Dynamic global LRU cache promotion (up to 2 while filling, 1 once full)
-                if (cache.cap > 0 && n_miss > 0) {
-                    int max_p = (cache.n_used < cache.cap) ? 2 : 1;
-                    int promoted = 0;
-                    for (int j = 0; j < n_miss && promoted < max_p; ++j) {
-                        int e = miss_ids[j];
-                        if (!cache.should_promote(i, e)) continue;
-                        int victim = cache.pick_and_assign(i, e, protected_slots, n_prot, step_evictions);
-                        if (victim < 0) break;
-                        protected_slots[n_prot++] = victim;
-                        if (promoted > 0) HIPCK(hipStreamSynchronize(st));
+                // Fused zero-atomic routed reduction + RMSNorm directly into d_routed.
+                k_reduce_and_rms_norm_768<<<1, 256, 0, st>>>(
+                    (const float*)d_routed_parts.p, n_hits, hd_cpu_out, n_miss > 0 ? 1 : 0,
+                    (const float*)lw.ffn_routed_norm.data.p, (float*)d_routed.p);
+                fused_norm_done = true;
 
-                        nano_repack_mxfp4_soa_expert(lw.up_exps_host + (size_t)e * kExpRawBytes, pin_up_c, pin_up_s);
-                        nano_repack_mxfp4_soa_expert(lw.down_exps_host + (size_t)e * kExpRawBytes, pin_dn_c, pin_dn_s);
-                        HIPCK(hipMemcpyAsync(cache.up_codes.p + (size_t)victim * kExpCodesBytes, pin_up_c, kExpCodesBytes, hipMemcpyHostToDevice, st));
-                        HIPCK(hipMemcpyAsync(cache.up_scales.p + (size_t)victim * kExpScalesBytes, pin_up_s, kExpScalesBytes, hipMemcpyHostToDevice, st));
-                        HIPCK(hipMemcpyAsync(cache.down_codes.p + (size_t)victim * kExpCodesBytes, pin_dn_c, kExpCodesBytes, hipMemcpyHostToDevice, st));
-                        HIPCK(hipMemcpyAsync(cache.down_scales.p + (size_t)victim * kExpScalesBytes, pin_dn_s, kExpScalesBytes, hipMemcpyHostToDevice, st));
-                        ++promoted;
-                        ++step_promos;
-                        ++stat_promos;
+                // Dynamic global LRU cache promotion:
+                //   - cap >= 64: async background thread + dedicated st_dma (up to 4 while filling, 1 once full)
+                //   - cap < 64:  deterministic synchronous promotion on st
+                if (cache.cap > 0 && n_miss > 0) {
+                    if (cache.async_enabled) {
+                        const int max_p = (cache.n_used < cache.cap) ? 4 : 1;
+                        int promoted = 0;
+                        for (int j = 0; j < n_miss && promoted < max_p; ++j) {
+                            int e = miss_ids[j];
+                            if (!cache.should_promote(i, e)) continue;
+                            if (cache.enqueue_async(i, e, lw.up_exps_host, lw.down_exps_host,
+                                                    protected_slots, n_prot, step_evictions)) {
+                                ++promoted;
+                                ++step_promos;
+                                ++stat_promos;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        const int max_p = (cache.n_used < cache.cap) ? 2 : 1;
+                        int promoted = 0;
+                        for (int j = 0; j < n_miss && promoted < max_p; ++j) {
+                            int e = miss_ids[j];
+                            if (!cache.should_promote(i, e)) continue;
+                            if (promoted > 0) HIPCK(hipStreamSynchronize(st));
+                            int victim = cache.promote_sync(i, e, lw.up_exps_host, lw.down_exps_host,
+                                                            protected_slots, n_prot, step_evictions, st);
+                            if (victim < 0) break;
+                            protected_slots[n_prot++] = victim;
+                            ++promoted;
+                            ++step_promos;
+                            ++stat_promos;
+                        }
                     }
                 }
             }
 
-            // 5. Routed norm + latent_up + shared + HC write
-            k_rms_norm_768<<<1, 256, 0, st>>>((float*)d_routed.p, (const float*)lw.ffn_routed_norm.data.p);
+            // 5. Routed norm (if not fused) + latent_up + shared + HC write
+            if (!fused_norm_done) {
+                k_rms_norm_768<<<1, 256, 0, st>>>((float*)d_routed.p, (const float*)lw.ffn_routed_norm.data.p);
+            }
             launch_q8<false, true>(lw.ffn_latent_up, (const float*)d_routed.p, (float*)d_y.p, (const float*)d_shared.p);
             k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
                 (float*)d_streams.p, (const float*)lw.hc_ffn_write.data.p,
@@ -1374,6 +1683,7 @@ int serve_nano(const char* path, int ctx, bool (*cancel)()) try {
         fflush(stdout);
         model.print_summary("serve", n, pf_ms, generated, dec_ms);
     } catch (const std::exception& e) {
+        model.cache.drain_promotions();
         (void)hipDeviceSynchronize();
         std::cout << "E " << e.what() << std::endl;
     }

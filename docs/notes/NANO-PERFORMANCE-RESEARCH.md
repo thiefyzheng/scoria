@@ -352,4 +352,39 @@ Implemented the full GPU-resident 40-layer engine in [src/nano.cpp](../../src/na
 1. **Compound effect:** Pinning the 4 flattest shallow layers (`blk.3, 4, 5, 7`) on the 5060M raises XTX per-layer capacity on the remaining 24 layers from `203 → 236` slots (**`+6.0 pp` hit rate**), which simultaneously cuts **both** Tier-3 CPU misses **and** synchronous PCIe 4.0 ×4 cache promotions (**`-23.4%`**).
 2. **Next biggest win inside `src/nano.cpp`:** Dynamic cache promotions currently enqueue on the main stream `hst` right after each layer — `1,014` warm promotions on the real coding prompt still burn `~500 ms` of PCIe ×4 time out of `2,853 ms`. Moving promotions to a dedicated background DMA stream + async repack thread (and adding MTP-3 / DFlash2) is the clearest path from **`44.9–55.6 tok/s`** plain toward **`60+ tok/s` plain / `130–185 tok/s` speculative**.
 
+---
+
+## 11. Mainline XTX-Only v2 Upgrades (`fdot2` + `v_perm_b32` + Async DMA Promoter)
+
+Implemented in [src/nano.cpp](../../src/nano.cpp) on branch `dev` (reusing Codex's verified HIP mixer kernels in [src/kernels/nano.h](../../src/kernels/nano.h)):
+1. **`k_q8_gemv`:** packed `h2_t` LDS (`K <= 12288`) + `ld_nt_u4` + `__builtin_amdgcn_fdot2`.
+2. **`k_moe_up_cached` / `k_moe_down_cached`:** exact FP16 E2M1 decode via `__builtin_amdgcn_perm` (`v_perm_b32`) + `fdot2` + `ld_nt_u4`, zero-atomic per-hit output buffers, and fused `k_reduce_and_rms_norm_768`.
+3. **Async background cache promoter:** dedicated non-blocking `st_dma` stream, 4-slot pinned staging ring, and worker thread (`cap >= 64`; up to 4 promotions/layer while filling, 1 once full; deterministic sync fallback for `cap < 64`).
+
+### Verification
+- Builds cleanly with both `-DSCORIA_CUDA=ON` and `-DSCORIA_CUDA=OFF`.
+- `build/test_nano`: PASS (`attention <= 1.19e-7`, `state 1.79e-7`, `gate 1.49e-8`).
+- `tests/py/test_nano.py`: **3/3 passed** on `SCORIA_NANO_5060M=0` (`13.01 s`) and `SCORIA_NANO_5060M=4` (`20.91 s`) with exact top-5 IDs across all 9 positions (`mae ~ 8.5e-4–1.1e-3`, `max_abs = 0.0079–0.0135` from FP16 `fdot2` activations vs FP32 CPU AVX2).
+- `bench/nano_compare.py`: all 48 greedy output IDs matched identically across both passes and modes.
+
+### `bench/nano_compare.py` & `bench/nano_cache.py` (6-tok prompt + 48 greedy tokens)
+
+| Configuration | Pass 1 tok/s | Pass 2 tok/s | Hits (p1 / p2) |
+|---|---:|---:|---:|
+| **XTX-only (`5060M=0`, `0 MiB` cache, 14T CPU)** | `27.09` | `28.31` | `0% / 0%` |
+| **XTX-only (`5060M=0`, `16 GiB`, `nano_cache.py`)** | `34.35` | **`56.11`** | `73.4% / 96.5%` |
+| **XTX-only (`5060M=0`, `16 GiB`, `nano_compare.py`)** | **`34.52`** | **`55.49`** | `72.3% / 96.2%` |
+| **`5060M=4L` (`16 GiB`, `nano_compare.py`)** | **`38.57`** | **`61.44`** | `82.5% / 98.7%` |
+
+### Real 46-Token C++20 Prompt + 128-Token Greedy Generation (`scoria-serve`, v1 → v2)
+
+| Metric | XTX-only v1 | XTX-only v2 | Speedup | `5060M=4L` v1 | `5060M=4L` v2 | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| **Load time** | `1.41–1.47 s` | **`1.45 s`** | — | `5.13–5.20 s` | **`3.25 s`** | — |
+| **Cold prefill (`46 tok`)** | `7.17 tok/s` | **`19.81 tok/s`** | **`2.76×`** | `15.51 tok/s` | **`31.64 tok/s`** | **`2.04×`** |
+| **Cold decode (`128 tok`)** | `14.84 tok/s` | **`48.42 tok/s`** | **`3.26×`** | `23.10 tok/s` | **`53.84 tok/s`** | **`2.33×`** |
+| **Warm prefill (`46 tok`)** | `33.35 tok/s` | **`61.85 tok/s`** | **`1.85×`** | `40.03 tok/s` | **`65.64 tok/s`** | **`1.64×`** |
+| **Warm decode (`128 tok`)** | `33.81 tok/s` | **`51.22 tok/s`** | **`1.51×`** | `44.86 tok/s` | **`64.65 tok/s`** | **`1.44×`** |
+| **XTX hit rate (cold → cum. warm)** | `70.8% → 78.9%` | **`91.5% → 94.8%`** | `+15.9 pp` | `75.5% → 84.9%` | **`92.1% → 95.8%`** | `+10.9 pp` |
+
 
