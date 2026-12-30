@@ -33,3 +33,32 @@ def test_nano_greedy():
     scores = result.stdout.split("top5")[-1].splitlines()[0].split()
     assert [int(pair.split(":")[0]) for pair in scores] == [1032, 2000, 1266, 1549, 1042]
     assert subprocess.run(cmd + ["--gen", "2046"]).returncode == 2
+
+
+@pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
+def test_nano_expert_cache(tmp_path):
+    """Compare every logit with staging, forced eviction and a reusable cache."""
+    import re
+
+    cmd = [str(ROOT / "build/scoria-run"), os.environ["SCORIA_NANO_GGUF"],
+           "--ids", "1,1000,2000,1032,1049,1046,1390,18135,55960", "--quiet"]
+    for mib in (0, 4, 4096):
+        dump = tmp_path / str(mib)
+        env = dict(os.environ, SCORIA_NANO_CACHE_STATS="1", SCORIA_NANO_CACHE_MIB=str(mib))
+        run = subprocess.run(cmd + ["--dump", str(dump)], check=True, env=env, capture_output=True, text=True)
+        stats = re.findall(r"hits=(\d+) misses=(\d+) bytes=(\d+) evictions=(\d+)", run.stderr)
+        assert len(stats) == 9
+        for hits, misses, size, evictions in stats:
+            assert int(hits) + int(misses) == 280
+            assert int(size) == int(misses) * 3342336
+        if mib == 0:
+            baseline = dump.read_bytes()
+            assert len(baseline) == 9 * 262144 * 4
+            assert all(row[0] == "0" and row[3] == "0" for row in stats)
+        else:
+            assert dump.read_bytes() == baseline
+            if mib == 4:
+                assert int(stats[0][3]) == 279
+                assert all(row[0] == "0" for row in stats)
+            else:
+                assert any(int(row[0]) > 0 for row in stats)

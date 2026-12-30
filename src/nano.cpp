@@ -5,6 +5,11 @@
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <list>
+#include <string_view>
 #include <fstream>
 #include <numeric>
 #include <iostream>
@@ -24,8 +29,9 @@ void check(hipError_t e) {
 
 struct Buffer {
     uint8_t* p = nullptr;
+    Buffer() = default;
     explicit Buffer(size_t bytes) { check(hipMalloc(&p, bytes)); }
-    ~Buffer() { (void)hipFree(p); }
+    ~Buffer() { if (p) (void)hipFree(p); }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
 };
@@ -71,15 +77,104 @@ struct History {
     Vec conv, state, keys, values;
 };
 
+// Each slot owns both MXFP4 projections. Only one FFN runs at a time and
+// its final device-to-host copy completes before another slot can be reused.
+struct ExpertCache {
+    static constexpr size_t matrix = 4096 * 768 / 32 * 17;
+    static constexpr size_t pair = 2 * matrix;
+    static constexpr size_t MiB = 1024 * 1024;
+    struct Entry { int key; size_t slot; };
+    std::list<Entry> lru;
+    std::vector<std::list<Entry>::iterator> index;
+    Buffer slab;
+    size_t capacity = 0;
+    bool trace = false;
+    unsigned hits[40]{}, misses[40]{}, evictions = 0;
+
+    explicit ExpertCache(const GgufState& model) : index(40*512, lru.end()) {
+        const char* stats = std::getenv("SCORIA_NANO_CACHE_STATS");
+        trace = stats && std::string_view(stats) == "1";
+        size_t requested = 16384;
+        if (const char* value = std::getenv("SCORIA_NANO_CACHE_MIB")) {
+            auto end = value + std::strlen(value);
+            auto result = std::from_chars(value, end, requested);
+            if (result.ec != std::errc{} || result.ptr != end)
+                throw std::runtime_error("SCORIA_NANO_CACHE_MIB must be a nonnegative integer");
+        }
+        // Dense weights upload lazily. Budget for them before taking any VRAM.
+        size_t free, total, reserve = 2048 * MiB;
+        check(hipMemGetInfo(&free, &total));
+        for (const auto& [name, t] : model.raw)
+            if (t.type != 39 && name != "token_embd.weight") reserve += t.nbytes;
+        size_t budget = std::min(requested, free > reserve ? (free-reserve)/MiB : 0);
+        capacity = budget * MiB / pair;
+        while (capacity) {
+            auto status = hipMalloc(&slab.p, capacity * pair);
+            if (status == hipSuccess) break;
+            if (status != hipErrorOutOfMemory) check(status);
+            (void)hipGetLastError();
+            capacity /= 2;
+        }
+        for (size_t slot = 0; slot < capacity; ++slot) lru.push_back({-1, slot});
+        fprintf(stderr, "NemoChonk expert cache: %zu slots (%.1f MiB)\n", capacity, capacity*pair/double(MiB));
+    }
+
+    uint8_t* get(int layer, int expert, const GgufRawTensor& up, const GgufRawTensor& down) {
+        if (layer < 0 || layer >= 40 || expert < 0 || expert >= 512)
+            throw std::runtime_error("invalid expert cache key");
+        if (!capacity) {
+            if (trace) ++misses[layer];
+            return nullptr;
+        }
+        int key = layer*512 + expert;
+        auto& it = index[key];
+        if (it != lru.end()) {
+            if (trace) ++hits[layer];
+            lru.splice(lru.begin(), lru, it);
+            return slab.p + it->slot*pair;
+        }
+        if (trace) ++misses[layer];
+        auto victim = std::prev(lru.end());
+        if (victim->key >= 0) {
+            if (trace) ++evictions;
+            index[victim->key] = lru.end();
+            victim->key = -1;
+        }
+        auto* dst = slab.p + victim->slot*pair;
+        check(hipMemcpy(dst, up.data + expert*matrix, matrix, hipMemcpyHostToDevice));
+        check(hipMemcpy(dst + matrix, down.data + expert*matrix, matrix, hipMemcpyHostToDevice));
+        // Publish only after both transfers succeed.
+        victim->key = key;
+        it = victim;
+        lru.splice(lru.begin(), lru, victim);
+        return dst;
+    }
+
+    void report() {
+        if (!trace) return;
+        auto h = std::accumulate(hits, hits+40, 0u), m = std::accumulate(misses, misses+40, 0u);
+        std::ostringstream line;
+        line << "nano_cache hits=" << h << " misses=" << m << " bytes=" << m*pair
+             << " evictions=" << evictions << " layers(hit/miss)";
+        for (int i = 0; i < 40; ++i) {
+            if (hits[i]+misses[i]) line << ' ' << i << '=' << hits[i] << '/' << misses[i];
+            hits[i] = misses[i] = 0;
+        }
+        evictions = 0;
+        std::cerr << line.str() << '\n';
+    }
+};
+
 struct Nano {
     std::unique_ptr<GgufState> model;
     std::map<string, Buffer> dense;
-    Buffer staging{4096 * 768 / 32 * 17}, input{12288 * sizeof(float)}, output{262144 * sizeof(float)};
+    Buffer staging{ExpertCache::matrix}, input{12288 * sizeof(float)}, output{262144 * sizeof(float)};
+    ExpertCache cache;
     History history[40];
     Vec streams = Vec(3072 * 3);
     string prefix;
 
-    explicit Nano(std::unique_ptr<GgufState> m) : model(std::move(m)) {}
+    explicit Nano(std::unique_ptr<GgufState> m) : model(std::move(m)), cache(*model) {}
 
     const GgufRawTensor& tensor(string name) {
         if (!name.ends_with(".bias")) name += ".weight";
@@ -93,22 +188,27 @@ struct Nano {
         return reinterpret_cast<const float*>(t.data);
     }
 
-    Vec mm(string name, const Vec& x, int rows, int expert = -1) {
-        auto& t = tensor(name);
-        int width = x.size();
-        bool bank = expert >= 0;
+    void validate(const GgufRawTensor& t, size_t width, int rows, bool bank) {
         if (width > 12288 || width % 32 || !width || rows % 4 || rows > 262144 ||
-            t.ne.size() < 2 || t.ne[0] != x.size() || t.ne[1] != size_t(rows) ||
-            (bank && (expert >= 512 || t.type != 39 || t.ne.size() < 3 || t.ne[2] != 512 ||
+            t.ne.size() < 2 || t.ne[0] != width || t.ne[1] != size_t(rows) ||
+            (bank && (t.type != 39 || t.ne.size() < 3 || t.ne[2] != 512 ||
                       width * rows != 4096 * 768)) || (!bank && t.type != 8 && t.type != 0))
             throw std::runtime_error("invalid matrix " + t.name);
         size_t expected = size_t(width) * rows / 32 * (bank ? 17 * 512 : t.type == 8 ? 34 : 128);
         if (t.nbytes != expected) throw std::runtime_error("invalid byte count for " + t.name);
-        uint8_t* ptr;
-        if (bank) {
-            ptr = staging.p;
-            size_t bytes = 4096 * 768 / 32 * 17;
-            check(hipMemcpy(ptr, t.data + bytes * expert, bytes, hipMemcpyHostToDevice));
+    }
+
+    Vec mm(string name, const Vec& x, int rows, int expert = -1, uint8_t* resident = nullptr) {
+        auto& t = tensor(name);
+        int width = x.size();
+        validate(t, width, rows, expert >= 0);
+        uint8_t* ptr = resident;
+        if (expert >= 0) {
+            if (!ptr) {
+                ptr = staging.p;
+                check(hipMemcpy(ptr, t.data + ExpertCache::matrix * expert,
+                                ExpertCache::matrix, hipMemcpyHostToDevice));
+            }
         } else {
             auto [it, fresh] = dense.try_emplace(t.name, t.nbytes);
             ptr = it->second.p;
@@ -202,16 +302,24 @@ struct Nano {
         return mm("attn_output", y, 3072);
     }
 
-    Vec ffn(const Vec& x, string suffix, int expert = -1) {
-        Vec y = mm("ffn_up"+suffix, x, suffix.empty() ? 12288 : 4096, expert);
+    Vec ffn(const Vec& x, string suffix, int expert = -1, int layer = -1) {
+        uint8_t* pair = nullptr;
+        if (expert >= 0) {
+            auto& up = tensor("ffn_up_exps");
+            auto& down = tensor("ffn_down_exps");
+            validate(up, 768, 4096, true);
+            validate(down, 4096, 768, true);
+            pair = cache.get(layer, expert, up, down);
+        }
+        Vec y = mm("ffn_up"+suffix, x, suffix.empty() ? 12288 : 4096, expert, pair);
         for (float& v : y) {
             v = 16.f * tanhf(std::max(0.f, v) / 16.f);
             v *= v;
         }
-        return mm("ffn_down"+suffix, y, x.size(), expert);
+        return mm("ffn_down"+suffix, y, x.size(), expert, pair ? pair + ExpertCache::matrix : nullptr);
     }
 
-    Vec moe(const Vec& x, const Vec& shortcut) {
+    Vec moe(const Vec& x, const Vec& shortcut, int layer) {
         auto prob = mm("ffn_gate_inp", shortcut, 512);
         auto bias = weights("exp_probs_b.bias", 512);
         for (auto& p : prob) p = sigmoid(p);
@@ -225,7 +333,7 @@ struct Nano {
         Vec latent = mm("ffn_latent_down", shortcut, 768), routed(768);
         for (int j = 0; j < 10; ++j) {
             int e = order[j];
-            auto y = ffn(latent, "_exps", e);
+            auto y = ffn(latent, "_exps", e, layer);
             for (int i = 0; i < 768; ++i) routed[i] += y[i]*prob[e]*3.16f/sum;
         }
         normalize(routed.data(), 768, weights("ffn_routed_norm", 768));
@@ -251,9 +359,10 @@ struct Nano {
             write("attn", has("ssm_a") ? recurrent(x, history[i]) : attention(x, history[i]));
             if (has("ffn_norm")) {
                 x = read("ffn", "ffn_norm");
-                write("ffn", shortcut.empty() ? ffn(x, "") : moe(x, shortcut));
+                write("ffn", shortcut.empty() ? ffn(x, "") : moe(x, shortcut, i));
             }
         }
+        cache.report();
         prefix.clear();
         if (!need_logits) return {};
         return mm("output", read("head", "output_norm"), 262144);

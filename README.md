@@ -59,13 +59,34 @@ Tekken tokenizer and chat template. Supported reasoning efforts are `low`,
 including generation. At this length the attention indexer would select the
 entire causal prefix. Longer contexts require sparse selection.
 
-This is a correctness-first implementation. HIP runs matrix products, while the
-CPU handles routing, recurrent state, attention and sampling. Dense matrices
-stay in VRAM after first use. The 50 GiB checkpoint is memory mapped and each
-MoE layer transfers ten selected expert pairs to the GPU per token. Expect
-substantial PCIe traffic. Use a host with at least 64 GiB RAM for testing.
-Each request starts with empty state. There is no prefix cache or speculative
-decoding for this model.
+HIP runs matrix products. The CPU handles routing, recurrent state, attention
+and sampling. Use a host with at least 64 GiB RAM for the memory-mapped
+checkpoint. Each request starts with empty sequence state. There is no prefix
+cache or speculative decoding for this model.
+
+### Nano expert cache
+
+Scoria keeps dense matrices on the GPU and caches MXFP4 up/down pairs across
+tokens and requests in one process. A miss transfers 3.1875 MiB. The least
+recently used pair is evicted when the cache is full.
+
+- `SCORIA_NANO_CACHE_MIB` sets the VRAM budget in MiB (default 16384, 0
+  disables caching). Scoria reserves room for dense matrices and 2 GiB of
+  headroom, rounds down to whole slots, and halves the allocation on GPU
+  out-of-memory errors. Check stderr for actual capacity.
+- `SCORIA_NANO_CACHE_STATS=1` writes hits, misses, expert transfer bytes,
+  evictions and per-layer hit/miss counts to stderr after each token.
+
+Run the GPU checks and compare two identical greedy requests in each mode:
+
+```bash
+SCORIA_NANO_GGUF="$model" pytest -q tests/py/test_nano.py
+python3 bench/nano_cache.py "$model" --mib 16384 --tokens 48
+```
+
+The benchmark excludes the first generated token from decode throughput
+because prefill produces it. Pass two repeats the same routes and measures
+warm-cache reuse. Results depend on the prompt, available VRAM and PCIe link.
 
 ## Requirements
 
