@@ -297,3 +297,55 @@ def test_ui_command_help(capsys):
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "--api-port" in out and "--models-dir" in out and "--open" in out
+
+
+def test_paths_and_config_commands(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("SCORIA_MODELS_DIR", raising=False)
+    monkeypatch.delenv("SCORIA_LOG", raising=False)
+    monkeypatch.delenv("SCORIA_CACHE_DIR", raising=False)
+
+    mdir = tmp_path / "my-models"
+    kvdir = tmp_path / "my-kv"
+    assert cli.main([
+        "config", "--add-models-dir", str(mdir), "--cache-dir", str(kvdir),
+        "--port", "9100", "--api-port", "9101", "--host", "0.0.0.0",
+    ]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["paths", "--json"], root=str(tmp_path / "repo")) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["config"] == str(tmp_path / "cfg" / "scoria" / "config.json")
+    assert info["log"] == str(tmp_path / "state" / "scoria" / "serve-log.jsonl")
+    assert info["kvcache"] == str(kvdir)
+    assert info["kvcache_configured"] is True
+    assert str(mdir) in info["models_dirs"]
+
+    assert cli.main(["config", "--remove-models-dir", str(mdir), "--clear-cache-dir"]) == 0
+    out = capsys.readouterr().out
+    cfg = json.loads("\n".join(line for line in out.splitlines() if not line.startswith("#")))
+    assert cfg["models_dirs"] == []
+    assert "cache_dir" not in cfg
+
+
+def test_ui_command_uses_config_defaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    assert cli.main(["config", "--port", "9295", "--api-port", "9290", "--host", "0.0.0.0"]) == 0
+
+    procs = []
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd: (procs.append(_FakeProc(cmd)), procs[-1])[1])
+    monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: True)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: cli.signal.getsignal(cli.signal.SIGINT)(cli.signal.SIGINT, None))
+
+    rc = cli.main(["ui"], root=str(tmp_path / "repo"))
+    assert rc == 0
+    assert procs[0].cmd[procs[0].cmd.index("--port") + 1] == "9290"
+    assert procs[0].cmd[procs[0].cmd.index("--host") + 1] == "0.0.0.0"
+    assert procs[1].cmd[procs[1].cmd.index("--port") + 1] == "9295"
+    assert procs[1].cmd[procs[1].cmd.index("--backend") + 1] == "http://127.0.0.1:9290"

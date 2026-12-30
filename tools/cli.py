@@ -16,6 +16,11 @@ import urllib.error
 import urllib.request
 import webbrowser
 
+try:
+    import paths
+except ImportError:
+    from tools import paths
+
 VERSION = "0.3.2"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -35,6 +40,8 @@ Commands:
   setup [args...]      Run hardware-scanning .scoria pack wizard (tools/setup.py)
   update [args...]     Pull latest main, rebuild, and refresh deps
   convert [args...]    Convert HF BF16 / GGUF experts to .scoria (convert/convert.py)
+  paths [--json]       Show resolved XDG directories and model search paths
+  config [args...]     View or update ~/.config/scoria/config.json
   version              Print scoria version
   help [command]       Show this help or help for a subcommand
 
@@ -228,18 +235,126 @@ def _stop_proc(proc, timeout=5.0):
         pass
 
 
+def _cmd_paths(args, root=ROOT):
+    ap = argparse.ArgumentParser(prog="scoria paths", description="Show resolved Scoria XDG directories and config paths.")
+    ap.add_argument("--json", action="store_true", help="print paths as JSON")
+    ns = ap.parse_args(args)
+    cfg = paths.load_config()
+    ws = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(root))
+    info = {
+        "config": paths.config_path(),
+        "models": paths.models_dir(),
+        "log": paths.resolve_log_path(cfg),
+        "cache": paths.cache_dir(),
+        "kvcache": paths.resolve_cache_dir(cfg) or paths.default_kv_cache_dir(),
+        "kvcache_configured": bool(paths.resolve_cache_dir(cfg)),
+        "checkout": root,
+        "models_dirs": paths.configured_model_dirs(workspace=ws, root=root, cwd=os.getcwd(), cfg=cfg),
+    }
+    if ns.json:
+        print(json.dumps(info, indent=2))
+        return 0
+    print(f"config:      {info['config']}")
+    print(f"models:      {info['models']}")
+    print(f"log:         {info['log']}")
+    print(f"cache:       {info['cache']}")
+    kv_suffix = "" if info["kvcache_configured"] else " (default; unset)"
+    print(f"kvcache:     {info['kvcache']}{kv_suffix}")
+    print(f"checkout:    {info['checkout']}")
+    print("models_dirs:")
+    for d in info["models_dirs"]:
+        print(f"  - {d}")
+    return 0
+
+
+def _cmd_config(args):
+    ap = argparse.ArgumentParser(prog="scoria config", description="View or update ~/.config/scoria/config.json.")
+    ap.add_argument("--show", action="store_true", help="print current config as JSON")
+    ap.add_argument("--add-models-dir", action="append", default=[], metavar="DIR",
+                    help="add a directory to models_dirs (repeatable)")
+    ap.add_argument("--remove-models-dir", action="append", default=[], metavar="DIR",
+                    help="remove a directory from models_dirs (repeatable)")
+    ap.add_argument("--cache-dir", default=None, metavar="DIR", help="set default SSD KV cache directory ('' clears)")
+    ap.add_argument("--clear-cache-dir", action="store_true", help="clear default SSD KV cache directory")
+    ap.add_argument("--port", type=int, default=None, help="set default WebUI/dashboard port")
+    ap.add_argument("--api-port", type=int, default=None, help="set default OpenAI API port")
+    ap.add_argument("--host", default=None, help="set default bind host")
+    ap.add_argument("--log", default=None, metavar="FILE", help="set default request log path")
+    ns = ap.parse_args(args)
+
+    cfg = paths.load_config()
+    changed = False
+
+    if ns.add_models_dir or ns.remove_models_dir:
+        cur = [p for p in cfg.get("models_dirs", []) if isinstance(p, str) and p.strip()]
+        seen = {os.path.abspath(os.path.expanduser(p)) for p in cur}
+        for d in ns.add_models_dir:
+            norm = os.path.abspath(os.path.expanduser(d))
+            if norm not in seen:
+                cur.append(norm)
+                seen.add(norm)
+                changed = True
+        rem = {os.path.abspath(os.path.expanduser(d)) for d in ns.remove_models_dir}
+        if rem:
+            filtered = [p for p in cur if os.path.abspath(os.path.expanduser(p)) not in rem]
+            if len(filtered) != len(cur):
+                cur = filtered
+                changed = True
+        cfg["models_dirs"] = cur
+
+    if ns.clear_cache_dir or ns.cache_dir == "":
+        if "cache_dir" in cfg:
+            cfg.pop("cache_dir", None)
+            changed = True
+    elif ns.cache_dir is not None:
+        cfg["cache_dir"] = os.path.abspath(os.path.expanduser(ns.cache_dir))
+        changed = True
+
+    if ns.port is not None:
+        cfg["port"] = ns.port
+        changed = True
+    if ns.api_port is not None:
+        cfg["api_port"] = ns.api_port
+        changed = True
+    if ns.host is not None:
+        cfg["host"] = ns.host
+        changed = True
+    if ns.log is not None:
+        if ns.log == "":
+            cfg.pop("log", None)
+        else:
+            cfg["log"] = os.path.abspath(os.path.expanduser(ns.log))
+        changed = True
+
+    cfg_file = paths.config_path()
+    if changed:
+        paths.save_config(cfg, cfg_file)
+    print(f"# {cfg_file}")
+    print(json.dumps(cfg, indent=2))
+    return 0
+
+
 def _cmd_ui(args, root=ROOT):
+    cfg = paths.load_config()
+    default_port = cfg["port"] if isinstance(cfg.get("port"), int) and not isinstance(cfg.get("port"), bool) else 8095
+    default_api_port = cfg["api_port"] if isinstance(cfg.get("api_port"), int) and not isinstance(cfg.get("api_port"), bool) else 8090
+    default_host = cfg["host"] if isinstance(cfg.get("host"), str) and cfg["host"].strip() else "127.0.0.1"
+
     ap = argparse.ArgumentParser(
         prog="scoria ui",
         description="Start the Scoria HTTP server and WebUI with no model loaded so you can pick and load one from the browser.",
     )
-    ap.add_argument("--port", type=int, default=8095, help="WebUI/dashboard HTTP port (default: 8095)")
-    ap.add_argument("--api-port", type=int, default=8090, help="OpenAI API HTTP port (default: 8090)")
-    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=default_port, help=f"WebUI/dashboard HTTP port (default: {default_port})")
+    ap.add_argument("--api-port", type=int, default=default_api_port, help=f"OpenAI API HTTP port (default: {default_api_port})")
+    ap.add_argument("--host", default=default_host, help=f"HTTP bind address (default: {default_host})")
     ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
                     help="directory to scan for compatible .gguf/.scoria models (repeatable)")
     ap.add_argument("--web-model", action="append", default=[], metavar="PACK",
                     help="additional compatible model file for the loader (repeatable)")
+    ap.add_argument("--cache-dir", default=None, metavar="DIR",
+                    help="SSD KV prefix cache directory (forwarded to API server and dashboard)")
+    ap.add_argument("--log", default=None, metavar="FILE",
+                    help="request log JSONL path (forwarded to API server and dashboard)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
 
@@ -257,11 +372,19 @@ def _cmd_ui(args, root=ROOT):
         serve_cmd += ["--models-dir", d]
     for wm in ns.web_model:
         serve_cmd += ["--web-model", wm]
+    if ns.cache_dir is not None:
+        serve_cmd += ["--cache-dir", ns.cache_dir]
+    if ns.log is not None:
+        serve_cmd += ["--log", ns.log]
 
     ui_cmd = [
         pick_python(root, need_ml=False), os.path.join(root, "tools", "dashboard.py"),
         "--host", ns.host, "--port", str(ns.port), "--backend", backend_url,
     ]
+    if ns.cache_dir is not None:
+        ui_cmd += ["--cache-dir", ns.cache_dir]
+    if ns.log is not None:
+        ui_cmd += ["--log", ns.log]
 
     stopping = False
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -370,6 +493,12 @@ def main(argv=None, root=ROOT, exec_fn=os.execv):
 
     if cmd == "ui":
         return _cmd_ui(rest, root=root)
+
+    if cmd == "paths":
+        return _cmd_paths(rest, root=root)
+
+    if cmd == "config":
+        return _cmd_config(rest)
 
     if cmd == "build":
         return _cmd_build(rest, root=root)

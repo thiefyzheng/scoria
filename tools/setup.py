@@ -20,12 +20,19 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import packs  # noqa: E402  (tools/packs.py: the pack manifest)
+import paths  # noqa: E402  (tools/paths.py: XDG directories)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 DEFAULT_HF_REPO = "thiefyzheng/Qwen4-35B-A3B-scoria"
-DEFAULT_DIR = "./Qwen4-35B-A3B-scoria"
+
+
+def default_dir():
+    return os.path.join(paths.models_dir(), "Qwen4-35B-A3B-scoria")
+
+
+DEFAULT_DIR = default_dir()
 
 PACK_IQ5 = "qwen4-35b-a3b-iqks3-dk20-hcu10-h6-mq4-i8g64.scoria"   # default
 PACK_Q5 = "qwen4-35b-a3b-g5u5d5-i8g64.scoria"   # deprecated (archival): PACK_IQ5 is better at the same speed
@@ -276,7 +283,7 @@ def build_parser():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     ap.add_argument("--hf-repo", default=DEFAULT_HF_REPO, help="Hugging Face repo ID")
-    ap.add_argument("--dir", default=DEFAULT_DIR, help="target local directory for downloaded files")
+    ap.add_argument("--dir", default=default_dir(), help="target local directory for downloaded files")
     ap.add_argument("--dry-run", action="store_true", help="print detected hardware and commands without downloading")
     ap.add_argument("-y", "--yes", action="store_true", help="download without interactive confirmation")
     return ap

@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+import paths
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_REMOTE = "https://github.com/thiefyzheng/scoria.git"
 BRANCH = "main"
@@ -33,8 +35,7 @@ def disabled():
 
 
 def cache_path():
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(base, "scoria", "update-check.json")
+    return os.path.join(paths.cache_dir(), "update-check.json")
 
 
 def _load_cache(path):

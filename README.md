@@ -134,9 +134,13 @@ scoria status
 | `scoria status [--url URL] [--json]` | Check live server health, model, phase, and context |
 | `scoria info [args...]` | Inspect a `.scoria` pack (`build/scoria-info`) |
 | `scoria setup` / `update` / `convert` | Pack wizard, self-updater, and checkpoint converter |
+| `scoria paths [--json]` | Show resolved XDG directories and active model search paths |
+| `scoria config [args...]` | View or update `~/.config/scoria/config.json` |
 | `scoria version` / `help [cmd]` | Print version or subcommand help |
 
-Environment overrides: `SCORIA_PYTHON` (Python interpreter; auto-detects `.venv` or sibling `venv-conv`) and `SCORIA_URL` (default `http://127.0.0.1:8090` for `scoria status`).
+Default XDG directories: config `~/.config/scoria/config.json`, models `~/.local/share/scoria/models`, request log `~/.local/state/scoria/serve-log.jsonl`, and cache `~/.cache/scoria` (SSD KV cache under `kvcache/` when configured).
+
+Environment overrides: `SCORIA_PYTHON` (Python interpreter; auto-detects `.venv` or sibling `venv-conv`), `SCORIA_URL` (default `http://127.0.0.1:8090` for `scoria status`), `SCORIA_MODELS_DIR`, `SCORIA_LOG`, and `SCORIA_CACHE_DIR`.
 
 ## Documentation
 

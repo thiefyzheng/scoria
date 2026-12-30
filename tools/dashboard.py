@@ -19,8 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
     import chat_ui
+    import paths
 except ImportError:
-    from tools import chat_ui
+    from tools import chat_ui, paths
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                                    # .../scoria
@@ -37,9 +38,9 @@ def build_parser():
     ap.add_argument("--port", type=int, default=8095, help="HTTP listen port for the dashboard UI")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     ap.add_argument("--backend", default="http://127.0.0.1:8090", help="base URL of the serve.py server")
-    ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"), help="serve.py request log (JSONL)")
-    ap.add_argument("--cache-dir", default=os.environ.get("SCORIA_CACHE_DIR", ""),
-                    help="serve.py --cache-dir to report SSD prefix-cache usage for (default $SCORIA_CACHE_DIR)")
+    ap.add_argument("--log", default=paths.resolve_log_path(), help="serve.py request log (JSONL)")
+    ap.add_argument("--cache-dir", default=paths.resolve_cache_dir(),
+                    help="serve.py --cache-dir to report SSD prefix-cache usage for (default $SCORIA_CACHE_DIR or config)")
     ap.add_argument("--ssd-ttl", type=int, default=10, help="min seconds between SSD cache directory scans")
     ap.add_argument("--gpu-ttl", type=int, default=3, help="min seconds between rocm-smi calls")
     ap.add_argument("--no-gpu", action="store_true", help="do not probe the GPU")

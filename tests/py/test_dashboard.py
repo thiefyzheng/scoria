@@ -378,6 +378,17 @@ def test_cache_stats_clears_snapshot_when_unloaded(monkeypatch):
     assert D._cache_last["data"] is None
 
 
+def test_dashboard_xdg_defaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("SCORIA_LOG", raising=False)
+    monkeypatch.delenv("SCORIA_CACHE_DIR", raising=False)
+    args = D.build_parser().parse_args([])
+    assert args.log == str(tmp_path / "state" / "scoria" / "serve-log.jsonl")
+    assert args.cache_dir == ""
+
+
 # --------------------------------------------------------------------------- regressions
 def test_dashboard_server_daemon_threads():
     assert D.DashboardServer.daemon_threads is True

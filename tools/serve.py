@@ -13,6 +13,11 @@ import argparse, base64, contextlib, hashlib, io, json, os, re, shlex, signal, s
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    import paths
+except ImportError:
+    from tools import paths
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 WS = os.environ.get("SCORIA_WORKSPACE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # repo parent: models, llama.cpp, data
@@ -54,12 +59,12 @@ def build_parser():
     ap.add_argument("--draft-vocab", default=os.path.join(ROOT, "data", "draft-vocab", "qwen4-mtp.txt"),
                     help="MTP draft vocabulary file (used with --mtp; the shipped one makes --profile iq5 with MTP fit "
                          "in 24 GiB; pass '' for the full head)")
-    ap.add_argument("--model-dir", default=os.path.join(WS, "Qwen4-35B-A3B"),
+    ap.add_argument("--model-dir", default=paths.resolve_model_dir(workspace=WS),
                     help="Hugging Face checkpoint directory for tokenizer, chat template, and vision weights")
     ap.add_argument("--model-id", default="scoria-qwen4-35b-a3b",
                     help="model ID reported by /v1/models and chat completions")
-    ap.add_argument("--log", default=os.path.join(WS, "refout", "serve-log.jsonl"),
-                    help="JSONL file path for per-request metrics logging")
+    ap.add_argument("--log", default=paths.resolve_log_path(),
+                    help="JSONL file path for per-request metrics logging (default $SCORIA_LOG or ~/.local/state/scoria/serve-log.jsonl)")
     ap.add_argument("--effort", default="high", help="reasoning effort when the request names none: xhigh|high|low|off")
     ap.add_argument("--engine-bin", default=os.path.join(ROOT, "build", "scoria-serve"), help="path to scoria-serve binary")
     ap.add_argument("--engine-args", default="", help="extra args for scoria-serve")
@@ -68,8 +73,8 @@ def build_parser():
                          "(a short note + </think>) and the model goes on to its answer or tool call")
     ap.add_argument("--cache-mb", type=int, default=4096, help="prefix cache budget in MiB (0 disables)")
     ap.add_argument("--cache-ttl", type=int, default=1800, help="prefix cache entry TTL in seconds (0 disables expiry)")
-    ap.add_argument("--cache-dir", default=os.environ.get("SCORIA_CACHE_DIR", ""),
-                    help="persist prefix cache snapshots to this SSD directory (empty = host RAM; default $SCORIA_CACHE_DIR)")
+    ap.add_argument("--cache-dir", default=paths.resolve_cache_dir(),
+                    help="persist prefix cache snapshots to this SSD directory (empty = host RAM; default $SCORIA_CACHE_DIR or config)")
     ap.add_argument("--idle-unload", type=int, default=0,
                     help="unload scoria-serve (freeing all VRAM) after N idle seconds; auto-reloads on next request (0 disables)")
     ap.add_argument("--lazy-load", action="store_true",
@@ -269,7 +274,7 @@ def web_models():
     if A.models_dir:
         scan_roots(A.models_dir)
     elif A.pack is None:
-        scan_roots((WS, ROOT, os.getcwd()))
+        scan_roots(paths.configured_model_dirs(workspace=WS, root=ROOT, cwd=os.getcwd()))
     elif not A.web_model:
         # GGUF repositories often keep each quantization in its own directory.
         root = Path(A.pack).absolute().parent

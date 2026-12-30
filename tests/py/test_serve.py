@@ -876,6 +876,37 @@ def test_no_model_http_endpoints(monkeypatch, tmp_path):
     assert code == 200 and cache["loaded"] is False and cache["entries"] == 0
 
 
+def test_serve_xdg_defaults_and_model_discovery(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("SCORIA_MODELS_DIR", raising=False)
+    monkeypatch.delenv("SCORIA_LOG", raising=False)
+    monkeypatch.delenv("SCORIA_CACHE_DIR", raising=False)
+
+    xdg_models = tmp_path / "data" / "scoria" / "models"
+    xdg_models.mkdir(parents=True)
+    p_xdg = _write_fake_gguf(xdg_models / "Muse-Glimmer-Q4.gguf", "muse-glimmer")
+
+    extra_dir = tmp_path / "extra-models"
+    extra_dir.mkdir()
+    p_cfg = extra_dir / "pack.scoria"
+    p_cfg.touch()
+    cfg_file = tmp_path / "cfg" / "scoria" / "config.json"
+    cfg_file.parent.mkdir(parents=True)
+    cfg_file.write_text(json.dumps({"models_dirs": [str(extra_dir)], "cache_dir": str(tmp_path / "kv")}))
+
+    args = serve.build_parser().parse_args(["--no-model"])
+    assert args.log == str(tmp_path / "state" / "scoria" / "serve-log.jsonl")
+    assert args.cache_dir == str(tmp_path / "kv")
+    monkeypatch.setattr(serve, "A", args)
+    monkeypatch.setattr(serve, "WS", "/nonexistent-ws")
+    monkeypatch.setattr(serve, "ROOT", "/nonexistent-root")
+    found = serve.web_models()
+    assert str(p_cfg) in found and str(p_xdg) in found
+
+
 def test_web_models_discovery_filters_shards_helpers_depth_symlinks_and_arches(monkeypatch, tmp_path):
     mdir = tmp_path / "models"
     mdir.mkdir()

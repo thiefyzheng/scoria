@@ -13,6 +13,11 @@ import os
 import time
 import urllib.request
 
+try:
+    import paths
+except ImportError:
+    from tools import paths
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHIPPED = os.path.join(HERE, "packs.json")
 TTL_S = 24 * 3600
@@ -20,8 +25,7 @@ HF = "https://huggingface.co"
 
 
 def _cache_dir():
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(base, "scoria")
+    return paths.cache_dir()
 
 
 def _cached(name, now, fetch):
