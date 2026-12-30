@@ -113,6 +113,14 @@ python3 convert/convert.py --model Qwen4-35B-A3B --out model-q5k.scoria \
 python3 tools/serve.py model-q5k.scoria --profile q5k-max --port 8090
 ```
 
+### Browser model loader
+
+Start `tools/serve.py` with your initial model and optionally `--lazy-load` to defer GPU allocation. Run `python3 tools/dashboard.py` and open [Chat](http://127.0.0.1:8095/). Choose **Model** to select weights, context length and KV precision, then **Load model**. The same panel is available in `tools/chat_ui.py`.
+
+The picker lists same-family GGUFs and, for Qwen4, Scoria packs beside the initial model. It also checks sibling quantization folders in repositories laid out like `*-GGUF/UD-Q4_K_XL/`. Only the first shard is selectable. To specify the choices yourself, repeat `--web-model PATH` on the server command line. The initial model stays available. Use trusted weights compatible with the startup tokenizer, vision and draft settings. Restart the server to change model families or refresh the list.
+
+Changes affect all clients until server restart. The API model ID stays the same. Keep both services on trusted interfaces because callers can reload the engine. A busy server rejects changes during chat generation.
+
 ### Packs ([Hugging Face](https://huggingface.co/thiefyzheng/Qwen4-35B-A3B-scoria))
 
 | pack | status | experts | profile | use |

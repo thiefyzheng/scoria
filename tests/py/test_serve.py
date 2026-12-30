@@ -729,3 +729,46 @@ def test_shipped_draft_vocab_goes_with_mtp(monkeypatch):
     cmd = build_cmd(["--mtp", "3", "--draft-vocab", ""])                 # '' = the full head
     assert "--draft-vocab" not in cmd
     assert "--draft-vocab" not in build_cmd([])          # no MTP, no vocabulary
+
+
+def test_web_loader(monkeypatch, tmp_path):
+    first, second = [tmp_path / name for name in ("first.scoria", "second.scoria")]
+    first.touch()
+    second.touch()
+    args = serve.build_parser().parse_args([str(first), "--lazy-load", "--ctx", "4096"])
+    monkeypatch.setattr(serve, "A", args)
+    engine = serve.Engine()
+    monkeypatch.setattr(serve, "ENGINE", engine)
+    assert engine.loader()["models"] == [first.name, second.name]
+
+    starts = []
+
+    def start():
+        starts.append(engine.cmd)
+        if engine.ctx == 32768:
+            raise RuntimeError("out of memory")
+        engine.p = object()
+
+    monkeypatch.setattr(engine, "_start_locked", start)
+    monkeypatch.setattr(engine, "_stop_locked", lambda reason: setattr(engine, "p", None))
+    monkeypatch.setattr(engine, "is_loaded", lambda: engine.p is not None)
+
+    def post(**changes):
+        raw = json.dumps(dict({"model": 1, "ctx": 8192, "kv": 8}, **changes)).encode()
+        sock = FakeSock()
+        h = mk_handler(sock)
+        h.path = "/v1/scoria/loader"
+        h.headers = {"Content-Length": str(len(raw)), "X-Scoria-Loader": "1"}
+        h.rfile = io.BytesIO(raw)
+        h.do_POST()
+        return int(sock.getvalue().split()[1])
+
+    assert post(model=-1) == post(model="/tmp/a") == post(kv=4) == post(ctx=True) == 400
+    with serve.REQUEST_LOCK:
+        assert post() == 409
+    assert not starts
+    assert post() == 200
+    assert engine.cmd[1:6] == [str(second), "--ctx", "8192", "--kv", "8"]
+    assert post(model=0, ctx=32768) == 500
+    assert starts[0] == starts[2]
+    assert engine.loader()["loaded"] and engine.ctx == 8192 and args.pack == str(second)

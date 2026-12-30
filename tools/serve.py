@@ -10,6 +10,7 @@ file with its prompt reuse, prefill time and decode speed.
 usage: serve.py PACK [--port 8090] [--ctx 65536] [--model-dir DIR] [--log FILE] [--effort high]
 """
 import argparse, base64, contextlib, hashlib, io, json, os, re, shlex, signal, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +24,8 @@ def build_parser():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     ap.add_argument("pack", nargs="?", default=None, help="path to .gguf (first shard or single file) or .scoria model pack (optional with --setup)")
+    ap.add_argument("--web-model", action="append", default=[], metavar="PACK",
+                    help="additional compatible weights for the browser loader (repeatable)")
     ap.add_argument("--setup", action="store_true",
                     help="run hardware-scanning setup wizard (tools/setup.py) to recommend and download a model pack")
     ap.add_argument("--update", action="store_true",
@@ -106,37 +109,74 @@ VisionEncoder5060M = VisionEncoderCPU = compute_mrope_3d = None
 
 STARTED = time.time()   # wall clock at server start: the dashboard's "since restart" window
 
+# Cover prompt construction and streaming as well as native engine access.
+REQUEST_LOCK = threading.Lock()
+
+
+def web_models():
+    from pathlib import Path
+
+    root = Path(A.pack).absolute().parent
+    models = [A.pack]
+    candidates = [Path(p) for p in A.web_model]
+    if not candidates:
+        # GGUF repositories often keep each quantization in its own directory.
+        roots = [root]
+        quant = re.compile(r"(?:UD-)?I?Q[0-9][A-Za-z0-9_-]*")
+        if quant.fullmatch(root.name) and root.parent.name.lower().endswith("-gguf"):
+            roots.extend(d for d in root.parent.iterdir() if d != root and quant.fullmatch(d.name)
+                         and d.is_dir() and not d.is_symlink())
+        candidates = sorted(p for d in roots for p in d.glob("*") if not p.is_symlink())
+    for p in candidates:
+        if p.suffix not in (".gguf", ".scoria") or not p.is_file():
+            continue
+        if p.resolve() == Path(A.pack).resolve() or re.search(r"-(?!00001-)\d{5}-of-\d{5}\.gguf$", p.name):
+            continue
+        if p.suffix == ".gguf":
+            from gguf_tokenizer import peek_gguf_arch
+            if peek_gguf_arch(str(p)) != MODEL_ARCH:
+                continue
+        elif MODEL_ARCH != "qwen4exp":
+            continue
+        models.append(str(p))
+    return models
+
+
 class Engine:
-    def __init__(self):
-        cmd = [A.engine_bin, A.pack]
-        if A.profile:
-            cmd += ["--profile", A.profile]
-        if A.ctx is not None:
-            cmd += ["--ctx", str(A.ctx)]
-        if A.kv:
-            cmd += ["--kv", str(A.kv)]
-        if A.kv_stream is True:
+    @staticmethod
+    def command(args):
+        cmd = [args.engine_bin, args.pack]
+        if args.profile:
+            cmd += ["--profile", args.profile]
+        if args.ctx is not None:
+            cmd += ["--ctx", str(args.ctx)]
+        if args.kv:
+            cmd += ["--kv", str(args.kv)]
+        if args.kv_stream is True:
             cmd += ["--kv-stream"]
-        elif A.kv_stream is False:
+        elif args.kv_stream is False:
             cmd += ["--no-kv-stream"]
-        if A.kv_cache_g:
-            cmd += ["--kv-cache-g", str(A.kv_cache_g)]
-        extra = shlex.split(A.engine_args)
-        if A.mtp is not None and "--mtp" not in extra:
-            cmd += ["--mtp", str(A.mtp)]
-        if A.dflash and "--dflash" not in extra:
-            cmd += ["--dflash", A.dflash]
-        mtp_on = bool(A.mtp) or "--mtp" in extra
-        if mtp_on and A.draft_vocab and "--draft-vocab" not in extra:
-            cmd += ["--draft-vocab", A.draft_vocab]
+        if args.kv_cache_g:
+            cmd += ["--kv-cache-g", str(args.kv_cache_g)]
+        extra = shlex.split(args.engine_args)
+        if args.mtp is not None and "--mtp" not in extra:
+            cmd += ["--mtp", str(args.mtp)]
+        if args.dflash and "--dflash" not in extra:
+            cmd += ["--dflash", args.dflash]
+        mtp_on = bool(args.mtp) or "--mtp" in extra
+        if mtp_on and args.draft_vocab and "--draft-vocab" not in extra:
+            cmd += ["--draft-vocab", args.draft_vocab]
         if "--cache-mb" not in extra:
-            cmd += ["--cache-mb", str(A.cache_mb)]
+            cmd += ["--cache-mb", str(args.cache_mb)]
         if "--cache-ttl" not in extra:
-            cmd += ["--cache-ttl", str(A.cache_ttl)]
-        if A.cache_dir and "--cache-dir" not in extra:
-            cmd += ["--cache-dir", A.cache_dir]
+            cmd += ["--cache-ttl", str(args.cache_ttl)]
+        if args.cache_dir and "--cache-dir" not in extra:
+            cmd += ["--cache-dir", args.cache_dir]
         cmd += extra
-        self.cmd = cmd
+        return cmd
+
+    def __init__(self):
+        self.cmd = self.command(A)
         self.p = None
         self.ctx = A.ctx
         self.lock = threading.Lock()
@@ -152,6 +192,53 @@ class Engine:
         if A.idle_unload > 0:
             t = threading.Thread(target=self._watchdog, daemon=True)
             t.start()
+
+    @cached_property
+    def models(self):
+        return web_models()
+
+    def loader(self):
+        return dict(models=[os.path.basename(p) for p in self.models],
+                    model=self.models.index(A.pack), ctx=A.ctx, kv=A.kv, loaded=self.is_loaded())
+
+    def configure(self, body):
+        global TOK, GEN, STOPS
+        if not isinstance(body, dict) or set(body) != {"model", "ctx", "kv"} or any(
+                type(v) is not int for v in body.values()):
+            raise ValueError("Expected integer model, ctx and kv")
+        index, ctx, kv = body["model"], body["ctx"], body["kv"]
+        if not 0 <= index < len(self.models) or not 256 <= ctx <= 1048576 or kv not in (0, 8, 16):
+            raise ValueError("Invalid model, context or KV precision")
+        if {"--ctx", "--kv"}.intersection(shlex.split(A.engine_args)):
+            raise ValueError("Move --ctx and --kv out of --engine-args to use the loader")
+        pack = self.models[index]
+        args = argparse.Namespace(**vars(A))
+        args.pack, args.ctx, args.kv = pack, ctx, kv
+        cmd = self.command(args)
+        tokenizer = None
+        if pack != A.pack and MODEL_ARCH == "muse-glimmer":
+            from gguf_tokenizer import GgufTokenizer
+            tokenizer = GgufTokenizer(pack)
+        with self.lock:
+            if cmd != self.cmd:
+                previous = self.cmd, self.ctx
+                loaded = self.is_loaded()
+                self._stop_locked("reconfigure")
+                self.cmd, self.ctx = cmd, ctx
+                try:
+                    self._start_locked()
+                except Exception:
+                    self.cmd, self.ctx = previous
+                    self.set_phase("unloaded")
+                    if loaded:
+                        self._start_locked()
+                    raise
+                A.pack, A.ctx, A.kv = pack, ctx, kv
+                if tokenizer is not None:
+                    TOK, GEN, STOPS = tokenizer, dict(tokenizer.default_gen), [tokenizer.eos_id, tokenizer.eot_id]
+            else:
+                self._start_locked()
+            return self.loader()
 
     def set_phase(self, phase, detail=None):
         self.phase = phase
@@ -1052,6 +1139,10 @@ class H(BaseHTTPRequestHandler):
             self._client_gone()
 
     def do_GET(self):
+        if self.path == "/v1/scoria/loader":
+            with ENGINE.lock:
+                settings = ENGINE.loader()
+            return self._json(200, settings)
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             has_vis = bool(VISION is not None or (VISION_SWAP > 0 and VISION_LIB))
             return self._json(200, {"object": "list", "data": [{
@@ -1065,6 +1156,27 @@ class H(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/v1/scoria/loader":
+            if self.headers.get("X-Scoria-Loader") != "1":
+                self.close_connection = True
+                return self._json(403, {"error": {"message": "Missing loader header"}})
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 < size <= 1024:
+                    self.close_connection = True
+                    raise ValueError("Invalid configuration size")
+                body = json.loads(self.rfile.read(size))
+                if not REQUEST_LOCK.acquire(blocking=False):
+                    return self._json(409, {"error": {"message": "Server busy. Try again when idle."}})
+                try:
+                    result = ENGINE.configure(body)
+                finally:
+                    REQUEST_LOCK.release()
+                return self._json(200, result)
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
+            except Exception as e:
+                return self._json(500, {"error": {"message": str(e)}})
         path = self.path.rstrip("/")
         if path == "/unload":
             unloaded = ENGINE.unload("http")
@@ -1083,6 +1195,10 @@ class H(BaseHTTPRequestHandler):
             return self._json(400, {"error": {"message": f"bad request body: {e}"}})
         if not isinstance(body, dict):
             return self._json(400, {"error": {"message": "bad request body: expected JSON object"}})
+        with REQUEST_LOCK:
+            return self._chat(body)
+
+    def _chat(self, body):
         shm_path = None
         vision_arg = None
         vision_ms = 0.0
