@@ -56,7 +56,7 @@ class GlimmerVision:
                                          C.byref(width))
         if not self.ctx:
             raise RuntimeError(lib.glimmer_vision_error().decode())
-        weakref.finalize(self, lib.glimmer_vision_free, self.ctx)
+        self._finalizer = weakref.finalize(self, lib.glimmer_vision_free, self.ctx)
         self.width = width.value
         self.lock = threading.Lock()
         self.cache = OrderedDict()
@@ -67,6 +67,23 @@ class GlimmerVision:
         self.disk_cache_bytes = max(0, int(os.environ.get("SCORIA_VISION_DISK_CACHE_MB", "16384"))) * 1024**2
         self.disk_cache_dir = os.path.join(tempfile.gettempdir(), "scoria-glimmer-vision-cache")
         self.proj_tag = _projector_tag(projector)
+
+    def close(self):
+        lock = getattr(self, "lock", None)
+        def _free():
+            fin = getattr(self, "_finalizer", None)
+            if fin is not None:
+                fin.detach()
+                self._finalizer = None
+            ctx = getattr(self, "ctx", None)
+            if ctx:
+                self.ctx = None
+                self.lib.glimmer_vision_free(ctx)
+        if lock is not None:
+            with lock:
+                _free()
+        else:
+            _free()
 
     def _key_hex(self, key):
         w, h, digest = key

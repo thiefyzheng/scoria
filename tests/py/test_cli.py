@@ -373,3 +373,24 @@ def test_ui_port_fallback_and_explicit_busy_error(monkeypatch, tmp_path, capsys)
     assert cli.main(["ui", "--port", "8095"], root=str(tmp_path / "repo")) == 1
     assert procs == []
     assert "already in use" in capsys.readouterr().err
+
+
+def test_ui_and_config_vision_device(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(cli, "_port_available", lambda host, port: True)
+
+    assert cli.main(["config", "--vision-device", "5060m"]) == 0
+
+    procs = []
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd: (procs.append(_FakeProc(cmd)), procs[-1])[1])
+    monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: True)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: cli.signal.getsignal(cli.signal.SIGINT)(cli.signal.SIGINT, None))
+
+    assert cli.main(["ui"], root=str(tmp_path / "repo")) == 0
+    assert procs[0].cmd[procs[0].cmd.index("--vision-device") + 1] == "5060m"
+
+    procs.clear()
+    assert cli.main(["ui", "--vision-device", "cpu"], root=str(tmp_path / "repo")) == 0
+    assert procs[0].cmd[procs[0].cmd.index("--vision-device") + 1] == "cpu"

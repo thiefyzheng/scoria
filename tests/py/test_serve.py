@@ -956,6 +956,59 @@ def test_glimmer_missing_vision_lib_fallback_and_explicit_error(monkeypatch, tmp
         serve._load_runtime_state(str(pack), "muse-glimmer", args_exp)
 
 
+def test_glimmer_5060m_prefers_native_cuda_lib_and_closes_old_vision(monkeypatch, tmp_path):
+    pack = _write_fake_gguf(tmp_path / "Muse-Glimmer-Q4.gguf", "muse-glimmer")
+    _write_fake_gguf(tmp_path / "mmproj-Muse-Glimmer-Q8_0.gguf", "clip")
+    fake_bin = tmp_path / "scoria-serve"
+    fake_bin.touch()
+    cpu_lib = tmp_path / "libscoria_glimmer_vision.so"
+    cuda_lib = tmp_path / "libscoria_glimmer_vision_5060m.so"
+    cpu_lib.touch()
+
+    class _DummyTok:
+        eos_id = 1
+        eot_id = 2
+        default_gen = {}
+
+        def __init__(self, path):
+            self.path = path
+
+    chosen = []
+
+    class _DummyVis:
+        def __init__(self, lib, *a):
+            chosen.append(os.path.basename(lib))
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setitem(sys.modules, "gguf_tokenizer", types.SimpleNamespace(GgufTokenizer=_DummyTok))
+    monkeypatch.setitem(sys.modules, "glimmer_vision", types.SimpleNamespace(GlimmerVision=_DummyVis))
+
+    # Without CUDA lib, --vision-device 5060m falls back to libscoria_glimmer_vision.so
+    args_5060 = serve.build_parser().parse_args([str(pack), "--engine-bin", str(fake_bin), "--vision-device", "5060m"])
+    st_fb = serve._load_runtime_state(str(pack), "muse-glimmer", args_5060)
+    assert chosen[-1] == "libscoria_glimmer_vision.so"
+
+    # With CUDA lib present, --vision-device 5060m prefers libscoria_glimmer_vision_5060m.so
+    cuda_lib.touch()
+    st_cu = serve._load_runtime_state(str(pack), "muse-glimmer", args_5060)
+    assert chosen[-1] == "libscoria_glimmer_vision_5060m.so"
+
+    # CPU mode still picks libscoria_glimmer_vision.so
+    args_cpu = serve.build_parser().parse_args([str(pack), "--engine-bin", str(fake_bin), "--vision-device", "cpu"])
+    serve._load_runtime_state(str(pack), "muse-glimmer", args_cpu)
+    assert chosen[-1] == "libscoria_glimmer_vision.so"
+
+    # _apply_runtime_state closes previous vision encoder when replacing it
+    monkeypatch.setattr(serve, "A", args_5060)
+    monkeypatch.setattr(serve, "VISION", st_fb["vision"])
+    serve._apply_runtime_state(st_cu)
+    assert st_fb["vision"].closed == 1
+    assert st_cu["vision"].closed == 0
+
+
 def test_web_models_discovery_filters_shards_helpers_depth_symlinks_and_arches(monkeypatch, tmp_path):
     mdir = tmp_path / "models"
     mdir.mkdir()

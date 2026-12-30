@@ -280,6 +280,8 @@ def _cmd_config(args):
     ap.add_argument("--api-port", type=int, default=None, help="set default OpenAI API port")
     ap.add_argument("--host", default=None, help="set default bind host")
     ap.add_argument("--log", default=None, metavar="FILE", help="set default request log path")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda"), default=None,
+                    help="set default vision encoder device (cpu, 5060m, or cuda)")
     ns = ap.parse_args(args)
 
     cfg = paths.load_config()
@@ -325,6 +327,9 @@ def _cmd_config(args):
         else:
             cfg["log"] = os.path.abspath(os.path.expanduser(ns.log))
         changed = True
+    if ns.vision_device is not None:
+        cfg["vision_device"] = ns.vision_device
+        changed = True
 
     cfg_file = paths.config_path()
     if changed:
@@ -362,6 +367,7 @@ def _cmd_ui(args, root=ROOT):
     default_port = cfg["port"] if isinstance(cfg.get("port"), int) and not isinstance(cfg.get("port"), bool) else 8095
     default_api_port = cfg["api_port"] if isinstance(cfg.get("api_port"), int) and not isinstance(cfg.get("api_port"), bool) else 8090
     default_host = cfg["host"] if isinstance(cfg.get("host"), str) and cfg["host"].strip() else "127.0.0.1"
+    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda") else None
 
     ap = argparse.ArgumentParser(
         prog="scoria ui",
@@ -378,6 +384,8 @@ def _cmd_ui(args, root=ROOT):
                     help="SSD KV prefix cache directory (forwarded to API server and dashboard)")
     ap.add_argument("--log", default=None, metavar="FILE",
                     help="request log JSONL path (forwarded to API server and dashboard)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda"), default=default_vision_device,
+                    help="vision encoder device (cpu, 5060m for Glimmer CUDA offload, or cuda)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
 
@@ -421,6 +429,8 @@ def _cmd_ui(args, root=ROOT):
         serve_cmd += ["--cache-dir", ns.cache_dir]
     if ns.log is not None:
         serve_cmd += ["--log", ns.log]
+    if ns.vision_device is not None:
+        serve_cmd += ["--vision-device", ns.vision_device]
 
     ui_cmd = [
         pick_python(root, need_ml=False), os.path.join(root, "tools", "dashboard.py"),

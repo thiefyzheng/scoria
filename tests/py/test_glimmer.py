@@ -248,3 +248,28 @@ def test_glimmer_vision_url_and_disk_cache(monkeypatch, tmp_path):
     Path(name3).unlink()
     assert key3 == key1.split(",")[0]
     assert len(load_calls) == 3 and len(encode_calls) == 2
+
+
+def test_glimmer_vision_close_idempotent():
+    import threading
+    import weakref
+    import glimmer_vision as gv
+
+    freed = []
+
+    class _FakeLib:
+        def glimmer_vision_free(self, ctx):
+            freed.append(ctx)
+
+    v = gv.GlimmerVision.__new__(gv.GlimmerVision)
+    v.lib = _FakeLib()
+    v.ctx = object()
+    v.lock = threading.Lock()
+    v._finalizer = weakref.finalize(v, v.lib.glimmer_vision_free, v.ctx)
+    ctx_ref = v.ctx
+
+    v.close()
+    v.close()
+    assert freed == [ctx_ref]
+    assert v.ctx is None
+    assert not v._finalizer if v._finalizer is None else False

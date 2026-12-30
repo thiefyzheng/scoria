@@ -1,8 +1,34 @@
 # Glimmer 1.5 vision
 
-Scoria uses llama.cpp's mtmd library for Glimmer image preprocessing and projection.
+## Native RTX 5060M CUDA encoder (recommended on Blackwell)
+
+For NVIDIA RTX 5060M (`sm_120`) GPUs, Scoria provides a standalone native CUDA
+vision library (`libscoria_glimmer_vision_5060m.so`) with zero `llama.cpp` or
+`libmtmd.so` runtime dependency. It parses the `mmproj-Muse-Glimmer*.gguf` file
+directly, performs Lanczos-3 preprocessing on CPU, and runs the 50-layer ViT
+and adapter MLP using NVRTC + cuBLASLt (and optional PTX 8.7 NVFP4).
+
+```sh
+cmake -S . -B build -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DSCORIA_CUDA=ON
+cmake --build build --target scoria-serve scoria_glimmer_vision_5060m -j16
+```
+
+Select it with `--vision-device 5060m` (when `libscoria_glimmer_vision_5060m.so`
+is next to `scoria-serve`, `tools/serve.py` automatically prefers it and falls
+back to `libscoria_glimmer_vision.so` if absent). You can persist the default
+for `scoria ui` via `scoria config --vision-device 5060m`.
+
+Precision mode is controlled by `SCORIA_GLIMMER_VISION_MODE`:
+
+- `fp8` (default): cuBLASLt FP8 E4M3 across patch embed, all 50 ViT blocks, and adapter MLP
+- `bf16`: cuBLASLt BF16 Tensor Cores across all layers (reference precision check)
+- `nvfp4`: PTX 8.7 `mxf4nvf4` `m16n8k64` across all 50 ViT blocks, FP8 for patch embed and adapter MLP
+
+## CPU / llama.cpp mtmd adapter
+
+For CPU encoding or Vulkan offload, Scoria uses llama.cpp's mtmd library.
 The language model and optional DFlash draft stay in the Scoria HIP worker.
-The encoder runs on CPU by default. CUDA is optional.
+The encoder runs on CPU by default.
 
 Build a Glimmer-capable llama.cpp checkout with shared libraries. These commands
 assume sibling checkouts and run from the Scoria directory. Set GGML_VULKAN to
@@ -37,8 +63,9 @@ python tools/serve.py "$MODEL" --ctx 524288 --model-id muse-glimmer-1.5-30b \
     --dflash "$DRAFT" --mmproj "$PROJECTOR"
 ```
 
-Add `--vision-device 5060m` to select the RTX 5060 Laptop GPU in the linked
-ggml backend. Startup fails if the requested device is absent. Use
+Add `--vision-device 5060m` to use the native CUDA library (or the RTX 5060
+Laptop GPU in the linked ggml backend when only `libscoria_glimmer_vision.so`
+is present). Startup fails if the requested device is absent. Use
 `--no-vision` for text only. Check `/v1/models` for the vision capability.
 Pi's Scoria model entry should list both `text` and `image` as inputs when
 vision is enabled. Send images as OpenAI image_url content parts with data URLs.

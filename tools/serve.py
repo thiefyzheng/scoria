@@ -1302,14 +1302,20 @@ def _load_runtime_state(pack, target_arch, args):
             if projector:
                 if args.vision_device == "cuda":
                     raise ValueError("use --vision-device 5060m for Glimmer GPU offload")
-                lib = Path(args.vision_lib or Path(args.engine_bin).with_name("libscoria_glimmer_vision.so"))
+                if args.vision_lib:
+                    lib = Path(args.vision_lib)
+                elif args.vision_device == "5060m":
+                    cuda_lib = Path(args.engine_bin).with_name("libscoria_glimmer_vision_5060m.so")
+                    lib = cuda_lib if cuda_lib.exists() else Path(args.engine_bin).with_name("libscoria_glimmer_vision.so")
+                else:
+                    lib = Path(args.engine_bin).with_name("libscoria_glimmer_vision.so")
                 if not lib.exists() and not args.mmproj and not args.vision_lib:
                     print(f"Glimmer vision disabled (missing {lib}; text serving works normally)",
                           file=sys.stderr, flush=True)
                 else:
                     from glimmer_vision import GlimmerVision
                     vis = GlimmerVision(lib, pack, projector, args.vision_device, tok)
-                    print(f"Glimmer vision enabled on {args.vision_device} ({projector})", flush=True)
+                    print(f"Glimmer vision enabled on {args.vision_device} via {lib.name} ({projector})", flush=True)
         return {
             "arch": "muse-glimmer", "tok": tok, "q": None, "gen": dict(tok.default_gen),
             "stops": [tok.eos_id, tok.eot_id], "think_o": -1, "think_c": -1, "tool_o": -1,
@@ -1357,9 +1363,12 @@ def _apply_runtime_state(rt):
     TOOL_CALL_O = rt["tool_call_o"]
     TOOL_CALL_C = rt["tool_call_c"]
     A.model_id = rt["model_id"]
+    old_vis = VISION
     VISION = rt["vision"]
     VISION_LIB = rt["vision_lib"]
     VISION_SWAP = rt["vision_swap"]
+    if old_vis is not None and old_vis is not VISION and hasattr(old_vis, "close"):
+        old_vis.close()
 
 
 def init(argv=None):
@@ -1797,6 +1806,8 @@ def main(argv=None):
         srv.serve_forever()
     finally:
         ENGINE.unload("shutdown")
+        if VISION is not None and hasattr(VISION, "close"):
+            VISION.close()
 
 
 if __name__ == "__main__":

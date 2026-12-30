@@ -45,6 +45,13 @@ if(SCORIA_CUDA)
     ${SCORIA_CUDA_ROOT}/lib64/libcublasLt.so
     ${SCORIA_CUDA_ROOT}/lib64/libnvrtc.so
     cuda)
+  add_library(scoria_glimmer_vision_5060m SHARED src/glimmer_vision_5060m.cpp)
+  target_include_directories(scoria_glimmer_vision_5060m PRIVATE src ${SCORIA_CUDA_ROOT}/include)
+  target_link_libraries(scoria_glimmer_vision_5060m PRIVATE
+    ${SCORIA_CUDA_ROOT}/lib64/libcudart.so
+    ${SCORIA_CUDA_ROOT}/lib64/libcublasLt.so
+    ${SCORIA_CUDA_ROOT}/lib64/libnvrtc.so
+    cuda)
 endif()
 
 add_executable(scoria-info src/scoria_info.cpp)
@@ -74,6 +81,9 @@ target_link_libraries(test_gemv PRIVATE scoria_core)
 add_executable(test_glimmer tests/test_glimmer.cpp)
 set_source_files_properties(tests/test_glimmer.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_glimmer PRIVATE scoria_core)
+
+add_executable(test_glimmer_vision_preproc tests/test_glimmer_vision_preproc.cpp)
+target_include_directories(test_glimmer_vision_preproc PRIVATE src)
 
 add_executable(test_hc tests/test_hc.cpp)
 set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)
