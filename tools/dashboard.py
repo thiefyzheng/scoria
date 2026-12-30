@@ -1070,6 +1070,7 @@ load();setInterval(()=>{if(!_paused&&!document.hidden)load();},2000);
 # --------------------------------------------------------------------------- http
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = True
 
 
 class H(BaseHTTPRequestHandler):

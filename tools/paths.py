@@ -5,6 +5,7 @@ call time so tests can isolate paths with monkeypatch.setenv.
 """
 import json
 import os
+import tempfile
 
 
 def _xdg(env_var, fallback_rel):
@@ -145,6 +146,13 @@ def configured_model_dirs(extra=None, workspace=None, root=None, cwd=None, cfg=N
     if os.path.isdir(default_md):
         _add(default_md)
 
-    for fallback in (workspace, root, cwd):
+    skip_cwd = {
+        os.path.abspath("/"),
+        os.path.abspath(os.path.expanduser("~")),
+        os.path.abspath(tempfile.gettempdir()),
+    }
+    for fallback in (workspace, root):
         _add(fallback)
+    if cwd and os.path.abspath(os.path.expanduser(cwd)) not in skip_cwd:
+        _add(cwd)
     return out

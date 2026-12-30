@@ -907,6 +907,23 @@ def test_serve_xdg_defaults_and_model_discovery(monkeypatch, tmp_path):
     assert str(p_cfg) in found and str(p_xdg) in found
 
 
+def test_loader_includes_arches_and_scan_skips_pytest_dirs(monkeypatch, tmp_path):
+    mdir = tmp_path / "models"
+    p_nano = _write_fake_gguf(mdir / "nano.gguf", "nemochonk")
+    p_glimmer = _write_fake_gguf(mdir / "glimmer.gguf", "muse-glimmer")
+    _write_fake_gguf(mdir / "pytest-temp" / "fake.gguf", "qwen4exp")
+    (mdir / "pytest-temp" / "fake.scoria").touch()
+
+    args = serve.build_parser().parse_args(["--no-model", "--models-dir", str(mdir)])
+    monkeypatch.setattr(serve, "A", args)
+    engine = serve.Engine()
+    ldr = engine.loader()
+    assert "arches" in ldr
+    assert dict(zip(ldr["models"], ldr["arches"])) == {"glimmer.gguf": "muse-glimmer", "nano.gguf": "nemochonk"}
+    assert "fake.gguf" not in ldr["models"] and "fake.scoria" not in ldr["models"]
+    assert p_nano.exists() and p_glimmer.exists()
+
+
 def test_web_models_discovery_filters_shards_helpers_depth_symlinks_and_arches(monkeypatch, tmp_path):
     mdir = tmp_path / "models"
     mdir.mkdir()

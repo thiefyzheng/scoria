@@ -334,6 +334,29 @@ def _cmd_config(args):
     return 0
 
 
+def _port_available(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _pick_port(host, preferred, explicit, avoid=()):
+    if preferred not in avoid and _port_available(host, preferred):
+        return preferred
+    if explicit:
+        return None
+    for cand in range(preferred + 1, preferred + 51):
+        if cand not in avoid and _port_available(host, cand):
+            return cand
+    return None
+
+
 def _cmd_ui(args, root=ROOT):
     cfg = paths.load_config()
     default_port = cfg["port"] if isinstance(cfg.get("port"), int) and not isinstance(cfg.get("port"), bool) else 8095
@@ -344,8 +367,8 @@ def _cmd_ui(args, root=ROOT):
         prog="scoria ui",
         description="Start the Scoria HTTP server and WebUI with no model loaded so you can pick and load one from the browser.",
     )
-    ap.add_argument("--port", type=int, default=default_port, help=f"WebUI/dashboard HTTP port (default: {default_port})")
-    ap.add_argument("--api-port", type=int, default=default_api_port, help=f"OpenAI API HTTP port (default: {default_api_port})")
+    ap.add_argument("--port", type=int, default=None, help=f"WebUI/dashboard HTTP port (default: {default_port})")
+    ap.add_argument("--api-port", type=int, default=None, help=f"OpenAI API HTTP port (default: {default_api_port})")
     ap.add_argument("--host", default=default_host, help=f"HTTP bind address (default: {default_host})")
     ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
                     help="directory to scan for compatible .gguf/.scoria models (repeatable)")
@@ -357,6 +380,28 @@ def _cmd_ui(args, root=ROOT):
                     help="request log JSONL path (forwarded to API server and dashboard)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
+
+    api_explicit = ns.api_port is not None
+    port_explicit = ns.port is not None
+    want_api_port = ns.api_port if api_explicit else default_api_port
+    want_port = ns.port if port_explicit else default_port
+
+    api_port = _pick_port(ns.host, want_api_port, api_explicit)
+    if api_port is None:
+        print(f"scoria ui: port {want_api_port} is already in use (pass --api-port or stop the existing process)", file=sys.stderr)
+        return 1
+    if api_port != want_api_port:
+        print(f"scoria ui: port {want_api_port} is in use, using {api_port}", file=sys.stderr, flush=True)
+
+    port = _pick_port(ns.host, want_port, port_explicit, avoid=(api_port,))
+    if port is None:
+        print(f"scoria ui: port {want_port} is already in use (pass --port or stop the existing process)", file=sys.stderr)
+        return 1
+    if port != want_port:
+        print(f"scoria ui: port {want_port} is in use, using {port}", file=sys.stderr, flush=True)
+
+    ns.api_port = api_port
+    ns.port = port
 
     url_host = _url_host(ns.host)
     backend_url = f"http://{url_host}:{ns.api_port}"

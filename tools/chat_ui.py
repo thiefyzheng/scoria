@@ -212,6 +212,9 @@ function loaderPayload(modelVal,customPath,ctxVal,kvVal){
   cfg.model=Number(modelVal);return cfg}
 function shouldAutoOpenLoader(data){
   return !!(data&&data.loaded===false&&Number(data.model)<0)}
+function syncArchBounds(arch,ctxVal,kvVal){
+  if(arch==='nemochonk')return {ctx:Math.min(Number(ctxVal)||2048,2048),kv:0,max:2048};
+  return {ctx:Number(ctxVal)||65536,kv:Number(kvVal)||0,max:1048576}}
 // ---- end pure stream helpers ----
 if(typeof document!=='undefined'){
 const log=document.getElementById('log'),inp=document.getElementById('in'),send=document.getElementById('send');
@@ -219,20 +222,29 @@ let history=[],busy=false,ctl=null,chatGen=0;
 const byId=id=>document.getElementById(id);
 const loader=byId('loader'),weights=byId('weights'),customPath=byId('customPath'),context=byId('context'),
   precision=byId('precision'),loadStatus=byId('loadStatus'),applyModel=byId('applyModel');
-let loading=false;
+let loading=false,modelArches=[];
+function applyArchForSelection(){
+  const idx=Number(weights.value),arch=(!customPath.value.trim()&&idx>=0&&idx<modelArches.length)?modelArches[idx]:'';
+  const b=syncArchBounds(arch,context.value,precision.value);
+  context.max=String(b.max);
+  if(arch==='nemochonk'){context.value=String(b.ctx);precision.value='0'}
+}
 function applyLoaderData(data,clearPath){
   const list=Array.isArray(data.models)?data.models:[];
+  modelArches=Array.isArray(data.arches)?data.arches:[];
   weights.replaceChildren(...list.map((name,i)=>new Option(name,i)));
   if(data.model>=0&&data.model<list.length)weights.value=data.model;
   else if(list.length)weights.value=0;
   context.value=data.ctx;precision.value=data.kv;
   if(clearPath)customPath.value='';
   if(shouldAutoOpenLoader(data)){
+    applyArchForSelection();
     loadStatus.className='';
     loadStatus.textContent=list.length?'Select a model to load (or enter a custom path).':'No models found automatically. Enter a custom model path to load.';
     byId('openLoader').textContent='Select model';
     byId('openLoader').title='No model loaded';
   }else{
+    applyArchForSelection();
     loadStatus.className='';
     loadStatus.textContent=(data.loaded?'Loaded':'Unloaded')+' · '+data.ctx.toLocaleString()+' tokens. Changes apply to all chats.';
     byId('openLoader').textContent='Model';
@@ -269,6 +281,8 @@ async function modelSettings(save){
 }
 byId('openLoader').onclick=()=>{loader.showModal();modelSettings(false)};
 byId('closeLoader').onclick=()=>loader.close();
+weights.onchange=()=>applyArchForSelection();
+customPath.oninput=()=>applyArchForSelection();
 byId('settings').onsubmit=e=>{e.preventDefault();modelSettings(true)};
 (async()=>{
   try{

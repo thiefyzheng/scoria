@@ -349,3 +349,27 @@ def test_ui_command_uses_config_defaults(monkeypatch, tmp_path):
     assert procs[0].cmd[procs[0].cmd.index("--host") + 1] == "0.0.0.0"
     assert procs[1].cmd[procs[1].cmd.index("--port") + 1] == "9295"
     assert procs[1].cmd[procs[1].cmd.index("--backend") + 1] == "http://127.0.0.1:9290"
+
+
+def test_ui_port_fallback_and_explicit_busy_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    busy = {8095}
+    monkeypatch.setattr(cli, "_port_available", lambda host, port: port not in busy)
+
+    procs = []
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd: (procs.append(_FakeProc(cmd)), procs[-1])[1])
+    monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: True)
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: cli.signal.getsignal(cli.signal.SIGINT)(cli.signal.SIGINT, None))
+
+    # Default port busy -> auto-picks 8096
+    assert cli.main(["ui"], root=str(tmp_path / "repo")) == 0
+    assert procs[1].cmd[procs[1].cmd.index("--port") + 1] == "8096"
+    assert "using 8096" in capsys.readouterr().err
+
+    # Explicit port busy -> clean error without spawning children
+    procs.clear()
+    assert cli.main(["ui", "--port", "8095"], root=str(tmp_path / "repo")) == 1
+    assert procs == []
+    assert "already in use" in capsys.readouterr().err

@@ -211,7 +211,8 @@ def _scan_models_dir(base_dir, max_depth=3):
         else:
             dirnames[:] = sorted(
                 d for d in dirnames
-                if d not in _SKIP_SCAN_DIRS and not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
+                if d not in _SKIP_SCAN_DIRS and not d.startswith(".") and not d.startswith("pytest-")
+                and not os.path.islink(os.path.join(dirpath, d))
             )
         for fn in sorted(filenames):
             if not _is_model_filename(fn):
@@ -362,6 +363,7 @@ class Engine:
         models = self.models
         idx = models.index(pack) if (pack is not None and pack in models) else -1
         return dict(models=[os.path.basename(p) for p in models],
+                    arches=[_model_arch(p) for p in models],
                     model=idx, ctx=ctx, kv=kv, loaded=self.is_loaded(),
                     pack=pack, arch=(MODEL_ARCH if pack else None))
 
@@ -1773,7 +1775,10 @@ def main(argv=None):
     import pack_check
     hw = None if update_check.disabled() else pack_check.read_hardware()   # before the engine takes its VRAM
     init(argv)
-    srv = ThreadingHTTPServer((A.host, A.port), H)
+    class _ServeHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    srv = _ServeHTTPServer((A.host, A.port), H)
 
     def _shutdown(signum, frame):
         threading.Thread(target=srv.shutdown, daemon=True).start()

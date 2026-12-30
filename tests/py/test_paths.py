@@ -78,3 +78,17 @@ def test_configured_model_dirs_order_and_dedup(monkeypatch, tmp_path):
         cfg=cfg,
     )
     assert dirs == [str(m_extra), str(m_env), str(m_cfg), str(default_md), str(m_ws)]
+
+
+def test_configured_model_dirs_skips_home_and_tmp_as_cwd(monkeypatch, tmp_path):
+    import tempfile
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("SCORIA_MODELS_DIR", raising=False)
+    monkeypatch.delenv("SCORIA_CONFIG_DIR", raising=False)
+    home = os.path.expanduser("~")
+    tmp = tempfile.gettempdir()
+
+    assert home not in paths.configured_model_dirs(cwd=home, cfg={})
+    assert tmp not in paths.configured_model_dirs(cwd=tmp, cfg={})
+    assert tmp in paths.configured_model_dirs(extra=[tmp], cwd=tmp, cfg={})
