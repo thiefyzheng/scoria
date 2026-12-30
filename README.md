@@ -55,6 +55,24 @@ scoria status
 > **Update later:** `scoria update`.
 > **Using a coding agent?** Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
 
+## CLI
+
+`bin/scoria` (symlinked to `~/.local/bin/scoria` by `site/install.sh` or `ln -sf "$PWD/bin/scoria" ~/.local/bin/scoria`) forwards all flags verbatim to the underlying binaries and Python tools:
+
+| Command | Description |
+|---|---|
+| `scoria build [--cuda] [-j N]` | Configure and build HIP binaries (`cmake`) |
+| `scoria serve [args...]` | Start the OpenAI-compatible HTTP server (`tools/serve.py`) |
+| `scoria run [args...]` | Run native CLI inference (`build/scoria-run`) |
+| `scoria dashboard [args...]` | Start live telemetry dashboard & browser chat (`tools/dashboard.py`) |
+| `scoria chat [args...]` | Start standalone browser chat UI (`tools/chat_ui.py`) |
+| `scoria status [--url URL] [--json]` | Check live server health, model, phase, and context |
+| `scoria info [args...]` | Inspect a `.scoria` pack (`build/scoria-info`) |
+| `scoria setup` / `update` / `convert` | Pack wizard, self-updater, and checkpoint converter |
+| `scoria version` / `help [cmd]` | Print version or subcommand help |
+
+Environment overrides: `SCORIA_PYTHON` (Python interpreter; auto-detects `.venv` or sibling `venv-conv`) and `SCORIA_URL` (default `http://127.0.0.1:8090` for `scoria status`).
+
 ## Documentation
 
 - [docs/TECHNICAL.md](docs/TECHNICAL.md) — full benchmarks, kernel numbers, eGPU design, browser loader, `.scoria` packs & conversion, presets, and repo layout
