@@ -10,3 +10,4 @@ __pycache__/
 *.blk
 
 .claude/worktrees/
+.venv-npu/

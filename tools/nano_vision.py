@@ -1,4 +1,4 @@
-"""NemoChonk Nano (Mistral 5 Nano) image projection via native CPU or RTX 5060M CUDA encoder."""
+"""NemoChonk Nano (Mistral 5 Nano) image projection via CPU, CUDA, Vulkan or OpenVINO."""
 from collections import OrderedDict
 import ctypes as C
 import glob
@@ -54,27 +54,34 @@ class NanoVision:
         self.img_tok = int(img_tok)
         self.img_end_tok = int(img_end_tok)
 
-        self.lib = lib = C.CDLL(os.fspath(library))
-        lib.nano_vision_error.restype = C.c_char_p
-        lib.nano_vision_free.argtypes = [C.c_void_p]
-        lib.nano_vision_free.restype = None
-        lib.nano_vision_init.argtypes = [C.c_char_p, C.c_char_p, C.c_bool, C.POINTER(C.c_int)]
-        lib.nano_vision_init.restype = C.c_void_p
-        lib.nano_vision_encode.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.POINTER(C.c_int)]
-        lib.nano_vision_encode.restype = C.POINTER(C.c_float)
-        self._trim = getattr(lib, "nano_vision_trim_scratch", None)
-        if self._trim is not None:
-            self._trim.argtypes = [C.c_void_p]
-            self._trim.restype = None
+        self.npu = None
+        if device == "npu":
+            from npu_vision import NPUVision
+            self.npu = NPUVision("nano", projector, library)
+            self.width = self.npu.width
+            self.ctx = self._trim = None
+        else:
+            self.lib = lib = C.CDLL(os.fspath(library))
+            lib.nano_vision_error.restype = C.c_char_p
+            lib.nano_vision_free.argtypes = [C.c_void_p]
+            lib.nano_vision_free.restype = None
+            lib.nano_vision_init.argtypes = [C.c_char_p, C.c_char_p, C.c_bool, C.POINTER(C.c_int)]
+            lib.nano_vision_init.restype = C.c_void_p
+            lib.nano_vision_encode.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.POINTER(C.c_int)]
+            lib.nano_vision_encode.restype = C.POINTER(C.c_float)
+            self._trim = getattr(lib, "nano_vision_trim_scratch", None)
+            if self._trim is not None:
+                self._trim.argtypes = [C.c_void_p]
+                self._trim.restype = None
 
-        use_gpu = device in ("5060m", "cuda")
-        width = C.c_int()
-        self.ctx = lib.nano_vision_init(os.fsencode(target), os.fsencode(projector), use_gpu, C.byref(width))
-        if not self.ctx:
-            err = lib.nano_vision_error()
-            raise RuntimeError(err.decode("utf-8", "replace") if err else "nano_vision_init failed")
-        self._finalizer = weakref.finalize(self, lib.nano_vision_free, self.ctx)
-        self.width = width.value
+            use_gpu = device in ("5060m", "cuda")
+            width = C.c_int()
+            self.ctx = lib.nano_vision_init(os.fsencode(target), os.fsencode(projector), use_gpu, C.byref(width))
+            if not self.ctx:
+                err = lib.nano_vision_error()
+                raise RuntimeError(err.decode("utf-8", "replace") if err else "nano_vision_init failed")
+            self._finalizer = weakref.finalize(self, lib.nano_vision_free, self.ctx)
+            self.width = width.value
         self.device = device
         self.lock = threading.RLock()
         self.cache = OrderedDict()
@@ -91,6 +98,9 @@ class NanoVision:
         lock = getattr(self, "lock", None)
 
         def _free():
+            if getattr(self, "npu", None):
+                self.npu.close()
+                return
             fin = getattr(self, "_finalizer", None)
             if fin is not None:
                 fin.detach()
@@ -231,12 +241,15 @@ class NanoVision:
         hit = self._load_disk_locked(key)
         if hit is not None:
             return hit
-        n = C.c_int()
-        ptr = self.lib.nano_vision_encode(self.ctx, w, h, rgb.ctypes.data, C.byref(n))
-        if not ptr:
-            err = self.lib.nano_vision_error()
-            raise RuntimeError(err.decode("utf-8", "replace") if err else "nano_vision_encode failed")
-        rows = np.ctypeslib.as_array(ptr, shape=(n.value, self.width)).copy()
+        if getattr(self, "npu", None):
+            rows = self.npu.encode(rgb)
+        else:
+            n = C.c_int()
+            ptr = self.lib.nano_vision_encode(self.ctx, w, h, rgb.ctypes.data, C.byref(n))
+            if not ptr:
+                err = self.lib.nano_vision_error()
+                raise RuntimeError(err.decode("utf-8", "replace") if err else "nano_vision_encode failed")
+            rows = np.ctypeslib.as_array(ptr, shape=(n.value, self.width)).copy()
         if not np.isfinite(rows).all():
             raise ValueError("nonfinite Nano vision embeddings")
         row_hash = hashlib.sha256(rows).hexdigest()

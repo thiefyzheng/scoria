@@ -220,3 +220,6 @@ if(SCORIA_VULKAN_VISION)
   target_include_directories(test_igpu PRIVATE src)
   target_link_libraries(test_igpu PRIVATE scoria_igpu_vision)
 endif()
+
+# CPU-only preprocessing ABI for the isolated OpenVINO worker.
+add_library(scoria_npu_preproc SHARED src/vision/npu_preproc.cpp)

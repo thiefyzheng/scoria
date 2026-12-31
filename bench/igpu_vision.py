@@ -22,6 +22,9 @@ def encoder(args, device):
         model = str(args.target)
         if device == "cpu":
             enc = VisionEncoderCPU(model)
+        elif device == "npu":
+            from npu_vision import NPUVision
+            enc = NPUVision("qwen", model)
         elif device == "igpu":
             enc = qwen_encoder(model, None, build / "libscoria_igpu_vision.so")
         else:
@@ -34,7 +37,11 @@ def encoder(args, device):
     cls = NanoVision if args.model == "nano" else GlimmerVision
     suffix = "" if args.model == "glimmer" and device == "cpu" else "_" + device
     lib = build / f"libscoria_{args.model}_vision{suffix}.so"
+    if device == "npu":
+        lib = build / "libscoria_npu_preproc.so"
     enc = cls(lib, args.target, args.projector, device, GgufTokenizer(str(args.target)))
+    if device == "npu":
+        return lambda img: enc.npu.encode(np.ascontiguousarray(img)), enc.close
     native = getattr(enc.lib, args.model + "_vision_encode")
 
     def run(img):
@@ -55,7 +62,7 @@ def main():
     p.add_argument("--build", type=Path, default=ROOT / "build")
     p.add_argument("--sizes", nargs="+", type=int, default=[256, 512])
     p.add_argument("--repeat", type=int, default=3)
-    p.add_argument("--devices", nargs="+", choices=["cpu", "igpu", "5060m"], default=["cpu", "igpu", "5060m"])
+    p.add_argument("--devices", nargs="+", choices=["cpu", "igpu", "npu", "5060m"], default=["cpu", "igpu", "5060m"])
     args = p.parse_args()
     if args.model != "qwen" and not args.projector:
         p.error("--projector required for GGUF")

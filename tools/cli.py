@@ -284,8 +284,8 @@ def _cmd_config(args):
     ap.add_argument("--api-port", type=int, default=None, help="set default OpenAI API port")
     ap.add_argument("--host", default=None, help="set default bind host")
     ap.add_argument("--log", default=None, metavar="FILE", help="set default request log path")
-    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx", "igpu"), default=None,
-                    help="set default vision encoder device (cpu, igpu, 5060m, cuda, or xtx)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx", "igpu", "npu"), default=None,
+                    help="set default vision encoder device (cpu, npu (OpenVINO), igpu, 5060m, cuda, or xtx)")
     ns = ap.parse_args(args)
 
     cfg = paths.load_config()
@@ -394,7 +394,7 @@ def _cmd_ui(args, root=ROOT):
     default_port = cfg["port"] if isinstance(cfg.get("port"), int) and not isinstance(cfg.get("port"), bool) else 8095
     default_api_port = cfg["api_port"] if isinstance(cfg.get("api_port"), int) and not isinstance(cfg.get("api_port"), bool) else 8090
     default_host = cfg["host"] if isinstance(cfg.get("host"), str) and cfg["host"].strip() else "127.0.0.1"
-    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda", "xtx", "igpu") else None
+    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda", "xtx", "igpu", "npu") else None
 
     ap = argparse.ArgumentParser(
         prog="scoria ui",
@@ -411,8 +411,8 @@ def _cmd_ui(args, root=ROOT):
                     help="SSD KV prefix cache directory (forwarded to API server and dashboard)")
     ap.add_argument("--log", default=None, metavar="FILE",
                     help="request log JSONL path (forwarded to API server and dashboard)")
-    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx", "igpu"), default=default_vision_device,
-                    help="vision encoder device (cpu, igpu, cuda/5060m for Qwen/Glimmer/Nano, or on-demand xtx for Glimmer)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx", "igpu", "npu"), default=default_vision_device,
+                    help="vision encoder device (cpu, npu (OpenVINO), igpu, cuda/5060m for Qwen/Glimmer/Nano, or on-demand xtx for Glimmer)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
 

@@ -44,21 +44,28 @@ class GlimmerVision:
         self.tokens = tokenizer.encode("<|image_start|><|patch|><|image_end|>", add_special_tokens=False)
         if len(self.tokens) != 3:
             raise ValueError("missing Glimmer image tokens")
-        self.lib = lib = C.CDLL(library)
-        lib.glimmer_vision_error.restype = C.c_char_p
-        lib.glimmer_vision_free.argtypes = [C.c_void_p]
-        lib.glimmer_vision_free.restype = None
-        init = lib.glimmer_vision_init_xtx if device == "xtx" else lib.glimmer_vision_init
-        init.argtypes = [C.c_char_p, C.c_char_p, C.c_bool, C.POINTER(C.c_int)]
-        init.restype = C.c_void_p
-        lib.glimmer_vision_encode.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.POINTER(C.c_int)]
-        lib.glimmer_vision_encode.restype = C.POINTER(C.c_float)
-        width = C.c_int()
-        self.ctx = init(os.fsencode(target), os.fsencode(projector), device in ("5060m", "xtx"), C.byref(width))
-        if not self.ctx:
-            raise RuntimeError(lib.glimmer_vision_error().decode())
-        self._finalizer = weakref.finalize(self, lib.glimmer_vision_free, self.ctx)
-        self.width = width.value
+        self.npu = None
+        if device == "npu":
+            from npu_vision import NPUVision
+            self.npu = NPUVision("glimmer", projector, library)
+            self.width = self.npu.width
+            self.ctx = self._trim = None
+        else:
+            self.lib = lib = C.CDLL(library)
+            lib.glimmer_vision_error.restype = C.c_char_p
+            lib.glimmer_vision_free.argtypes = [C.c_void_p]
+            lib.glimmer_vision_free.restype = None
+            init = lib.glimmer_vision_init_xtx if device == "xtx" else lib.glimmer_vision_init
+            init.argtypes = [C.c_char_p, C.c_char_p, C.c_bool, C.POINTER(C.c_int)]
+            init.restype = C.c_void_p
+            lib.glimmer_vision_encode.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.POINTER(C.c_int)]
+            lib.glimmer_vision_encode.restype = C.POINTER(C.c_float)
+            width = C.c_int()
+            self.ctx = init(os.fsencode(target), os.fsencode(projector), device in ("5060m", "xtx"), C.byref(width))
+            if not self.ctx:
+                raise RuntimeError(lib.glimmer_vision_error().decode())
+            self._finalizer = weakref.finalize(self, lib.glimmer_vision_free, self.ctx)
+            self.width = width.value
         self.lock = threading.RLock()
         # Older adapters continue to release after every image.
         self._batch = getattr(lib, "glimmer_vision_xtx_batch", None) if device == "xtx" else None
@@ -77,6 +84,9 @@ class GlimmerVision:
     def close(self):
         lock = getattr(self, "lock", None)
         def _free():
+            if getattr(self, "npu", None):
+                self.npu.close()
+                return
             fin = getattr(self, "_finalizer", None)
             if fin is not None:
                 fin.detach()
@@ -209,11 +219,14 @@ class GlimmerVision:
         hit = self._load_disk_locked(key)
         if hit is not None:
             return hit
-        n = C.c_int()
-        ptr = self.lib.glimmer_vision_encode(self.ctx, w, h, rgb.ctypes.data, C.byref(n))
-        if not ptr:
-            raise RuntimeError(self.lib.glimmer_vision_error().decode())
-        rows = np.ctypeslib.as_array(ptr, shape=(n.value, self.width)).copy()
+        if getattr(self, "npu", None):
+            rows = self.npu.encode(rgb)
+        else:
+            n = C.c_int()
+            ptr = self.lib.glimmer_vision_encode(self.ctx, w, h, rgb.ctypes.data, C.byref(n))
+            if not ptr:
+                raise RuntimeError(self.lib.glimmer_vision_error().decode())
+            rows = np.ctypeslib.as_array(ptr, shape=(n.value, self.width)).copy()
         if not np.isfinite(rows).all():
             raise ValueError("nonfinite Glimmer vision embeddings")
         row_hash = hashlib.sha256(rows).hexdigest()

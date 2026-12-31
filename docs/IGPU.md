@@ -1,4 +1,4 @@
-# Integrated GPU vision
+# Integrated GPU and Intel NPU vision
 
 Use `--vision-device igpu` to run the vision tower's large matrix products on an integrated GPU. The text worker still uses HIP. CPU vision stays the default.
 
@@ -61,6 +61,40 @@ The forced portable path also ran all three models on Intel using a 112×112 sou
 
 The live Nano test returned red, red and green with 0, 99 and 0 reused tokens out of 99. The second request's text prefill took 0.42 ms. The same-size image replacement correctly invalidated the previous checkpoint.
 
-## NPU feasibility
+## Intel NPU vision
 
-`python bench/npu_vision_probe.py "$qwen_checkpoint"` runs one real Qwen4 vision QKV matrix on synthetic 256×1152 activations. It requires NumPy and OpenVINO with an Intel NPU driver and compiler. On this host OpenVINO 2026.5.1 reported NPU.0, a 2.37 ms median over ten warm calls and cosine 0.999997 against a host FP32 product. The probe excludes graph compilation and covers one projection. Scoria has no NPU encoder option.
+Select `--vision-device npu` for Qwen4, Nano or Glimmer in serve or UI. This experimental backend runs patch projection, attention, feed-forward layers and the output projector on Intel AI Boost via OpenVINO. CPU code handles image preparation, position tables and Nano image separators. The text engine remains on its configured devices.
+
+Install the Intel NPU driver and matching compiler and grant access to the accelerator. Run these commands from a configured Scoria checkout with the usual vision dependencies in the serving environment.
+
+```bash
+uv venv --python 3.12 .venv-npu
+uv pip install --python .venv-npu/bin/python openvino==2026.5.1
+cmake --build build --target scoria_npu_preproc
+bin/scoria serve "$nano" --vision-device npu --mmproj "$nano_projector"
+```
+
+The worker uses `.venv-npu/bin/python` if present, otherwise the server interpreter. Set `SCORIA_NPU_PYTHON` to override it. A matching Level Zero driver and compiler can also be placed in the worker environment's `lib/npu` directory. Only the worker prepends it to its library search path. Device enumeration alone does not verify compilation. Run `python bench/npu_vision_probe.py "$qwen_checkpoint"` in the OpenVINO environment with the driver libraries on its search path for a projection smoke test.
+
+Nano and Glimmer require the matching GGUF projector. Qwen4 needs the original BF16 visual shards and safetensors index under `--model-dir`. A standalone text pack is insufficient. The worker checks that OpenVINO assigns each compiled graph to the NPU.
+
+Graphs specialize to the image patch grid. The worker keeps one grid resident, so alternating sizes can repeatedly incur compilation. Cold starts can take minutes and large grids may exceed driver or memory limits. Set `SCORIA_NPU_CACHE` to a directory to opt into OpenVINO's disk cache. Allow several GB per model and grid. The driver may also maintain its own cache.
+
+To reproduce the comparisons, use the same environment variables and commands above with `--devices cpu npu 5060m` appended to each Python benchmark.
+
+### NPU versus RTX 5060 Laptop GPU
+
+On the same Core Ultra 7 255H host, the NPU used OpenVINO 2026.5.1 and FP16 graphs. The RTX used BF16. Each entry is the median of three warm image encodes after one warm-up, in milliseconds. These runs used the deterministic RGB patterns described above and included the worker round trip. Cosine compares each flattened output to the CPU reference. The earlier Vulkan table used a separate timing run.
+
+| Model | Input | NPU ms | RTX ms | NPU time / RTX time | NPU cosine | RTX cosine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 | 256×256 | 221.5 | 61.4 | 3.60× | 0.995376 | 0.996628 |
+| Qwen4 | 512×512 | 1,230.8 | 331.9 | 3.71× | 0.998191 | 0.997759 |
+| Nano | 256×256 | 1,161.4 | 334.3 | 3.47× | 0.999881 | 0.998596 |
+| Nano | 512×512 | 4,852.6 | 1,417.2 | 3.42× | 0.996903 | 0.997276 |
+| Glimmer | 256×256 | 1,503.2 | 412.6 | 3.64× | 0.982312 | 0.989672 |
+| Glimmer | 512×512 | 6,383.9 | 1,568.9 | 4.07× | 0.948982 | 0.988379 |
+
+Prefer the RTX for latency. The NPU frees RTX memory for text work when the application reuses a patch grid. For the 512×512 images the first call took about 21 seconds for Qwen4, 98 seconds for Nano and 111 seconds for Glimmer, including compilation.
+
+Glimmer is experimental. Scaling its residual stream and adjusting normalization epsilon kept the output finite, but its 512×512 embedding agreement was substantially lower than the RTX result. Use CPU or RTX for accuracy-sensitive Glimmer workloads. Only Nano received a live NPU chat check. It correctly answered red, red and green and reused 0, 99 and 0 of 99 prompt tokens respectively.
