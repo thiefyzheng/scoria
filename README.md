@@ -37,7 +37,8 @@ bin/scoria serve "$model" --port 18096 --effort low
 
 The OpenAI chat endpoint uses model ID `nemochonk-nano-95b-a7b` and the embedded
 Tekken tokenizer and chat template. Supported reasoning efforts are `low`,
-`high` and `max`. Nano supports text only. Experimental sparse attention
+`high` and `max`. Nano supports text, function tools and image input with a compatible Pixtral projector.
+See [Vulkan vision offload](docs/IGPU.md) for Qwen4, Nano and Glimmer. Experimental sparse attention
 allows up to 524,288 tokens including generation. In the model dialog choose
 262144 or 524288 and leave KV precision on Auto. Prompt lookup is optional.
 For a dedicated server try `scoria serve "$model" --ctx 262144 --nano-lookup`.

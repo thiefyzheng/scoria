@@ -98,7 +98,8 @@ def test_build_command(monkeypatch, tmp_path):
     assert ran[1] == ["cmake", "--build", str(tmp_path / "build"), "-j"]
 
     ran.clear()
-    assert cli.main(["build", "--cuda", "-j", "8", "--arch", "gfx1101"], root=str(tmp_path)) == 0
+    assert cli.main(["build", "--cuda", "--igpu", "-j", "8", "--arch", "gfx1101"], root=str(tmp_path)) == 0
+    assert "-DSCORIA_VULKAN_VISION=ON" in ran[0]
     assert "-DSCORIA_CUDA=ON" in ran[0] and "-DCMAKE_HIP_ARCHITECTURES=gfx1101" in ran[0]
     assert ran[1] == ["cmake", "--build", str(tmp_path / "build"), "-j", "8"]
 

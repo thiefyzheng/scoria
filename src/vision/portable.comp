@@ -1,0 +1,30 @@
+#version 450
+// Core Vulkan compute: packed FP16 storage, FP32 arithmetic, no subgroup assumptions.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,std430) readonly buffer X { uint x[]; };
+layout(binding=1,std430) readonly buffer W { uint w[]; };
+layout(binding=2,std430) writeonly buffer Y { vec4 y[]; };
+layout(push_constant) uniform Params { uint n; uint k; };
+shared float a[16][33];
+shared float b[16][33];
+void main() {
+    uint m0=gl_WorkGroupID.y*32, n0=gl_WorkGroupID.x*32;
+    uint row=gl_LocalInvocationID.y*4, col=gl_LocalInvocationID.x*4;
+    uint i=gl_LocalInvocationIndex/8, j=gl_LocalInvocationIndex%8;
+    vec4 c[4]=vec4[4](vec4(0),vec4(0),vec4(0),vec4(0));
+    for(uint t=0;t<k;t+=16) {
+        for(uint r=i;r<32;r+=8) {
+            vec2 u=unpackHalf2x16(x[((m0+r)*k+t)/2+j]);
+            vec2 v=unpackHalf2x16(w[((n0+r)*k+t)/2+j]);
+            a[j*2][r]=u.x; a[j*2+1][r]=u.y;
+            b[j*2][r]=v.x; b[j*2+1][r]=v.y;
+        }
+        barrier();
+        for(uint l=0;l<16;l++) {
+            vec4 v=vec4(b[l][col],b[l][col+1],b[l][col+2],b[l][col+3]);
+            for(uint r=0;r<4;r++) c[r]+=a[l][row+r]*v;
+        }
+        barrier();
+    }
+    for(uint r=0;r<4;r++) y[((m0+row+r)*n+n0+col)/4]=c[r];
+}

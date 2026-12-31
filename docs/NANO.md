@@ -284,14 +284,16 @@ end. Unknown names and incomplete JSON remain text. To test the protocol
 on CPU with the embedded template and simulated output, run
 `NANO_TOKENIZER_GGUF="$model" pytest -q tests/py/test_nano.py -k tool_roundtrip`
 with the first shard. This checks formatting and replay only.
-## Vision (CPU and RTX 5060M CUDA)
 
-Scoria includes two standalone Pixtral vision libraries for NemoChonk Nano
+## Vision (CPU, Vulkan and RTX 5060M CUDA)
+
+Scoria includes three standalone Pixtral vision libraries for NemoChonk Nano
 sharing `src/nano_vision_preproc.h` (zero `llama.cpp` / `libmtmd.so` runtime
 dependencies):
 
 - `libscoria_nano_vision_cpu.so` (`src/nano_vision_cpu.cpp`): pure-CPU
   AVX2+FMA+OpenMP encoder with zero-copy mmap for `BF16` and `F32` tensors.
+- `libscoria_nano_vision_igpu.so` runs [Vulkan projections and attention](IGPU.md).
 - `libscoria_nano_vision_5060m.so` (`src/nano_vision_5060m.cpp`, built with
   `-DSCORIA_CUDA=ON`): standalone NVRTC + cuBLASLt CUDA encoder for RTX 5060M.
 

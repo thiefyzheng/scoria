@@ -2,6 +2,9 @@
 // Zero CUDA / HIP / llama.cpp dependencies. Uses zero-copy mmap for BF16 GGUF weights,
 // AVX2+FMA 3x4 register-blocked BF16 GEMM, online-softmax attention, and OpenMP.
 #include "nano_vision_preproc.h"
+#ifdef SCORIA_VULKAN_VISION
+#include "vision/vulkan.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -495,6 +498,19 @@ void insert_img_break(const float* proj_out, const float* img_break, float* rows
 } // namespace
 
 struct Encoder {
+#ifdef SCORIA_VULKAN_VISION
+    VulkanVision gpu;
+    void gemm_weight(const float* x, const WeightMatrix& w, const float* bias, const float* res,
+                     float* y, int m, int threads) {
+        if (w.K % 16 || w.N % 32) {
+            // Patch input channels may not span a complete cooperative tile.
+            ::gemm_weight(x, w, bias, res, y, m, threads);
+            return;
+        }
+        const void* weights = w.f32 ? static_cast<const void*>(w.f32) : w.bf16;
+        gpu.linear(x, weights, !w.f32, y, m, w.N, w.K, bias, res);
+    }
+#endif
     NanoMmprojGguf gguf;
     NanoHparams hp;
     int width = 0;
@@ -673,6 +689,9 @@ struct Encoder {
 
             apply_pixtral_rope_2d(q.data(), k.data(), pos_h.data(), pos_w.data(),
                                   N, hp.n_head, d_head, hp.rope_theta, n_threads);
+#ifdef SCORIA_VULKAN_VISION
+            if (!gpu.attention(q.data(), k.data(), v.data(), att.data(), N, hp.n_head, d_head))
+#endif
             flash_attention_cpu(q.data(), k.data(), v.data(), att.data(), N, hp.n_head, d_head, n_threads);
             gemm_weight(att.data(), b.o, b.ob.empty() ? nullptr : b.ob.data(), x.data(), x.data(), N, n_threads);
 

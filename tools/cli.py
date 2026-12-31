@@ -109,6 +109,7 @@ def _get_json(url, timeout=3.0):
 def _cmd_build(args, root=ROOT):
     ap = argparse.ArgumentParser(prog="scoria build", description="Configure and build scoria HIP binaries.")
     ap.add_argument("--cuda", action="store_true", help="enable optional CUDA offload (-DSCORIA_CUDA=ON)")
+    ap.add_argument("--igpu", action="store_true", help="build Vulkan integrated GPU vision encoders")
     ap.add_argument("--arch", default="gfx1100", help="HIP target architecture (default: gfx1100)")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel build jobs (0 = cmake default)")
     ns = ap.parse_args(args)
@@ -117,6 +118,8 @@ def _cmd_build(args, root=ROOT):
     cfg = ["cmake", "-S", root, "-B", build_dir, f"-DCMAKE_HIP_ARCHITECTURES={ns.arch}"]
     if ns.cuda:
         cfg.append("-DSCORIA_CUDA=ON")
+    if ns.igpu:
+        cfg.append("-DSCORIA_VULKAN_VISION=ON")
     r = subprocess.run(cfg)
     if r.returncode != 0:
         return r.returncode
@@ -281,8 +284,8 @@ def _cmd_config(args):
     ap.add_argument("--api-port", type=int, default=None, help="set default OpenAI API port")
     ap.add_argument("--host", default=None, help="set default bind host")
     ap.add_argument("--log", default=None, metavar="FILE", help="set default request log path")
-    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx"), default=None,
-                    help="set default vision encoder device (cpu, 5060m, cuda, or xtx)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx", "igpu"), default=None,
+                    help="set default vision encoder device (cpu, igpu, 5060m, cuda, or xtx)")
     ns = ap.parse_args(args)
 
     cfg = paths.load_config()
@@ -391,7 +394,7 @@ def _cmd_ui(args, root=ROOT):
     default_port = cfg["port"] if isinstance(cfg.get("port"), int) and not isinstance(cfg.get("port"), bool) else 8095
     default_api_port = cfg["api_port"] if isinstance(cfg.get("api_port"), int) and not isinstance(cfg.get("api_port"), bool) else 8090
     default_host = cfg["host"] if isinstance(cfg.get("host"), str) and cfg["host"].strip() else "127.0.0.1"
-    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda", "xtx") else None
+    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda", "xtx", "igpu") else None
 
     ap = argparse.ArgumentParser(
         prog="scoria ui",
@@ -408,8 +411,8 @@ def _cmd_ui(args, root=ROOT):
                     help="SSD KV prefix cache directory (forwarded to API server and dashboard)")
     ap.add_argument("--log", default=None, metavar="FILE",
                     help="request log JSONL path (forwarded to API server and dashboard)")
-    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx"), default=default_vision_device,
-                    help="vision encoder device (cpu, cuda/5060m for Qwen/Glimmer/Nano, or on-demand xtx for Glimmer)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx", "igpu"), default=default_vision_device,
+                    help="vision encoder device (cpu, igpu, cuda/5060m for Qwen/Glimmer/Nano, or on-demand xtx for Glimmer)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
 

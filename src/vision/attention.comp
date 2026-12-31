@@ -1,0 +1,67 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Eight subgroups share eight queries. Keep the entire softmax in local memory.
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Q { float16_t q[]; };
+layout(binding=1,std430) readonly buffer KV { float16_t kv[]; };
+layout(binding=2,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Params { uint tokens; uint dim; };
+shared float tmp[512];
+shared float16_t scores[8*1536];
+#define A coopmat<float16_t,gl_ScopeSubgroup,8,16,gl_MatrixUseA>
+#define B coopmat<float16_t,gl_ScopeSubgroup,16,8,gl_MatrixUseB>
+#define C coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>
+void main() {
+    uint sg=gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    uint start=gl_WorkGroupID.x*8, h=gl_WorkGroupID.y*dim;
+    uint stride=gl_NumWorkGroups.y*dim;
+    uint padded=(tokens+15)&~15u;
+    for(uint col=sg*8;col<padded;col+=64) {
+        C acc=C(0);
+        for(uint j=0;j<dim;j+=16) {
+            A a;
+            B b;
+            coopMatLoad(a,q,start*stride+h+j,stride,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b,kv,col*stride+h+j,stride,gl_CooperativeMatrixLayoutColumnMajor);
+            acc=coopMatMulAdd(a,b,acc);
+        }
+        coopMatStore(acc,tmp,sg*64,8,gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for(uint r=0;r<8;r++)
+            scores[r*padded+col+lane]=float16_t(tmp[sg*64+r*8+lane]*inversesqrt(float(dim)));
+        subgroupBarrier();
+    }
+    barrier();
+    uint base=sg*padded;
+    float peak=-3.4e38;
+    for(uint j=lane;j<tokens;j+=8) peak=max(peak,float(scores[base+j]));
+    peak=subgroupMax(peak);
+    float sum=0;
+    for(uint j=lane;j<padded;j+=8) {
+        float a=j<tokens ? exp(float(scores[base+j])-peak) : 0;
+        sum+=a;
+        scores[base+j]=float16_t(a);
+    }
+    sum=subgroupAdd(sum);
+    // Keep small probabilities normal in FP16. Undo the power-of-two
+    // scaling in FP32 after accumulating V, before storing the output.
+    for(uint j=lane;j<padded;j+=8) scores[base+j]=float16_t(float(scores[base+j])*256.0/sum);
+    barrier();
+    for(uint col=sg*8;col<dim;col+=64) {
+        C acc=C(0);
+        for(uint j=0;j<padded;j+=16) {
+            A a;
+            B b;
+            coopMatLoad(a,scores,j,padded,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b,kv,(padded+j)*stride+h+col,stride,gl_CooperativeMatrixLayoutRowMajor);
+            acc=coopMatMulAdd(a,b,acc);
+        }
+        acc *= (1.0/256.0);
+        coopMatStore(acc,y,start*stride+h+col,stride,gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

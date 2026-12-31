@@ -175,6 +175,16 @@ def test_serve_nano_vision_routing_and_queue(monkeypatch, tmp_path):
     rt = serve._load_runtime_state(str(pack), "nemochonk", args_auto)
     assert rt["vision"] is None
 
+    args_auto.vision_device = "igpu"
+    with pytest.raises(ValueError, match="SCORIA_VULKAN_VISION"):
+        serve._load_runtime_state(str(pack), "nemochonk", args_auto)
+    lib = tmp_path / "libscoria_nano_vision_igpu.so"
+    lib.touch()
+    import nano_vision
+    monkeypatch.setattr(nano_vision, "NanoVision", lambda library, target, proj, device, tok: (library, device))
+    rt = serve._load_runtime_state(str(pack), "nemochonk", args_auto)
+    assert rt["vision"] == (lib, "igpu")
+
     # With fake vision enabled, _render_chat accepts images and NANO_QUEUE skips prefix checkpointing
     monkeypatch.setattr(serve, "MODEL_ARCH", "nemochonk")
     monkeypatch.setattr(serve, "TOK", fake_tok)

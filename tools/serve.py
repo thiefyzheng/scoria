@@ -11,6 +11,7 @@ usage: serve.py PACK [--port 8090] [--ctx 65536] [--model-dir DIR] [--log FILE] 
 """
 import argparse, base64, contextlib, hashlib, io, json, os, re, shlex, signal, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
 from functools import cached_property
+from pathlib import Path
 from collections import deque
 from itertools import islice
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,8 +86,8 @@ def build_parser():
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
                     help="enable vision encoder (CPU by default; pass --vision-device cuda for an auxiliary CUDA GPU)")
     ap.add_argument("--mmproj", help="Glimmer or Nano vision projector GGUF (default: auto-discover sibling mmproj*.gguf)")
-    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda", "5060m", "xtx"],
-                    help="vision encoder device: cpu, cuda/5060m (Qwen/Glimmer/Nano), or on-demand xtx (Glimmer)")
+    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda", "5060m", "xtx", "igpu"],
+                    help="vision encoder device: cpu, igpu (Vulkan), cuda/5060m (Qwen/Glimmer/Nano), or on-demand xtx (Glimmer)")
     ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
                     help="CUDA vision encoder precision (when --vision-device cuda)")
     ap.add_argument("--vision-lib", default="",
@@ -1348,6 +1349,12 @@ def _init_qwen_vision(pack, args):
         print(f"vision disabled (optional dependency missing: {e}; text serving works normally)",
               file=sys.stderr, flush=True)
         return None, "", 0
+    if args.vision_device == "igpu":
+        from igpu_vision import qwen_encoder
+        lib = args.vision_lib or Path(args.engine_bin).with_name("libscoria_igpu_vision.so")
+        if not Path(lib).is_file():
+            raise ValueError("Build with -DSCORIA_VULKAN_VISION=ON for integrated GPU vision")
+        return qwen_encoder(args.model_dir, pack, lib), str(lib), 0
     if args.vision_device == "cuda":
         vlib = args.vision_lib or os.path.join(os.path.dirname(os.path.abspath(args.engine_bin)), "libscoria_vision.so")
         if os.path.exists(vlib):
@@ -1391,9 +1398,13 @@ def _load_runtime_state(pack, target_arch, args):
             projector = _find_nano_mmproj(pack, args.mmproj)
             if projector:
                 if args.vision_device == "xtx":
-                    raise ValueError("Nano vision supports --vision-device cpu, 5060m, or cuda (not xtx)")
+                    raise ValueError("Nano vision supports --vision-device cpu, igpu, 5060m, or cuda (not xtx)")
                 if args.vision_lib:
                     lib = Path(args.vision_lib)
+                elif args.vision_device == "igpu":
+                    lib = Path(args.engine_bin).with_name("libscoria_nano_vision_igpu.so")
+                    if not lib.exists():
+                        raise ValueError("Build with -DSCORIA_VULKAN_VISION=ON for integrated GPU vision")
                 elif args.vision_device in ("5060m", "cuda"):
                     lib = Path(args.engine_bin).with_name("libscoria_nano_vision_5060m.so")
                 else:
@@ -1427,6 +1438,10 @@ def _load_runtime_state(pack, target_arch, args):
                     raise ValueError("use --vision-device 5060m for Glimmer GPU offload")
                 if args.vision_lib:
                     lib = Path(args.vision_lib)
+                elif args.vision_device == "igpu":
+                    lib = Path(args.engine_bin).with_name("libscoria_glimmer_vision_igpu.so")
+                    if not lib.exists():
+                        raise ValueError("Build with -DSCORIA_VULKAN_VISION=ON for integrated GPU vision")
                 elif args.vision_device == "5060m":
                     cuda_lib = Path(args.engine_bin).with_name("libscoria_glimmer_vision_5060m.so")
                     lib = cuda_lib if cuda_lib.exists() else Path(args.engine_bin).with_name("libscoria_glimmer_vision.so")

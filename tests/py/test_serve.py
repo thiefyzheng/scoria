@@ -1260,3 +1260,25 @@ def test_keepalive_during_prefill():
     frame = serve.http_chunk(b": keepalive\n\n")
     assert sock.getvalue().replace(frame, b"") == b""
     assert h._write_lock is None
+
+
+def test_igpu_library_selection(monkeypatch, tmp_path):
+    pack = _write_fake_gguf(tmp_path / "Muse-Glimmer-Q4.gguf", "muse-glimmer")
+    _write_fake_gguf(tmp_path / "mmproj-Muse-Glimmer-Q8_0.gguf", "clip")
+    args = serve.build_parser().parse_args([str(pack), "--engine-bin", str(tmp_path / "scoria-serve"),
+                                             "--vision-device", "igpu"])
+    tok = types.SimpleNamespace(eos_id=1, eot_id=2, default_gen={})
+    monkeypatch.setitem(sys.modules, "gguf_tokenizer", types.SimpleNamespace(GgufTokenizer=lambda p: tok))
+    monkeypatch.setitem(sys.modules, "glimmer_vision", types.SimpleNamespace(GlimmerVision=lambda lib, *a: lib))
+    with pytest.raises(ValueError, match="SCORIA_VULKAN_VISION"):
+        serve._load_runtime_state(str(pack), "muse-glimmer", args)
+    lib = tmp_path / "libscoria_glimmer_vision_igpu.so"
+    lib.touch()
+    assert serve._load_runtime_state(str(pack), "muse-glimmer", args)["vision"] == lib
+
+    monkeypatch.setitem(sys.modules, "vision_5060m", types.SimpleNamespace(
+        VisionEncoder5060M=None, VisionEncoderCPU=None, compute_mrope_3d=None))
+    monkeypatch.setitem(sys.modules, "igpu_vision", types.SimpleNamespace(qwen_encoder=lambda m, p, l: l))
+    lib = tmp_path / "libscoria_igpu_vision.so"
+    lib.touch()
+    assert serve._init_qwen_vision("qwen.scoria", args) == (lib, str(lib), 0)

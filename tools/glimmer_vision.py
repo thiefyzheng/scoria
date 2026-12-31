@@ -72,7 +72,7 @@ class GlimmerVision:
         self.ram_cache_bytes = max(0, int(os.environ.get("SCORIA_VISION_CACHE_MB", "4096"))) * 1024**2
         self.disk_cache_bytes = max(0, int(os.environ.get("SCORIA_VISION_DISK_CACHE_MB", "16384"))) * 1024**2
         self.disk_cache_dir = os.path.join(tempfile.gettempdir(), "scoria-glimmer-vision-cache")
-        self.proj_tag = _projector_tag(projector) + ("_xtx" if device == "xtx" else "")
+        self.proj_tag = _projector_tag(projector) + f"_{device}"
 
     def close(self):
         lock = getattr(self, "lock", None)

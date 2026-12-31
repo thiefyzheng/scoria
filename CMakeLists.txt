@@ -190,3 +190,33 @@ if(EXISTS "${SCORIA_MTMD_LIB_DIR}/libmtmd.so" AND EXISTS "${SCORIA_LLAMA_DIR}/to
     target_link_libraries(scoria_glimmer_vision PRIVATE "${SCORIA_MTMD_LIB_DIR}/lib${lib}.so")
   endforeach()
 endif()
+
+option(SCORIA_VULKAN_VISION "Integrated GPU vision via Vulkan compute" OFF)
+if(SCORIA_VULKAN_VISION)
+  find_package(Vulkan REQUIRED)
+  find_program(GLSLC glslc REQUIRED)
+  add_custom_command(OUTPUT intel.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/intel.comp -o intel.inc
+    DEPENDS src/vision/intel.comp)
+  add_custom_command(OUTPUT attention.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.3 -O -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/attention.comp -o attention.inc
+    DEPENDS src/vision/attention.comp)
+  add_custom_command(OUTPUT portable.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/portable.comp -o portable.inc
+    DEPENDS src/vision/portable.comp)
+  add_library(scoria_igpu_vision SHARED src/vision/vulkan.cpp intel.inc portable.inc attention.inc)
+  target_include_directories(scoria_igpu_vision PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+  target_compile_features(scoria_igpu_vision PRIVATE cxx_std_20)
+  target_compile_options(scoria_igpu_vision PRIVATE -O3 -march=native)
+  target_link_libraries(scoria_igpu_vision PRIVATE Vulkan::Vulkan)
+  add_library(scoria_nano_vision_igpu SHARED src/nano_vision_cpu.cpp)
+  target_compile_definitions(scoria_nano_vision_igpu PRIVATE SCORIA_VULKAN_VISION)
+  target_compile_options(scoria_nano_vision_igpu PRIVATE -O3 -march=native -fopenmp)
+  target_link_libraries(scoria_nano_vision_igpu PRIVATE scoria_igpu_vision gomp)
+  add_library(scoria_glimmer_vision_igpu SHARED src/vision/glimmer.cpp)
+  target_compile_options(scoria_glimmer_vision_igpu PRIVATE -O3 -march=native -fopenmp -fno-math-errno)
+  target_link_libraries(scoria_glimmer_vision_igpu PRIVATE scoria_igpu_vision gomp)
+  add_executable(test_igpu tests/test_igpu.cpp)
+  target_include_directories(test_igpu PRIVATE src)
+  target_link_libraries(test_igpu PRIVATE scoria_igpu_vision)
+endif()
