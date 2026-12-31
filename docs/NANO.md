@@ -136,12 +136,17 @@ reasoning or edits an assistant response, Nano can also resume at the previous
 prompt boundary. The checkpoint copies convolution and recurrent state on
 the GPU. Attention keys and values before that boundary stay in place.
 A mismatching prompt prefix, cancellation or error forces a fresh prefill.
-The server retains one conversation in memory per engine process. Set
-`SCORIA_NANO_REUSE=0` before launch to disable both forms of reuse.
+When the checkpoint covers the whole prompt, the server also saves the raw
+output logits (1 MiB of VRAM). An identical retry restores state and samples
+from those logits with the new request's settings. It reports zero prefilled
+tokens. A checkpoint at a shared interior boundary only supports continuation.
+The server retains one conversation per process. Set `SCORIA_NANO_REUSE=0`
+before launch to disable reuse.
 
 Run the following from the repository root, with `model` set to the first
 UD-Q4_K_XL GGUF shard. The comparison checks generated IDs and the engine's
-reported reuse counts for continuations, edits and shorter prompts.
+reported reuse counts for continuations, edits, shorter prompts and exact
+retries with greedy, top-k and unrestricted sampling.
 
 ```bash
 SCORIA_NANO_5060M=0 python3 bench/nano_reuse.py "$model"
@@ -220,12 +225,22 @@ Run `build/test_nano` for kernel checks and
 
 ### Paired prefill and verification
 
-The server projects two recurrent inputs together and advances the state in
+The server projects pairs of recurrent inputs and attention Q/K/V inputs together and advances the state in
 order. It splits pairs at checkpoint boundaries and handles the final token
 separately. Set `SCORIA_NANO_PAIR_PREFILL=0` for serial prefill. Per-step
 cache tracing also selects serial prefill. On the XTX alone, warm median
 prefill for 128, 129 and 128 tokens fell from 1829 ms to 1543 ms. All 64
 output IDs matched across four requests in `bench/nano_prefill.py`.
+
+On the XTX alone, adding paired attention projections changed the warm median
+from 1533 to 1526 ms in one comparison. All 64 output IDs matched. The
+difference is too small to establish a consistent throughput gain.
+
+For an isolated 126-token repeat, prefill took 0.17–1.01 ms versus
+1499–1511 ms for full replay. All IDs matched. In a separate test starting
+the same 126-token input from a saved six-token prefix, seeded sampling
+diverged from full replay before the first exact retry. Greedy IDs matched.
+Use `SCORIA_NANO_REUSE=0` for full-replay comparisons.
 
 With 64 outputs each on ten deliberately repetitive prompts, lookup reduced
 total decode time from 10.98 s to 8.33 s. All 640 generated IDs matched.
@@ -254,3 +269,18 @@ the neural drafter accepted 18 of 28 proposals per run. All 48 output IDs
 matched. First and repeat decode times increased from 1398/831 ms to
 1758/1020 ms. Keep neural drafting off for speed until verification can
 amortize the draft across more than one candidate.
+
+## Coding agents
+
+Use Chat Completions with model `nemochonk-nano-95b-a7b` and OpenAI
+function tools. Use automatic tool selection or `tool_choice: "none"`.
+Forced selection and argument schema validation are not enforced. The
+client should validate arguments and approve operations before executing
+them. Send the assistant message back with its tool calls, followed by
+one tool message per result with the matching `tool_call_id`.
+
+Streaming emits each complete call at the next call marker or generation
+end. Unknown names and incomplete JSON remain text. To test the protocol
+on CPU with the embedded template and simulated output, run
+`NANO_TOKENIZER_GGUF="$model" pytest -q tests/py/test_nano.py -k tool_roundtrip`
+with the first shard. This checks formatting and replay only.

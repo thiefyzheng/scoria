@@ -192,3 +192,60 @@ def test_nano_queue_after_error(monkeypatch):
     assert sorted(i for i, _ in seen) == list(range(8))
     assert not queue.pending
     assert seen[-1][1] is None
+
+
+@pytest.mark.skipif(not os.getenv("NANO_TOKENIZER_GGUF"), reason="requires Nano tokenizer only")
+@pytest.mark.parametrize("streaming", [True, False])
+def test_nano_tool_roundtrip(monkeypatch, streaming):
+    from gguf_tokenizer import GgufTokenizer
+    from types import SimpleNamespace
+
+    tok = GgufTokenizer(os.environ["NANO_TOKENIZER_GGUF"])
+    for key, value in dict(TOK=tok, MODEL_ARCH="nemochonk", A=SimpleNamespace(effort="low"),
+                           THINK_O=34, THINK_C=35, TOOL_O=tok._vocab["[TOOL_CALLS]"],
+                           STOPS=[tok.eos_id, tok.eot_id]).items():
+        monkeypatch.setattr(serve, key, value)
+    tools = [{"type": "function", "function": {"name": "read"}}]
+    body = {"messages": [{"role": "user", "content": "read files"}], "tools": tools}
+    assert "[AVAILABLE_TOOLS]" in tok.decode(serve._render_chat(body)[-1])
+    assert "[AVAILABLE_TOOLS]" not in tok.decode(serve._render_chat(dict(body, tool_choice="none"))[-1])
+
+    def parse(text, available=tools):
+        st = serve.make_stream(False, tools=available)
+        ids = tok.encode(text, False)
+        chunks = [[i] for i in ids] if streaming else [ids]
+        return [event for chunk in chunks for event in st.feed(chunk)] + st.finish()
+
+    first = '[TOOL_CALLS]read[ARGS]{"path":"ž.py"}'
+    second = '[TOOL_CALLS]read[ARGS]{}'
+    events = parse("[THINK]plan[/THINK]" + first + second)
+    calls = [v for k, v in events if k == "tool_call"]
+    assert [c["index"] for c in calls] == [0, 1]
+    assert calls[0]["id"] != calls[1]["id"]
+    body["messages"].append(dict(role="assistant", content=None, tool_calls=calls))
+    for call, result in zip(reversed(calls), ["second", "first"]):
+        body["messages"].append(dict(role="tool", tool_call_id=call["id"], content=result))
+    replay = tok.decode(serve._render_chat(body)[-1])
+    assert first + second in replay
+    assert replay.index("[TOOL_RESULTS]first") < replay.index("[TOOL_RESULTS]second")
+    for bad in [first[:-1], second.replace("read", "unknown"), second.replace("{}", "[]")]:
+        assert parse(bad) == [("content", bad)]
+    assert all(k == "content" for k, v in parse(first, []))
+
+
+def test_nano_call_boundaries(monkeypatch):
+    monkeypatch.setattr(serve, "MODEL_ARCH", "nemochonk")
+    monkeypatch.setattr(serve, "THINK_O", 1)
+
+    class Tokenizer:
+        def decode(self, ids):
+            return "".join(map(chr, ids)).replace("@", "[TOOL_CALLS]")
+
+    st = serve.NanoStream(False, tools=[{"function": {"name": "read"}}],
+                          tok=Tokenizer(), think_c=2, tool_o=ord("@"), stops=[3])
+    assert not any(k == "tool_call" for k, _ in st.feed([1, ord("@"), 2]))
+    assert st.feed(map(ord, '@read[ARGS]{"file":')) == []
+    events = st.feed(map(ord, '"a"}@read[ARGS]{'))
+    assert events[0][0] == "tool_call"
+    assert events[0][1]["function"] == {"name": "read", "arguments": '{"file":"a"}'}
+    assert st.finish() == [("content", "[TOOL_CALLS]read[ARGS]{")]

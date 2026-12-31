@@ -184,10 +184,14 @@ class GgufTokenizer:
 
     def render_chat(self, messages, tools=None, reasoning_effort="medium", add_generation_prompt=True):
         if self.arch == "nemochonk":
-            if tools:
-                raise ValueError("NemoChonk supports text chat only")
+            for tool in tools or []:
+                if (not isinstance(tool, dict) or tool.get("type") != "function"
+                        or not isinstance(tool.get("function"), dict)
+                        or not isinstance(tool["function"].get("name"), str)
+                        or not tool["function"]["name"].strip()):
+                    raise ValueError("Nano requires named function tools")
             effort = {"medium": "high", "xhigh": "max"}.get(reasoning_effort, reasoning_effort)
-            return self._tmpl.render(messages=messages, reasoning_effort=effort,
+            return self._tmpl.render(messages=messages, tools=tools, reasoning_effort=effort,
                                      add_generation_prompt=add_generation_prompt)
         if reasoning_effort not in ("low", "medium", "high", "xhigh"):
             reasoning_effort = "low"

@@ -1205,7 +1205,7 @@ struct NanoEngine {
         d_gate     = DevBuf(2*1536 * sizeof(float));
         d_alpha    = DevBuf(2*24 * sizeof(float));
         d_beta     = DevBuf(2*72 * sizeof(float));
-        d_q_attn   = DevBuf(4096 * sizeof(float));
+        d_q_attn   = DevBuf(2*4096 * sizeof(float));
         d_y_attn   = DevBuf(4096 * sizeof(float));
         d_ffn_h    = DevBuf(16384 * sizeof(float));
         d_rlogits  = DevBuf(kExperts * sizeof(float));
@@ -1316,14 +1316,20 @@ struct NanoEngine {
                 (unsigned long long)stat_5060m_calls, (unsigned long long)stat_promos);
     }
 
-    void project_gdn(const LayerWeights& lw, const float* input, bool pair) {
+    // Both mixer types project independent inputs together. The recurrent
+    // update and causal attention still consume the rows in token order.
+    void project_inputs(const Q8Mat& m, float* out, int rows, int stride=0) {
+        const float* input = (float*)d_pair.p;
+        if (rows == 2) {
+            k_q8_gemv<3072,false,false,false,true><<<(m.N+7)/8,256,0,st>>>(
+                (int4*)m.codes.p, (_Float16*)m.scales.p, input, m.N, kEmb,
+                nullptr, out, nullptr, stride);
+        } else launch_q8(m, input, out);
+    }
+
+    void project_gdn(const LayerWeights& lw, int rows) {
         auto project = [&](const Q8Mat& m, DevBuf& dest, int offset=0, int stride=0) {
-            float* out = (float*)dest.p + offset;
-            if (pair) {
-                k_q8_gemv<3072,false,false,false,true><<<(m.N+7)/8,256,0,st>>>(
-                    (int4*)m.codes.p, (_Float16*)m.scales.p, input, m.N, kEmb,
-                    nullptr, out, nullptr, stride);
-            } else launch_q8(m, input, out);
+            project_inputs(m, (float*)dest.p + offset, rows, stride);
         };
         project(lw.attn_q, d_qkv, 0, 16896);
         project(lw.attn_k, d_qkv, 3072, 16896);
@@ -1334,14 +1340,14 @@ struct NanoEngine {
     }
 
     void run_attn_or_gdn(const LayerWeights& lw, int row, int rows, bool proposal) {
-        if (!lw.is_gdn || row == 0) {
-            for (int r = 0; r < (lw.is_gdn ? rows : 1); ++r)
+        if (row == 0) {
+            for (int r = 0; r < rows; ++r)
                 k_hc_read_norm<<<1,256,0,st>>>(
                     (float*)d_streams.p + (row+r)*kStreams, (float*)lw.hc_attn_read.data.p,
-                    (float*)lw.attn_norm.data.p, lw.is_gdn ? (float*)d_pair.p+r*kEmb : (float*)d_x.p);
+                    (float*)lw.attn_norm.data.p, (float*)d_pair.p+r*kEmb);
         }
         if (lw.is_gdn) {
-            if (!row) project_gdn(lw, (float*)d_pair.p, rows==2);
+            if (!row) project_gdn(lw, rows);
             float* qkv = (float*)d_qkv.p + row*16896;
             float* gate = (float*)d_gate.p + row*1536;
             float* conv_l = (float*)d_conv.p + (size_t)lw.gdn_idx * 3 * 16896;
@@ -1361,23 +1367,26 @@ struct NanoEngine {
         } else {
             float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * capacity * 256;
             float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * capacity * 256;
-            launch_q8(lw.attn_q, (float*)d_x.p, (float*)d_q_attn.p);
-            launch_q8(lw.attn_k, (float*)d_x.p, kc + (size_t)pos * 256);
-            launch_q8(lw.attn_v, (float*)d_x.p, vc + (size_t)pos * 256);
+            if (!row) {
+                project_inputs(lw.attn_q, (float*)d_q_attn.p, rows);
+                project_inputs(lw.attn_k, kc + (size_t)pos * 256, rows);
+                project_inputs(lw.attn_v, vc + (size_t)pos * 256, rows);
+            }
+            float* input = (float*)d_pair.p + row*kEmb;
             int* selected = nullptr;
             if (capacity > 2048) {
                 float* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
                 float* tmp = (float*)index_tmp.p;
-                launch_q8(lw.index_k, (float*)d_x.p, tmp);
+                launch_q8(lw.index_k, input, tmp);
                 nano::index_norm<128><<<1,256,0,st>>>(tmp, (float*)lw.index_kw.data.p,
                     (float*)lw.index_kb.data.p, keys + (size_t)pos*128);
                 if (pos >= 2048) {
                     float* q = tmp+kEmb;
                     float* weights = q+512;
-                    nano::index_norm<kEmb><<<1,256,0,st>>>((float*)d_x.p, (float*)lw.index_qw.data.p,
+                    nano::index_norm<kEmb><<<1,256,0,st>>>(input, (float*)lw.index_qw.data.p,
                         (float*)lw.index_qb.data.p, tmp);
                     launch_q8(lw.index_q, tmp, q);
-                    k_f32_gemv<<<1,256,0,st>>>((float4*)lw.index_proj.data.p,(float*)d_x.p,4,kEmb,weights);
+                    k_f32_gemv<<<1,256,0,st>>>((float4*)lw.index_proj.data.p,input,4,kEmb,weights);
                     auto* scores = (unsigned*)index_keys.p;
                     selected = (int*)index_ids.p;
                     nano::index_score<<<(pos+8)/8,256,0,st>>>(q,keys,weights,pos+1,scores);
@@ -1385,7 +1394,7 @@ struct NanoEngine {
                 }
             }
             nano::attention<<<16, 256, 0, st>>>(
-                (const float*)d_q_attn.p, kc, vc, std::min(pos + 1, 2048), (float*)d_y_attn.p, selected);
+                (const float*)d_q_attn.p + row*4096, kc, vc, std::min(pos + 1, 2048), (float*)d_y_attn.p, selected);
             launch_q8(lw.attn_output, (float*)d_y_attn.p, (float*)d_y.p);
         }
     }
@@ -1626,20 +1635,24 @@ struct NanoEngine {
         step_no_head(id);
         if (!logits_out) return 0;
         run_head();
-        logits_out->resize(kVocab);
-        HIPCK(hipMemcpyAsync(logits_out->data(), d_logits.p, kVocab * sizeof(float), hipMemcpyDeviceToHost, st));
-        HIPCK(hipStreamSynchronize(st));
+        read_sampled(*logits_out, nullptr);
         if (!argmax) return 0;
         return (int)(std::max_element(logits_out->begin(), logits_out->end()) - logits_out->begin());
     }
 
     void step_sampled(int id, Vec& logits, int* top_ids) {
-        if (!top_ids) {
-            step(id, &logits, false);
-            return;
-        }
         step_no_head(id);
         run_head();
+        read_sampled(logits, top_ids);
+    }
+
+    void read_sampled(Vec& logits, int* top_ids) {
+        if (!top_ids) {
+            logits.resize(kVocab);
+            HIPCK(hipMemcpyAsync(logits.data(), d_logits.p, kVocab * sizeof(float), hipMemcpyDeviceToHost, st));
+            HIPCK(hipStreamSynchronize(st));
+            return;
+        }
         // The dense FFN is idle here. Its 16384 floats cover 4096 value/ID pairs.
         logits.resize(64);
         glimmer_top64((float*)d_logits.p, 1, kVocab, (float*)d_ffn_h.p, 12288,
@@ -1677,6 +1690,10 @@ struct NanoEngine {
         step_no_head(id);
         if (!need_next) return 0;
         run_head();
+        return read_greedy();
+    }
+
+    int read_greedy() {
         argmax_row(0);
         int next = 0;
         HIPCK(hipMemcpyAsync(&next, d_arg_out.p, sizeof(int), hipMemcpyDeviceToHost, st));
@@ -1788,6 +1805,8 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
     const char* reuse_env = std::getenv("SCORIA_NANO_REUSE");
     const bool reuse = !reuse_env || std::atoi(reuse_env) != 0;
     DevBuf saved_conv(reuse ? model.d_conv.bytes : 0), saved_state(reuse ? model.d_state.bytes : 0);
+    DevBuf saved_logits(reuse ? kVocab * sizeof(float) : 0);
+    bool checkpoint_has_logits = false;
     if (lookup || model.draft) {
         model.proposal_conv = DevBuf(model.d_conv.bytes);
         model.proposal_state = DevBuf(model.d_state.bytes);
@@ -1843,7 +1862,14 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         // Preserve the shared checkpoint while processing sibling requests.
         // If a longer live match bypasses the requested boundary, keep the
         // existing matching snapshot or save the full prompt instead.
-        if (!extends(live)) {
+        const bool retry = checkpoint_has_logits && checkpoint == prompt &&
+                           (!model.draft || model.pos - n < glimmer::rewind_guard);
+        if (retry) {
+            copy_state(true);
+            model.pos = n;
+            HIPCK(hipMemcpyAsync(model.d_logits.p, saved_logits.p, saved_logits.bytes,
+                                 hipMemcpyDeviceToDevice, model.st));
+        } else if (!extends(live)) {
             if (extends(checkpoint) && (!model.draft || model.pos - (int)checkpoint.size() < glimmer::rewind_guard)) {
                 copy_state(true);
                 model.pos = (int)checkpoint.size();
@@ -1853,9 +1879,12 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         }
         const int reused = model.pos;
         live.clear();
-        const bool kept = reuse && boundary <= reused && (int)checkpoint.size() == boundary &&
-                          extends(checkpoint);
-        if (!kept) checkpoint.clear();
+        const bool kept = retry || (reuse && boundary <= reused &&
+                                    (int)checkpoint.size() == boundary && extends(checkpoint));
+        if (!kept) {
+            checkpoint.clear();
+            checkpoint_has_logits = false;
+        }
         Vec logits;
         int top_ids[64];
         int* compact = temp > 0 && k > 0 && k <= 64 ? top_ids : nullptr;
@@ -1863,8 +1892,8 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         bool cancelled = false;
         for (int i = reused; i < n; ++i) {
             if (i + 1 == n) {
-                if (temp <= 0) next_greedy = model.step_greedy_only(prompt[i], true);
-                else model.step_sampled(prompt[i], logits, compact);
+                model.step_no_head(prompt[i]);
+                model.run_head();
             } else if (i+2 < n && i+1 != boundary && paired_prefill) {
                 model.step_no_head(prompt[i],prompt[i+1]);
                 ++i;
@@ -1876,6 +1905,17 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
                 copy_state(false);
                 checkpoint.assign(prompt.begin(), prompt.begin() + boundary);
             }
+        }
+        if (!cancelled) {
+            // Top-k selection overwrites the logits. Preserve the raw row first
+            // so an identical prompt can change temperature, seed or top-k.
+            if (reuse && checkpoint.empty()) {
+                HIPCK(hipMemcpyAsync(saved_logits.p, model.d_logits.p, saved_logits.bytes,
+                                     hipMemcpyDeviceToDevice, model.st));
+                checkpoint_has_logits = true;
+            }
+            if (temp <= 0) next_greedy = model.read_greedy();
+            else model.read_sampled(logits, compact);
         }
         if (!cancelled && reuse) {
             live = prompt;
@@ -1943,7 +1983,7 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         printf("D %s %d %.1f %d %d %d\n", stopped ? "stop" : cancelled ? "cancel" : "length",
                generated, dec_ms, generated-accepted, drafted, accepted);
         fflush(stdout);
-        model.print_summary("serve", n, pf_ms, generated, dec_ms);
+        model.print_summary("serve", n - reused, pf_ms, generated, dec_ms);
     } catch (const std::exception& e) {
         pending_prefix = 0;
         live.clear();

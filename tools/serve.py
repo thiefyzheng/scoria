@@ -1094,7 +1094,7 @@ class Stream:
             self.n_used += 1
             if t in self.eos:
                 continue
-            if MODEL_ARCH == "nemochonk" and t == THINK_O:
+            if MODEL_ARCH == "nemochonk" and self.phase != "tool" and t == THINK_O:
                 self.phase, self.buf, self.sent = "think", [], ""
                 self.counts["think"] += 1
                 continue
@@ -1102,7 +1102,7 @@ class Stream:
                 self.phase, self.buf, self.sent = "content", [], ""
                 self.counts["think"] += 1
                 continue
-            if self.phase != "tool" and t == self.tool_o:
+            if self.phase != "tool" and t == self.tool_o and not (MODEL_ARCH == "nemochonk" and self.phase == "think"):
                 self.phase = "tool"
                 tail = self.matcher.flush()
                 if tail:
@@ -1301,7 +1301,33 @@ class GlimmerStream:
         return out
 
 
+class NanoStream(Stream):
+    """Buffer one Tekken call until the next call marker or end of generation."""
+
+    def _tool_text(self, out, final=False):
+        if not final and (len(self.tool_ids) < 2 or self.tool_ids[-1] != self.tool_o):
+            return
+        ids = self.tool_ids if final else self.tool_ids[:-1]
+        self.tool_ids = [] if final else [self.tool_o]
+        if not ids:
+            return
+        name, _, args = self.tok.decode(ids[1:]).partition("[ARGS]")
+        name, args = name.strip(), args.strip()
+        try:
+            valid = isinstance(json.loads(args), dict)
+        except (ValueError, RecursionError):
+            valid = False
+        if not valid or name not in _tool_names(self.tools):
+            out.append(("content", self.tok.decode(ids)))
+            return
+        call = openai_tool_call(len(self.tool_calls), {"name": name, "arguments": args})
+        self.tool_calls.append(call)
+        out.append(("tool_call", call))
+
+
 def make_stream(thinking, stop=None, tools=None):
+    if MODEL_ARCH == "nemochonk":
+        return NanoStream(thinking, stop=stop, tools=tools, tool_o=TOOL_O if tools else -1)
     if MODEL_ARCH == "muse-glimmer":
         return GlimmerStream(stop=stop, tools=tools)
     return Stream(thinking, stop=stop, tools=tools)
@@ -1346,7 +1372,7 @@ def _load_runtime_state(pack, target_arch, args):
         tok = GgufTokenizer(pack)
         return {
             "arch": "nemochonk", "tok": tok, "q": None, "gen": dict(tok.default_gen),
-            "stops": [tok.eos_id, tok.eot_id], "think_o": 34, "think_c": 35, "tool_o": -1,
+            "stops": [tok.eos_id, tok.eot_id], "think_o": 34, "think_c": 35, "tool_o": tok._vocab["[TOOL_CALLS]"],
             "think_budget_ids": [], "tool_call_o": "<tool_call>", "tool_call_c": "</tool_call>",
             "model_id": DEFAULT_MODEL_IDS["nemochonk"] if args.model_id in _AUTO_MODEL_IDS else args.model_id,
             "vision": None, "vision_lib": "", "vision_swap": 0,
@@ -1580,7 +1606,7 @@ class H(BaseHTTPRequestHandler):
             has_vis = bool(VISION is not None or (VISION_SWAP > 0 and VISION_LIB))
             return self._json(200, {"object": "list", "data": [{
                 "id": A.model_id, "object": "model", "owned_by": "scoria",
-                "capabilities": {"vision": has_vis, "reasoning": True, "tools": MODEL_ARCH != "nemochonk"},
+                "capabilities": {"vision": has_vis, "reasoning": True, "tools": True},
             }]})
         if self.path.startswith("/health"):
             return self._json(200, ENGINE.status())

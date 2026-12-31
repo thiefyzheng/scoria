@@ -9,8 +9,8 @@ def run(args, reuse):
     env = dict(os.environ, SCORIA_NANO_REUSE=str(int(reuse)))
     with subprocess.Popen([args.binary, args.model, "--ctx", "2048"], env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as engine:
-        def request(prompt, count, expected, temp=0):
-            print("G", count, temp, 0.95, 40, 42, 0, len(prompt), *prompt, file=engine.stdin, flush=True)
+        def request(prompt, count, expected, temp=0, top_k=40):
+            print("G", count, temp, 0.95, top_k, 42, 0, len(prompt), *prompt, file=engine.stdin, flush=True)
             result = []
             for line in engine.stdout:
                 parts = line.split()
@@ -41,7 +41,13 @@ def run(args, reuse):
             edited[2] = 1398
             third = request(edited, 8, 0, 0.6)
             short = request(prompt, 8, 0)
-            return first, second, branch, third, short
+            # Isolate exact retries from partial-prefix reuse.
+            request([1, 9056], 2, 0)
+            base = prompt * 21
+            retries = [request(base, 8, 0, 0.6), request(base, 8, len(base)),
+                       request(base, 8, len(base), 0.6, 0), request(base, 8, len(base), 0.6)]
+            assert retries[0] == retries[-1]
+            return first, second, branch, third, short, retries
         finally:
             engine.stdin.close()
 
@@ -51,6 +57,10 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--binary", default=Path(__file__).resolve().parents[1] / "build/scoria-serve")
     args = parser.parse_args()
-    if run(args, False) != run(args, True):
+    reference, cached = run(args, False), run(args, True)
+    if reference != cached:
+        for name, a, b in zip(("first", "second", "branch", "edited", "short", "retries"), reference, cached):
+            if a != b:
+                print(name, a, b)
         raise SystemExit("Token mismatch")
     print("All token IDs match.")
