@@ -970,6 +970,8 @@ struct NanoEngine {
     int cpu_threads = 14;
     std::vector<float> cpu_scratch;
     std::vector<float> emb_tmp;
+    const float* vis_rows = nullptr;
+    int vis_n_rows = 0;
     int pos = 0;
     int capacity;
     DevBuf index_cache, index_tmp, index_keys, index_work, index_ids;
@@ -1394,9 +1396,18 @@ struct NanoEngine {
         const int rows = second < 0 ? 1 : 2;
         const int base_pos = pos;
         if (pos+rows > capacity) throw std::runtime_error("Nano context capacity exceeded");
-        for (int r=0; r<rows; ++r) {
-            gguf_dequant_row(emb_host + (size_t)3264 * (r ? second : id), 8, kEmb, emb_tmp.data()+r*kEmb);
-            HIPCK(hipMemcpyAsync(d_x.p, emb_tmp.data()+r*kEmb, kEmb * sizeof(float), hipMemcpyHostToDevice, st));
+        for (int r = 0; r < rows; ++r) {
+            const int tok = r ? second : id;
+            float* dst = emb_tmp.data() + r * kEmb;
+            if (tok >= 0) {
+                gguf_dequant_row(emb_host + (size_t)3264 * tok, 8, kEmb, dst);
+            } else {
+                const int row = -1 - tok;
+                if (!vis_rows || row < 0 || row >= vis_n_rows)
+                    throw std::runtime_error("missing or out-of-range Nano vision row");
+                std::memcpy(dst, vis_rows + (size_t)row * kEmb, kEmb * sizeof(float));
+            }
+            HIPCK(hipMemcpyAsync(d_x.p, dst, kEmb * sizeof(float), hipMemcpyHostToDevice, st));
             k_broadcast_emb<<<(kStreams+255)/256,256,0,st>>>((float*)d_x.p,(float*)d_streams.p+r*kStreams);
         }
 
@@ -1763,7 +1774,7 @@ static int sample_logits(const Vec& logits, float temp, float top_p, int k, std:
 static int lookup_draft(const std::vector<int>& history) {
     int n = (int)history.size(), best = 7, guess = -1;
     for (int end = n-1; end >= std::max(8,n-8192); --end) {
-        if (history[end-1] != history.back()) continue;
+        if (history[end] < 0 || history[end-1] != history.back()) continue;
         int len = 1;
         while (len < std::min(end,64) && history[end-1-len] == history[n-1-len]) ++len;
         if (len > best) { best = len; guess = history[end]; }
@@ -1781,7 +1792,10 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
     // The final emitted token hasn't been consumed. Clients may also strip
     // reasoning from history, so retain one checkpoint at the prompt boundary.
     // Attention KV is append-only. Only GDN and convolution need a backup.
+    struct ImageSpan { int end_row = 0; std::string hash; };
+    std::string pending_image;
     std::vector<int> live, checkpoint;
+    std::vector<ImageSpan> live_images, checkpoint_images;
     live.reserve(ctx);
     const char* pair_env = std::getenv("SCORIA_NANO_PAIR_PREFILL");
     const bool paired_prefill = !model.trace_cache && (!pair_env || std::atoi(pair_env) != 0);
@@ -1815,10 +1829,16 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
                 pending_prefix = prefix;
             continue;
         }
+        if (line[0] == 'V') {
+            pending_image = line.substr(1);
+            continue;
+        }
         if (line[0] == 'S') {
             std::cout << "S 0 0 0 0 0 0" << std::endl;
             continue;
         }
+        std::string image_request;
+        image_request.swap(pending_image);
         std::istringstream ss(line);
         string cmd;
         int limit, k, stops, n;
@@ -1831,20 +1851,86 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         for (auto& id : stop) ss >> id;
         if (!(ss >> n) || n < 1 || n >= ctx) throw std::runtime_error("invalid prompt length");
         std::vector<int> prompt(n);
-        for (auto& id : prompt)
-            if (!(ss >> id) || id < 0 || id >= kVocab) throw std::runtime_error("invalid prompt token");
+        int n_rows = 0;
+        for (auto& id : prompt) {
+            if (!(ss >> id)) throw std::runtime_error("invalid prompt token");
+            if (id < 0) {
+                if (id != -(++n_rows)) throw std::runtime_error("invalid image row index");
+            } else if (id >= kVocab) {
+                throw std::runtime_error("invalid prompt token");
+            }
+        }
+        std::vector<ImageSpan> req_images;
+        std::vector<float> vis_buf;
+        if (n_rows || !image_request.empty()) {
+            std::string img_path, image_key;
+            std::istringstream meta(image_request);
+            if (!n_rows || !(meta >> img_path >> image_key)) throw std::runtime_error("missing image data");
+            int end_row = 0;
+            if (image_key.find(',') == std::string::npos && image_key.find(':') == std::string::npos) {
+                req_images.push_back({n_rows, image_key});
+                end_row = n_rows;
+            } else {
+                size_t kpos = 0;
+                while (kpos <= image_key.size()) {
+                    const size_t comma = image_key.find(',', kpos);
+                    const std::string item = image_key.substr(kpos, comma == std::string::npos ? std::string::npos : comma - kpos);
+                    const size_t colon = item.find(':');
+                    if (colon == std::string::npos || colon == 0 || colon + 1 >= item.size())
+                        throw std::runtime_error("invalid image metadata");
+                    int len = 0;
+                    try {
+                        size_t used = 0;
+                        len = std::stoi(item.substr(0, colon), &used);
+                        if (used != colon) len = 0;
+                    } catch (...) {
+                        len = 0;
+                    }
+                    if (len <= 0 || len > n_rows - end_row)
+                        throw std::runtime_error("invalid image metadata");
+                    end_row += len;
+                    req_images.push_back({end_row, item.substr(colon + 1)});
+                    if (comma == std::string::npos) break;
+                    kpos = comma + 1;
+                }
+            }
+            if (end_row != n_rows) throw std::runtime_error("invalid image metadata");
+            std::ifstream in(img_path, std::ios::binary | std::ios::ate);
+            const size_t count = (size_t)n_rows * (size_t)kEmb;
+            if (!in || in.tellg() != (std::streamoff)(count * sizeof(float)))
+                throw std::runtime_error("invalid image embedding size");
+            vis_buf.resize(count);
+            in.seekg(0);
+            if (!in.read(reinterpret_cast<char*>(vis_buf.data()), count * sizeof(float)))
+                throw std::runtime_error("cannot read image embeddings");
+        }
         const int boundary = pending_prefix > 0 && pending_prefix < n ? pending_prefix : n;
         pending_prefix = 0;
-        auto extends = [&](const std::vector<int>& prefix) {
-            return !prefix.empty() && prefix.size() < prompt.size() &&
-                   std::equal(prefix.begin(), prefix.end(), prompt.begin());
+        auto extends = [&](const std::vector<int>& prefix, const std::vector<ImageSpan>& prefix_images) {
+            if (prefix.empty() || prefix.size() >= prompt.size()) return false;
+            size_t pi = 0, ri = 0;
+            for (size_t idx = 0; idx < prefix.size(); ++idx) {
+                const int tok = prefix[idx];
+                if (tok != prompt[idx]) return false;
+                if (tok < 0) {
+                    const int row = -1 - tok;
+                    while (pi < prefix_images.size() && row >= prefix_images[pi].end_row) ++pi;
+                    while (ri < req_images.size() && row >= req_images[ri].end_row) ++ri;
+                    if (pi >= prefix_images.size() || ri >= req_images.size() ||
+                        prefix_images[pi].end_row != req_images[ri].end_row ||
+                        prefix_images[pi].hash != req_images[ri].hash) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         };
         auto start = clk::now();
         // Preserve the shared checkpoint while processing sibling requests.
         // If a longer live match bypasses the requested boundary, keep the
         // existing matching snapshot or save the full prompt instead.
-        if (!extends(live)) {
-            if (extends(checkpoint) && (!model.draft || model.pos - (int)checkpoint.size() < glimmer::rewind_guard)) {
+        if (!extends(live, live_images)) {
+            if (extends(checkpoint, checkpoint_images) && (!model.draft || model.pos - (int)checkpoint.size() < glimmer::rewind_guard)) {
                 copy_state(true);
                 model.pos = (int)checkpoint.size();
             } else {
@@ -1853,14 +1939,17 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         }
         const int reused = model.pos;
         live.clear();
+        live_images.clear();
         const bool kept = reuse && boundary <= reused && (int)checkpoint.size() == boundary &&
-                          extends(checkpoint);
-        if (!kept) checkpoint.clear();
+                          extends(checkpoint, checkpoint_images);
+        if (!kept) { checkpoint.clear(); checkpoint_images.clear(); }
         Vec logits;
         int top_ids[64];
         int* compact = temp > 0 && k > 0 && k <= 64 ? top_ids : nullptr;
         int next_greedy = 0;
         bool cancelled = false;
+        model.vis_rows = vis_buf.empty() ? nullptr : vis_buf.data();
+        model.vis_n_rows = n_rows;
         for (int i = reused; i < n; ++i) {
             if (i + 1 == n) {
                 if (temp <= 0) next_greedy = model.step_greedy_only(prompt[i], true);
@@ -1875,13 +1964,18 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
             if (reuse && i + 1 == boundary && boundary < n) {
                 copy_state(false);
                 checkpoint.assign(prompt.begin(), prompt.begin() + boundary);
+                checkpoint_images = req_images;
             }
         }
+        model.vis_rows = nullptr;
+        model.vis_n_rows = 0;
         if (!cancelled && reuse) {
             live = prompt;
+            live_images = req_images;
             if (checkpoint.empty()) {
                 copy_state(false);
                 checkpoint = prompt;
+                checkpoint_images = req_images;
             }
         }
         double pf_ms = elapsed(start);
@@ -1937,17 +2031,22 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
                 id = draw();
             }
         }
-        if (!reuse) live.clear();
-        if (cancelled) { live.clear(); checkpoint.clear(); }
+        if (!reuse) { live.clear(); live_images.clear(); }
+        if (cancelled) { live.clear(); live_images.clear(); checkpoint.clear(); checkpoint_images.clear(); }
         double dec_ms = elapsed(start);
         printf("D %s %d %.1f %d %d %d\n", stopped ? "stop" : cancelled ? "cancel" : "length",
                generated, dec_ms, generated-accepted, drafted, accepted);
         fflush(stdout);
         model.print_summary("serve", n, pf_ms, generated, dec_ms);
     } catch (const std::exception& e) {
+        model.vis_rows = nullptr;
+        model.vis_n_rows = 0;
         pending_prefix = 0;
+        pending_image.clear();
         live.clear();
+        live_images.clear();
         checkpoint.clear();
+        checkpoint_images.clear();
         model.cache.drain_promotions();
         (void)hipDeviceSynchronize();
         std::cout << "E " << e.what() << std::endl;
