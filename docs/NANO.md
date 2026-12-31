@@ -284,3 +284,46 @@ end. Unknown names and incomplete JSON remain text. To test the protocol
 on CPU with the embedded template and simulated output, run
 `NANO_TOKENIZER_GGUF="$model" pytest -q tests/py/test_nano.py -k tool_roundtrip`
 with the first shard. This checks formatting and replay only.
+## Vision (CPU and RTX 5060M CUDA)
+
+Scoria includes two standalone Pixtral vision libraries for NemoChonk Nano
+sharing `src/nano_vision_preproc.h` (zero `llama.cpp` / `libmtmd.so` runtime
+dependencies):
+
+- `libscoria_nano_vision_cpu.so` (`src/nano_vision_cpu.cpp`): pure-CPU
+  AVX2+FMA+OpenMP encoder with zero-copy mmap for `BF16` and `F32` tensors.
+- `libscoria_nano_vision_5060m.so` (`src/nano_vision_5060m.cpp`, built with
+  `-DSCORIA_CUDA=ON`): standalone NVRTC + cuBLASLt CUDA encoder for RTX 5060M.
+
+`tools/serve.py` auto-discovers a single `mmproj*.gguf` in the model shard
+directory or its parent directory (or pass `--mmproj /path/to/mmproj-BF16.gguf`):
+
+```bash
+# CPU offloaded vision (default)
+scoria serve "$model" --ctx 4096 --vision-device cpu
+
+# RTX 5060M CUDA offloaded vision (fp8 default; set SCORIA_NANO_VISION_MODE=bf16 for reference precision)
+scoria serve "$model" --ctx 4096 --vision-device 5060m
+```
+
+- `--vision-device 5060m` (or `cuda`) uses `libscoria_nano_vision_5060m.so`.
+  `xtx` is not supported for Nano vision.
+- `SCORIA_NANO_VISION_MODE`: `fp8` (default, ~1.7 GiB weights; coexists with
+  `SCORIA_NANO_5060M=4` on an 8 GiB RTX 5060M) or `bf16` (~3.3 GiB weights).
+- `SCORIA_NANO_VISION_THREADS`: overrides CPU encoder thread count.
+- Image placeholders `[IMG]` expand to negative embedding row IDs followed by
+  `[IMG_END]` (with `[IMG_BREAK]` inserted between merged rows). Multi-turn
+  prefix reuse validates per-image SHA-256 spans, and `lookup_draft` skips
+  negative row IDs.
+
+### Verified results (`mmproj-BF16.gguf`, Linux)
+
+- **CPU parity vs `libmtmd.so` CPU (`FA_OFF`)**:
+  - `140x112` (23 rows): `cos = 0.999974` (`0.999982` vs `FA_ON`)
+  - `256x192` (76 rows): `cos = 0.999927`, `mean_diff = 4.5e-4`
+  - `333x217` (103 rows): `cos = 0.998311`, median row `cos = 0.999984` (101/103 rows ≥ `0.999`)
+- **RTX 5060M parity vs CPU (`mmproj-BF16.gguf`) and latency**:
+  - `bf16`: `140x112` `73.7 ms` (`cos = 0.999968`), `256x192` `177.8 ms` (`cos = 0.999855`), `333x217` `218.7 ms` (`cos = 0.998474`); `1024x768` `5.01 s`, `1540x1540` `38.51 s` (all finite).
+  - `fp8`: `140x112` `11.7 ms` (`cos = 0.994111`), `256x192` `40.9 ms` (`cos = 0.980213`), `333x217` `56.5 ms` (`cos = 0.979532`); `1024x768` `3.90 s`, `1540x1540` `36.46 s` (all finite).
+- **End-to-end `serve.py` + `scoria-serve`** (224×224 red circle on blue, follow-up, and 224×224 green square on yellow):
+  - CPU (`SCORIA_NANO_5060M=0`), 5060M `fp8` (`SCORIA_NANO_5060M=0`), and 5060M `fp8` (`SCORIA_NANO_5060M=4`) all returned exact visual answers, reused all 102 tokens on the multi-turn follow-up (`reused=102`), and invalidated on same-size image replacement (`reused=0`).

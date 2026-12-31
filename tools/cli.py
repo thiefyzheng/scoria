@@ -409,7 +409,7 @@ def _cmd_ui(args, root=ROOT):
     ap.add_argument("--log", default=None, metavar="FILE",
                     help="request log JSONL path (forwarded to API server and dashboard)")
     ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx"), default=default_vision_device,
-                    help="vision encoder device (cpu, cuda, 5060m or on-demand xtx for Glimmer)")
+                    help="vision encoder device (cpu, cuda/5060m for Qwen/Glimmer/Nano, or on-demand xtx for Glimmer)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
 

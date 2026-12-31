@@ -29,6 +29,11 @@ endif()
 set_source_files_properties(src/model.cpp PROPERTIES COMPILE_OPTIONS -munsafe-fp-atomics)
 target_include_directories(scoria_core PUBLIC src third_party)
 target_link_libraries(scoria_core PUBLIC hip::host gomp)
+add_library(scoria_nano_vision_cpu SHARED src/nano_vision_cpu.cpp)
+target_include_directories(scoria_nano_vision_cpu PRIVATE src)
+target_compile_options(scoria_nano_vision_cpu PRIVATE -O3 -march=native -fopenmp)
+target_link_libraries(scoria_nano_vision_cpu PRIVATE gomp)
+
 if(SCORIA_CUDA)
   set(SCORIA_CUDA_ROOT "/usr/local/cuda" CACHE PATH "CUDA toolkit root")
   target_compile_definitions(scoria_core PUBLIC SCORIA_CUDA=1)
@@ -48,6 +53,13 @@ if(SCORIA_CUDA)
   add_library(scoria_glimmer_vision_5060m SHARED src/glimmer_vision_5060m.cpp)
   target_include_directories(scoria_glimmer_vision_5060m PRIVATE src ${SCORIA_CUDA_ROOT}/include)
   target_link_libraries(scoria_glimmer_vision_5060m PRIVATE
+    ${SCORIA_CUDA_ROOT}/lib64/libcudart.so
+    ${SCORIA_CUDA_ROOT}/lib64/libcublasLt.so
+    ${SCORIA_CUDA_ROOT}/lib64/libnvrtc.so
+    cuda)
+  add_library(scoria_nano_vision_5060m SHARED src/nano_vision_5060m.cpp)
+  target_include_directories(scoria_nano_vision_5060m PRIVATE src ${SCORIA_CUDA_ROOT}/include)
+  target_link_libraries(scoria_nano_vision_5060m PRIVATE
     ${SCORIA_CUDA_ROOT}/lib64/libcudart.so
     ${SCORIA_CUDA_ROOT}/lib64/libcublasLt.so
     ${SCORIA_CUDA_ROOT}/lib64/libnvrtc.so
@@ -84,6 +96,14 @@ target_link_libraries(test_glimmer PRIVATE scoria_core)
 
 add_executable(test_glimmer_vision_preproc tests/test_glimmer_vision_preproc.cpp)
 target_include_directories(test_glimmer_vision_preproc PRIVATE src)
+
+add_executable(test_nano_vision_preproc tests/test_nano_vision_preproc.cpp)
+target_include_directories(test_nano_vision_preproc PRIVATE src)
+
+add_executable(test_nano_vision_cpu tests/test_nano_vision_cpu.cpp)
+target_include_directories(test_nano_vision_cpu PRIVATE src)
+target_compile_options(test_nano_vision_cpu PRIVATE -O3 -march=native -fopenmp)
+target_link_libraries(test_nano_vision_cpu PRIVATE ${CMAKE_DL_LIBS} gomp)
 
 add_executable(test_hc tests/test_hc.cpp)
 set_source_files_properties(tests/test_hc.cpp PROPERTIES LANGUAGE HIP)

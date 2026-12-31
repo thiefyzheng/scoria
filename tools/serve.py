@@ -84,9 +84,9 @@ def build_parser():
                     help="start HTTP server immediately without loading weights until the first request or POST /load")
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
                     help="enable vision encoder (CPU by default; pass --vision-device cuda for an auxiliary CUDA GPU)")
-    ap.add_argument("--mmproj", help="Glimmer vision projector GGUF (default: single sibling mmproj-Muse-Glimmer*.gguf)")
+    ap.add_argument("--mmproj", help="Glimmer or Nano vision projector GGUF (default: auto-discover sibling mmproj*.gguf)")
     ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda", "5060m", "xtx"],
-                    help="vision encoder device: cpu (recommended for single-GPU RX 7900 XTX) or cuda (Qwen), 5060m or on-demand xtx (Glimmer)")
+                    help="vision encoder device: cpu, cuda/5060m (Qwen/Glimmer/Nano), or on-demand xtx (Glimmer)")
     ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
                     help="CUDA vision encoder precision (when --vision-device cuda)")
     ap.add_argument("--vision-lib", default="",
@@ -441,7 +441,8 @@ class Engine:
             args.dflash = ""
             args.mtp = None
             args.kv_stream = None
-            args.mmproj = None
+            if MODEL_ARCH != "nemochonk":
+                args.mmproj = None
         elif target_arch == "muse-glimmer" and MODEL_ARCH != "muse-glimmer":
             args.mtp = None
         elif target_arch == "qwen4exp" and MODEL_ARCH != "qwen4exp":
@@ -830,8 +831,9 @@ def extract_content_and_images(content, images_out):
             u = c.get("image_url")
             if isinstance(u, dict):
                 u = u.get("url", "")
-            if MODEL_ARCH == "muse-glimmer" and (not u or VISION is None):
-                raise ValueError("Glimmer requires an image URL and an enabled --mmproj")
+            if MODEL_ARCH in ("muse-glimmer", "nemochonk") and (not u or VISION is None):
+                label = "Glimmer" if MODEL_ARCH == "muse-glimmer" else "Nano"
+                raise ValueError(f"{label} requires an image URL and an enabled --mmproj")
             if u and (VISION is not None or (VISION_SWAP > 0 and VISION_LIB)):
                 images_out.append(u)
                 out_parts.append({"type": "image"})
@@ -1364,18 +1366,51 @@ def _init_qwen_vision(pack, args):
     return enc, "", vswap
 
 
+def _find_nano_mmproj(pack, explicit_mmproj):
+    from pathlib import Path
+    if explicit_mmproj:
+        return Path(explicit_mmproj)
+    p = Path(pack)
+    matches = sorted(p.parent.glob("mmproj*.gguf"))
+    if not matches and p.parent.parent != p.parent:
+        matches = sorted(p.parent.parent.glob("mmproj*.gguf"))
+    if len(matches) > 1:
+        raise ValueError("multiple Nano projectors found, select one with --mmproj")
+    return matches[0] if matches else None
+
+
 def _load_runtime_state(pack, target_arch, args):
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     if target_arch == "nemochonk":
+        from pathlib import Path
         from gguf_tokenizer import GgufTokenizer
         tok = GgufTokenizer(pack)
+        vis = None
+        if args.vision:
+            projector = _find_nano_mmproj(pack, args.mmproj)
+            if projector:
+                if args.vision_device == "xtx":
+                    raise ValueError("Nano vision supports --vision-device cpu, 5060m, or cuda (not xtx)")
+                if args.vision_lib:
+                    lib = Path(args.vision_lib)
+                elif args.vision_device in ("5060m", "cuda"):
+                    lib = Path(args.engine_bin).with_name("libscoria_nano_vision_5060m.so")
+                else:
+                    lib = Path(args.engine_bin).with_name("libscoria_nano_vision_cpu.so")
+                if not lib.exists() and not args.mmproj and not args.vision_lib:
+                    print(f"Nano vision disabled (missing {lib}; text serving works normally)",
+                          file=sys.stderr, flush=True)
+                else:
+                    from nano_vision import NanoVision
+                    vis = NanoVision(lib, pack, projector, args.vision_device, tok)
+                    print(f"Nano vision enabled on {args.vision_device} via {lib.name} ({projector})", flush=True)
         return {
             "arch": "nemochonk", "tok": tok, "q": None, "gen": dict(tok.default_gen),
             "stops": [tok.eos_id, tok.eot_id], "think_o": 34, "think_c": 35, "tool_o": tok._vocab["[TOOL_CALLS]"],
             "think_budget_ids": [], "tool_call_o": "<tool_call>", "tool_call_c": "</tool_call>",
             "model_id": DEFAULT_MODEL_IDS["nemochonk"] if args.model_id in _AUTO_MODEL_IDS else args.model_id,
-            "vision": None, "vision_lib": "", "vision_swap": 0,
+            "vision": vis, "vision_lib": "", "vision_swap": 0,
         }
     if target_arch == "muse-glimmer":
         from gguf_tokenizer import GgufTokenizer
@@ -1485,8 +1520,8 @@ def init(argv=None):
     if A.nano_lookup and arch != "nemochonk":
         raise ValueError("--nano-lookup requires Nano")
     if arch == "nemochonk":
-        if (A.dflash and A.nano_lookup) or A.mtp or A.profile or A.kv or A.mmproj or A.kv_stream:
-            raise ValueError("NemoChonk requires the default text-only engine settings")
+        if (A.dflash and A.nano_lookup) or A.mtp or A.profile or A.kv or A.kv_stream:
+            raise ValueError("NemoChonk requires the default engine settings (with optional --mmproj / --vision-device)")
         if A.ctx > 524288:
             raise ValueError("Nano supports up to 524288 tokens")
         _apply_runtime_state(_load_runtime_state(A.pack, "nemochonk", A))
@@ -1511,8 +1546,8 @@ def _render_chat(body):
     tools = [] if body.get("tool_choice") == "none" else body.get("tools") or []
     stop = norm_stop(body.get("stop"))
     effort = effort_of(body)
-    if MODEL_ARCH == "nemochonk" and images:
-        raise ValueError("NemoChonk supports text chat only")
+    if MODEL_ARCH == "nemochonk" and images and VISION is None:
+        raise ValueError("Nano requires an enabled --mmproj for image inputs")
     prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
                                      return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
     if prompt and isinstance(prompt[0], list):
@@ -1536,6 +1571,8 @@ class NanoPrefillQueue:
             except Exception:
                 # The owning HTTP handler returns the normal validation error.
                 return
+        if any(len(item["rendered"]) >= 2 and item["rendered"][1] for item in group):
+            return
         limit = min(map(len, prompts)) - 1
         shared = 0
         while shared < limit and all(p[shared] == prompts[0][shared] for p in prompts[1:]):
@@ -1672,7 +1709,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 rendered = (plan or {}).get("rendered") or _render_chat(body)
                 msgs, images, tools, stop, effort, prompt = rendered
-                if images and MODEL_ARCH == "muse-glimmer":
+                if images and MODEL_ARCH in ("muse-glimmer", "nemochonk"):
                     if VISION is None:
                         raise ValueError("vision is disabled on this server")
                     ENGINE.set_phase("vision", {"images": len(images), "done": 0})
