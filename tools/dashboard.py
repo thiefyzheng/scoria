@@ -1098,6 +1098,8 @@ class H(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "not found"})
                 return chat_ui.proxy_v1(self, BE, "GET", v1_path, query)
             path = raw_path.rstrip("/")
+            if path == "/api/scoria/ui":
+                return self._json(200, {"service": "scoria-ui", "backend": BE, "host": A.host})
             if path in ("", "/index.html", "/chat"):
                 b = chat_ui.HTML.encode()
                 self.send_response(200)

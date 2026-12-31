@@ -45,6 +45,11 @@ of CPU work per token. On the repeat these fell to 50.8 and 5.61 ms.
 The process caused substantial memory pressure during loading. These
 measurements compare whole engines and do not isolate any one optimization.
 
+Three later Scoria runs with warm model files, a fresh expert cache and
+four 5060M layers measured 37.01–38.59 tok/s on pass one and 60.98–61.78
+on pass two. The first run after switching workloads measured 19.51 and
+63.21 tok/s. Competitor results above are historical.
+
 ## Reproduce
 
 From the Scoria root, set `model` to the first shard and use paths to local
@@ -122,3 +127,130 @@ hits, `146.7` / `31.2 MiB/step`). In `bench/nano_compare.py`, v2 measured
 **`38.57` / `61.44 tok/s`** (`5060M=4`, `82.5%` / `98.7%` hits). For the
 46-token C++20 coding prompt and research notes, see
 [NANO-PERFORMANCE-RESEARCH.md](notes/NANO-PERFORMANCE-RESEARCH.md).
+
+## Chat continuation and sampled decoding
+
+The server keeps the state for the tokens consumed in the previous request.
+The last emitted token is still part of the next prefill. When a client omits
+reasoning or edits an assistant response, Nano can also resume at the previous
+prompt boundary. The checkpoint copies convolution and recurrent state on
+the GPU. Attention keys and values before that boundary stay in place.
+A mismatching prompt prefix, cancellation or error forces a fresh prefill.
+The server retains one conversation in memory per engine process. Set
+`SCORIA_NANO_REUSE=0` before launch to disable both forms of reuse.
+
+Run the following from the repository root, with `model` set to the first
+UD-Q4_K_XL GGUF shard. The comparison checks generated IDs and the engine's
+reported reuse counts for continuations, edits and shorter prompts.
+
+```bash
+SCORIA_NANO_5060M=0 python3 bench/nano_reuse.py "$model"
+SCORIA_NANO_5060M=4 python3 bench/nano_reuse.py "$model"
+```
+
+For positive temperatures and top-k from 1 through 64, the engine copies
+64 sorted logit and token-ID pairs (512 bytes) from the GPU. Larger and
+unrestricted selections still use all 262,144 logits (1 MiB). Ties in the
+GPU selection favor lower token IDs. Greedy generation keeps the existing
+GPU argmax. The preview chat template accepts low, high and max effort.
+Requests for off or none use low and may still produce reasoning.
+
+Local single-run prefill times on the 7900 XTX with a 16 GiB expert cache
+and UD-Q4_K_XL weights, measured by `bench/nano_reuse.py`:
+
+| Request | XTX replay | XTX reuse | XTX + 4 RTX layers replay | XTX + 4 RTX layers reuse |
+| --- | ---: | ---: | ---: | ---: |
+| 56 tokens, 53 consumed previously | 1,023 ms | 81 ms | 934 ms | 73 ms |
+| 58 tokens, 56 restored from checkpoint | 905 ms | 42 ms | 920 ms | 40 ms |
+
+All 88 generated IDs matched replay for each configuration. This measures
+time to process the prompt. Decode speed still depends on expert locality
+and host file-cache residency.
+
+### Concurrent chat requests
+
+When a Nano request reaches the front of the queue, the HTTP server waits up
+to 5 ms to group up to eight requests. If all prompts have at least 16
+shared initial tokens, Nano saves recurrent state at their common boundary.
+At least one token remains for each request to compute its own logits.
+The worker checks the exact token sequence before every restore. Replies
+are decoded in arrival order with independent sampling settings and streams.
+This shares prefill work only. It does not interleave decoding.
+
+Run `python3 bench/nano_batch.py "$model"` with the server dependencies
+installed. The benchmark starts a private API and compares four sequential
+requests with four concurrent requests. It checks generated answers and
+reports the sum of prefill times, excluding queueing and decode.
+
+## Long context and speculation
+
+Nano uses its learned four-head indexer past 2,048 tokens. For each of
+eight attention layers, the engine normalizes and stores 128-dimensional
+index keys alongside the 256-dimensional K and V vectors. The GPU ranks all
+past positions and the current position by a weighted sum of rectified dot
+products. It chooses the top 2,048, breaking ties by lower position, and
+computes attention on those positions in chronological order.
+
+The server accepts `--ctx 262144` (256K) or `--ctx 524288` (512K).
+The limit includes output tokens. FP32 KV and index keys reserve 5 or
+10 GiB respectively before the expert cache is sized. On a 24 GiB XTX the
+test runs left about 12.7 and 7.7 GiB for experts. Larger contexts can reduce
+expert hit rates. Prefill processes up to two tokens per step and can still take hours.
+Use the smallest capacity that fits the conversation.
+
+Both sizes were allocated with the UD-Q4_K_XL weights. A 2,052-token
+prompt exercised the sparse transition. The full-length synthetic GPU tests
+check selection against CPU sorting and gather the final 2,048 positions at
+both capacities. End-to-end prompt quality at 256K and 512K is unverified.
+
+Enable **Prompt lookup** in the Nano model dialog or add `--nano-lookup`
+to `scoria serve`. The engine looks for a repeated suffix of 8 to 64 tokens
+in the last 8,192 positions and proposes one continuation token. It computes
+the target distribution and a bonus distribution in one output projection.
+The second row writes to separate recurrent buffers. Acceptance swaps
+those buffers into the live state. Rejection discards the bonus and pauses
+lookup proposals for eight tokens. Attention rows beyond the restored
+position are overwritten on the next step. Greedy and top-k 1–64 sampling
+are supported. Other sampling settings use standard decoding. This mode
+does not load a separate neural draft model. It is most useful on repetitive
+inputs and can slow down generation when predictions miss.
+
+Run `build/test_nano` for kernel checks and
+`python3 bench/nano_lookup.py "$model"` for the seeded token comparison.
+
+### Paired prefill and verification
+
+The server projects two recurrent inputs together and advances the state in
+order. It splits pairs at checkpoint boundaries and handles the final token
+separately. Set `SCORIA_NANO_PAIR_PREFILL=0` for serial prefill. Per-step
+cache tracing also selects serial prefill. On the XTX alone, warm median
+prefill for 128, 129 and 128 tokens fell from 1829 ms to 1543 ms. All 64
+output IDs matched across four requests in `bench/nano_prefill.py`.
+
+With 64 outputs each on ten deliberately repetitive prompts, lookup reduced
+total decode time from 10.98 s to 8.33 s. All 640 generated IDs matched.
+This workload favors lookup and excludes prefill.
+
+### Experimental Nano DFlash2
+
+Use a local [TensorFold adapter](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+directory containing config.json and model.safetensors. Check the adapter
+license before use. The weights are separate from Scoria.
+
+```bash
+scoria serve "$model" --ctx 4096 --dflash /path/to/Nano-DFlash2
+python3 bench/nano_lookup.py "$model" --tokens 16 --dflash /path/to/Nano-DFlash2
+```
+
+This opt-in path uses the output head's stream weights for all five target
+readouts. It runs the 16-slot draft block and verifies just the first
+candidate. The draft has its own KV storage and reduces space for experts.
+Do not enable prompt lookup simultaneously. The test above matched all
+160 IDs including greedy and seeded sampling on repetitive prompts. The
+readout interpretation still needs validation against a reference implementation.
+
+On the six-token France prompt above, XTX only with a 4096-token context,
+the neural drafter accepted 18 of 28 proposals per run. All 48 output IDs
+matched. First and repeat decode times increased from 1398/831 ms to
+1758/1020 ms. Keep neural drafting off for speed until verification can
+amortize the draft across more than one candidate.

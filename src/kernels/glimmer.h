@@ -1739,7 +1739,8 @@ static __global__ void __launch_bounds__(128) dflash2_inject_kv(
     const int half = hd >> 1;
     const int pair = (d < half) ? d : (d - half);
     const float partner = sm_x[(d < half) ? (d + half) : (d - half)];
-    const float freq = powf(rope_theta, -2.f * (float)pair / (float)hd);
+    // Nano uses theta=0 for its unrotated full-attention layer.
+    const float freq = rope_theta == 0.f ? 0.f : powf(rope_theta, -2.f * (float)pair / (float)hd);
     float s, c;
     sincosf((float)pos * freq, &s, &c);
     const float xr = (d < half) ? (xn * c - partner * s) : (partner * s + xn * c);
@@ -1794,7 +1795,8 @@ static __global__ void __launch_bounds__(128) dflash2_qkv_rope(
     const int half = hd >> 1;
     const int pair = (d < half) ? d : (d - half);
     const float partner = sm_x[(d < half) ? (d + half) : (d - half)];
-    const float freq = powf(rope_theta, -2.f * (float)pair / (float)hd);
+    // Nano uses theta=0 for its unrotated full-attention layer.
+    const float freq = rope_theta == 0.f ? 0.f : powf(rope_theta, -2.f * (float)pair / (float)hd);
     float s, c;
     sincosf((float)pos * freq, &s, &c);
     const float xr = (d < half) ? (xn * c - partner * s) : (partner * s + xn * c);

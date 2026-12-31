@@ -7,6 +7,8 @@
 //   - Fast Arrow Lake-P AVX2 vpshufb Tier-3 CPU miss execution (14T = 6P + 8E by default)
 //   - Optional RTX 5060M 4-layer static MXFP4 vault (SCORIA_NANO_5060M=0..4, default 4 when SCORIA_CUDA=1)
 #include "nano.h"
+#include "nlohmann/json.hpp"
+#include "glimmer_model.h"  // shared GPU top-64 reduction
 #include "kernels/nano.h"
 #include "nano_cpu.h"
 #include "nano_5060m.h"
@@ -58,7 +60,7 @@ constexpr int kHidden = 768;
 constexpr int kInter = 4096;
 constexpr int kExperts = 512;
 constexpr int kTopK = 10;
-constexpr int kMaxCtx = 2048;
+constexpr int kMaxCtx = 524288;
 constexpr size_t kMiB = 1024ull * 1024ull;
 
 constexpr size_t kExpRawBytes = 4096ull * 768ull / 32ull * 17ull;        // 1,671,168 B
@@ -128,7 +130,7 @@ __device__ __forceinline__ float hip_dot_mxfp4_block_fdot2(uint4 c, uint8_t eb, 
 }
 
 // Coalesced int4 SoA Q8_0 GEMV: packed h2_t LDS + ld_nt_u4 + __builtin_amdgcn_fdot2.
-template <int LDS_HALVES, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT>
+template <int LDS_HALVES, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT, bool PAIR=false>
 __global__ void __launch_bounds__(256) k_q8_gemv(
     const int4* __restrict__ codes,
     const _Float16* __restrict__ scales,
@@ -136,9 +138,9 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
     int N, int K,
     const float* __restrict__ res,
     float* __restrict__ y,
-    float* __restrict__ y_copy) {
+    float* __restrict__ y_copy, int stride = 0) {
     __shared__ __align__(16) h2_t xs2[LDS_HALVES];
-    const int n_pairs = K >> 1;
+    const int n_pairs = PAIR ? K : K >> 1;
     const float2* xf2 = reinterpret_cast<const float2*>(x);
     for (int i = threadIdx.x; i < n_pairs; i += 256) {
         const float2 p = xf2[i];
@@ -157,12 +159,12 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
     const _Float16* sr = scales + (size_t)row * n_blk;
     const h2_t off = {(_Float16)1152.0f, (_Float16)1152.0f};
 
-    float sum = 0.0f;
+    float sum = 0.0f, sum2 = 0.0f;
     for (int h = lane; h < n_half; h += 32) {
         const uint4 v = ld_nt_u4(cr + h);
         const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
         const h2_t* xp2 = xs2 + (h << 3);
-        float acc = 0.0f;
+        float acc = 0.0f, acc2 = 0.0f;
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
             const uint32_t ux = ws[w] ^ 0x80808080u;
@@ -173,14 +175,22 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
             __builtin_memcpy(&q1, &b1, 4);
             acc = __builtin_amdgcn_fdot2(q0 - off, xp2[2 * w], acc, false);
             acc = __builtin_amdgcn_fdot2(q1 - off, xp2[2 * w + 1], acc, false);
+            if constexpr (PAIR) {
+                const h2_t* other = xp2 + K/2;
+                acc2 = __builtin_amdgcn_fdot2(q0 - off, other[2*w], acc2, false);
+                acc2 = __builtin_amdgcn_fdot2(q1 - off, other[2*w+1], acc2, false);
+            }
         }
+        if constexpr (PAIR) sum2 = fmaf(acc2, (float)sr[h >> 1], sum2);
         sum = fmaf(acc, (float)sr[h >> 1], sum);
     }
     sum = warp_sum(sum);
+    if constexpr (PAIR) sum2 = warp_sum(sum2);
     if (lane == 0) {
         if constexpr (APPLY_ACT) sum = d_act(sum);
         if constexpr (ADD_RES) sum += res[row];
         y[row] = sum;
+        if constexpr (PAIR) y[(stride ? stride : N)+row] = sum2;
         if constexpr (COPY_OUT) y_copy[row] = sum;
     }
 }
@@ -549,6 +559,8 @@ struct LayerWeights {
     F32Vec ssm_conv1d, ssm_dt, ssm_a, ssm_norm;
 
     Q8Mat attn_q, attn_k, attn_v, attn_gate, ssm_alpha, ssm_beta, attn_output;
+    Q8Mat index_k, index_q;
+    F32Vec index_proj, index_kw, index_kb, index_qw, index_qb;
     Q8Mat ffn_up, ffn_down;
     Q8Mat ffn_latent_down, ffn_latent_up, ffn_up_shexp, ffn_down_shexp;
 
@@ -908,7 +920,11 @@ static size_t parse_nonneg_env(const char* name, const char* value) {
     return out;
 }
 
+#include "nano_draft.inc"
+
 struct NanoEngine {
+    std::unique_ptr<NanoDraft> draft;
+    Vec draft_input;
     std::unique_ptr<GgufState> model;
     hipStream_t st = nullptr;
     hipEvent_t ev_latent = nullptr;
@@ -923,7 +939,7 @@ struct NanoEngine {
     DevBuf d_q_attn, d_y_attn;
     DevBuf d_ffn_h, d_rlogits, d_latent, d_routed, d_routed_parts, d_shared, d_moe_h, d_logits;
     DevBuf d_conv, d_state, d_kv_k, d_kv_v;
-    DevBuf d_arg_i, d_arg_v, d_arg_out;
+    DevBuf d_arg_i, d_arg_v, d_arg_out, d_pair;
     DevBuf d_ids_fb, d_wts_fb, d_lat_fb, d_slot_fb, d_hwts_fb, d_cpu_fb;
 
     // Dual-registered zero-copy staging buffer
@@ -955,9 +971,12 @@ struct NanoEngine {
     std::vector<float> cpu_scratch;
     std::vector<float> emb_tmp;
     int pos = 0;
+    int capacity;
+    DevBuf index_cache, index_tmp, index_keys, index_work, index_ids;
 
     // Stats & telemetry
     bool print_stats = false;
+    DevBuf proposal_conv, proposal_state;
     bool trace_cache = false;
     double load_s = 0.0;
     uint64_t stat_hits = 0, stat_misses = 0, stat_5060m_calls = 0, stat_promos = 0;
@@ -1018,7 +1037,7 @@ struct NanoEngine {
         }
     }
 
-    explicit NanoEngine(std::unique_ptr<GgufState> m) : model(std::move(m)) {
+    explicit NanoEngine(std::unique_ptr<GgufState> m, int ctx, const string& adapter = {}) : model(std::move(m)), capacity(ctx) {
         auto t0 = clk::now();
         (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
         HIPCK(hipSetDevice(0));
@@ -1044,7 +1063,7 @@ struct NanoEngine {
         fp16_5060m = std::getenv("SCORIA_NANO_FP16_5060M") && std::atoi(std::getenv("SCORIA_NANO_FP16_5060M")) != 0;
         cpu_threads = nano_cpu_default_threads();
         cpu_scratch.resize((size_t)kTopK * kInter);
-        emb_tmp.resize(kEmb);
+        emb_tmp.resize(2*kEmb);
 
         std::fill(cu_slot_of_layer, cu_slot_of_layer + kLayers, -1);
 
@@ -1137,6 +1156,16 @@ struct NanoEngine {
                 lw.attn_output = upload_q8(pfx, "attn_output", kEmb, 1536, tmp_c, tmp_s);
             } else {
                 lw.attn_idx = attn_n++;
+                if (capacity > 2048) {
+                    const string idx = pfx + "indexer.";
+                    lw.index_k = upload_q8(idx,"attn_k",128,kEmb,tmp_c,tmp_s);
+                    lw.index_q = upload_q8(idx,"attn_q_b",512,kEmb,tmp_c,tmp_s);
+                    lw.index_proj = upload_f32(idx,"proj",4*kEmb);
+                    lw.index_kw = upload_f32(idx,"k_norm",128);
+                    lw.index_kb = upload_f32(idx,"k_norm.bias",128);
+                    lw.index_qw = upload_f32(idx,"q_norm",kEmb);
+                    lw.index_qb = upload_f32(idx,"q_norm.bias",kEmb);
+                }
                 lw.attn_q = upload_q8(pfx, "attn_q", 4096, kEmb, tmp_c, tmp_s);
                 lw.attn_k = upload_q8(pfx, "attn_k", 256, kEmb, tmp_c, tmp_s);
                 lw.attn_v = upload_q8(pfx, "attn_v", 256, kEmb, tmp_c, tmp_s);
@@ -1168,31 +1197,39 @@ struct NanoEngine {
         }
 
         // Scratch & state buffers
-        d_streams  = DevBuf(kStreams * sizeof(float));
+        d_streams  = DevBuf(2*kStreams * sizeof(float));
         d_x        = DevBuf(kEmb * sizeof(float));
         d_shortcut = DevBuf(kEmb * sizeof(float));
         d_y        = DevBuf(kEmb * sizeof(float));
-        d_qkv      = DevBuf(16896 * sizeof(float));
-        d_gate     = DevBuf(1536 * sizeof(float));
-        d_alpha    = DevBuf(24 * sizeof(float));
-        d_beta     = DevBuf(72 * sizeof(float));
+        d_qkv      = DevBuf(2*16896 * sizeof(float));
+        d_gate     = DevBuf(2*1536 * sizeof(float));
+        d_alpha    = DevBuf(2*24 * sizeof(float));
+        d_beta     = DevBuf(2*72 * sizeof(float));
         d_q_attn   = DevBuf(4096 * sizeof(float));
         d_y_attn   = DevBuf(4096 * sizeof(float));
-        d_ffn_h    = DevBuf(12288 * sizeof(float));
+        d_ffn_h    = DevBuf(16384 * sizeof(float));
         d_rlogits  = DevBuf(kExperts * sizeof(float));
         d_latent   = DevBuf(kHidden * sizeof(float));
         d_routed   = DevBuf(kHidden * sizeof(float));
         d_routed_parts = DevBuf((size_t)kTopK * kHidden * sizeof(float));
         d_shared   = DevBuf(kEmb * sizeof(float));
         d_moe_h    = DevBuf((size_t)kTopK * kInter * sizeof(float));
-        d_logits   = DevBuf((size_t)kVocab * sizeof(float));
+        d_logits   = DevBuf(2ull*kVocab*sizeof(float));
+        d_pair = DevBuf(2*kEmb*sizeof(float));
         d_conv     = DevBuf((size_t)gdn_n * 3 * 16896 * sizeof(float));
         d_state    = DevBuf((size_t)gdn_n * 24 * 64 * 128 * sizeof(float));
-        d_kv_k     = DevBuf((size_t)attn_n * kMaxCtx * 256 * sizeof(float));
-        d_kv_v     = DevBuf((size_t)attn_n * kMaxCtx * 256 * sizeof(float));
+        d_kv_k     = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
+        d_kv_v     = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
+        if (capacity > 2048) {
+            index_cache = DevBuf((size_t)attn_n * capacity * 128 * sizeof(float));
+            index_tmp = DevBuf((kEmb+512+4)*sizeof(float));
+            index_keys = DevBuf(capacity*sizeof(unsigned));
+            index_work = DevBuf((128*256+2)*sizeof(unsigned));
+            index_ids = DevBuf(2048*sizeof(int));
+        }
         d_arg_i    = DevBuf(256 * sizeof(int));
         d_arg_v    = DevBuf(256 * sizeof(float));
-        d_arg_out  = DevBuf(sizeof(int));
+        d_arg_out  = DevBuf(2*sizeof(int));
         d_ids_fb   = DevBuf(kTopK * sizeof(int));
         d_wts_fb   = DevBuf(kTopK * sizeof(float));
         d_lat_fb   = DevBuf(kHidden * sizeof(float));
@@ -1201,6 +1238,13 @@ struct NanoEngine {
         d_cpu_fb   = DevBuf(kHidden * sizeof(float));
 
         // Global shared Tier-1 XTX SoA expert cache (dense weights are already uploaded)
+        if (!adapter.empty()) {
+            draft = std::make_unique<NanoDraft>(adapter,ctx,st);
+            draft_input.resize(16*kEmb);
+            gguf_dequant_row(emb_host + 3264*999, 8, kEmb, draft_input.data()+kEmb);
+            for (int i=2; i<16; ++i)
+                std::copy_n(draft_input.data()+kEmb,kEmb,draft_input.data()+i*kEmb);
+        }
         cache.init(requested_mib);
         reset_state();
         load_s = std::chrono::duration<double>(clk::now() - t0).count();
@@ -1272,43 +1316,89 @@ struct NanoEngine {
                 (unsigned long long)stat_5060m_calls, (unsigned long long)stat_promos);
     }
 
-    void run_attn_or_gdn(const LayerWeights& lw) {
+    void project_gdn(const LayerWeights& lw, const float* input, bool pair) {
+        auto project = [&](const Q8Mat& m, DevBuf& dest, int offset=0, int stride=0) {
+            float* out = (float*)dest.p + offset;
+            if (pair) {
+                k_q8_gemv<3072,false,false,false,true><<<(m.N+7)/8,256,0,st>>>(
+                    (int4*)m.codes.p, (_Float16*)m.scales.p, input, m.N, kEmb,
+                    nullptr, out, nullptr, stride);
+            } else launch_q8(m, input, out);
+        };
+        project(lw.attn_q, d_qkv, 0, 16896);
+        project(lw.attn_k, d_qkv, 3072, 16896);
+        project(lw.attn_v, d_qkv, 12288, 16896);
+        project(lw.attn_gate, d_gate);
+        project(lw.ssm_alpha, d_alpha);
+        project(lw.ssm_beta, d_beta);
+    }
+
+    void run_attn_or_gdn(const LayerWeights& lw, int row, int rows, bool proposal) {
+        if (!lw.is_gdn || row == 0) {
+            for (int r = 0; r < (lw.is_gdn ? rows : 1); ++r)
+                k_hc_read_norm<<<1,256,0,st>>>(
+                    (float*)d_streams.p + (row+r)*kStreams, (float*)lw.hc_attn_read.data.p,
+                    (float*)lw.attn_norm.data.p, lw.is_gdn ? (float*)d_pair.p+r*kEmb : (float*)d_x.p);
+        }
         if (lw.is_gdn) {
-            launch_q8(lw.attn_q, (float*)d_x.p, (float*)d_qkv.p);
-            launch_q8(lw.attn_k, (float*)d_x.p, (float*)d_qkv.p + 3072);
-            launch_q8(lw.attn_v, (float*)d_x.p, (float*)d_qkv.p + 12288);
+            if (!row) project_gdn(lw, (float*)d_pair.p, rows==2);
+            float* qkv = (float*)d_qkv.p + row*16896;
+            float* gate = (float*)d_gate.p + row*1536;
             float* conv_l = (float*)d_conv.p + (size_t)lw.gdn_idx * 3 * 16896;
             float* state_l = (float*)d_state.p + (size_t)lw.gdn_idx * 24 * 64 * 128;
-            launch_q8(lw.attn_gate, (float*)d_x.p, (float*)d_gate.p);
-            launch_q8(lw.ssm_alpha, (float*)d_x.p, (float*)d_alpha.p);
-            launch_q8(lw.ssm_beta, (float*)d_x.p, (float*)d_beta.p);
             // Reuse Codex's verified HIP mixer kernels (src/kernels/nano.h).
             nano::conv<<<16896 / 128, 128, 0, st>>>(
-                (float*)d_qkv.p, conv_l, (const float*)lw.ssm_conv1d.data.p);
+                qkv, conv_l, (const float*)lw.ssm_conv1d.data.p,
+                proposal ? (float*)proposal_conv.p + (size_t)lw.gdn_idx*3*16896 : nullptr);
             nano::delta<<<384, 128, 0, st>>>(
-                (const float*)d_qkv.p, state_l, (float*)d_gate.p,
-                (const float*)d_alpha.p, (const float*)d_beta.p,
-                (const float*)lw.ssm_dt.data.p, (const float*)lw.ssm_a.data.p);
+                qkv, state_l, gate,
+                (const float*)d_alpha.p+row*24, (const float*)d_beta.p+row*72,
+                (const float*)lw.ssm_dt.data.p, (const float*)lw.ssm_a.data.p,
+                proposal ? (float*)proposal_state.p + (size_t)lw.gdn_idx*24*64*128 : nullptr);
             nano::gate_norm<<<24, 32, 0, st>>>(
-                (float*)d_gate.p, (const float*)lw.ssm_norm.data.p);
-            launch_q8(lw.attn_output, (float*)d_gate.p, (float*)d_y.p);
+                gate, (const float*)lw.ssm_norm.data.p);
+            launch_q8(lw.attn_output, gate, (float*)d_y.p);
         } else {
-            float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * kMaxCtx * 256;
-            float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * kMaxCtx * 256;
+            float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * capacity * 256;
+            float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * capacity * 256;
             launch_q8(lw.attn_q, (float*)d_x.p, (float*)d_q_attn.p);
             launch_q8(lw.attn_k, (float*)d_x.p, kc + (size_t)pos * 256);
             launch_q8(lw.attn_v, (float*)d_x.p, vc + (size_t)pos * 256);
+            int* selected = nullptr;
+            if (capacity > 2048) {
+                float* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
+                float* tmp = (float*)index_tmp.p;
+                launch_q8(lw.index_k, (float*)d_x.p, tmp);
+                nano::index_norm<128><<<1,256,0,st>>>(tmp, (float*)lw.index_kw.data.p,
+                    (float*)lw.index_kb.data.p, keys + (size_t)pos*128);
+                if (pos >= 2048) {
+                    float* q = tmp+kEmb;
+                    float* weights = q+512;
+                    nano::index_norm<kEmb><<<1,256,0,st>>>((float*)d_x.p, (float*)lw.index_qw.data.p,
+                        (float*)lw.index_qb.data.p, tmp);
+                    launch_q8(lw.index_q, tmp, q);
+                    k_f32_gemv<<<1,256,0,st>>>((float4*)lw.index_proj.data.p,(float*)d_x.p,4,kEmb,weights);
+                    auto* scores = (unsigned*)index_keys.p;
+                    selected = (int*)index_ids.p;
+                    nano::index_score<<<(pos+8)/8,256,0,st>>>(q,keys,weights,pos+1,scores);
+                    nano::select_positions(scores,pos+1,(unsigned*)index_work.p,selected,st);
+                }
+            }
             nano::attention<<<16, 256, 0, st>>>(
-                (const float*)d_q_attn.p, kc, vc, pos + 1, (float*)d_y_attn.p);
+                (const float*)d_q_attn.p, kc, vc, std::min(pos + 1, 2048), (float*)d_y_attn.p, selected);
             launch_q8(lw.attn_output, (float*)d_y_attn.p, (float*)d_y.p);
         }
     }
 
-    int step_no_head(int id) {
-        if (pos >= kMaxCtx) throw std::runtime_error("context limit 2048 exceeded");
-        gguf_dequant_row(emb_host + (size_t)3264 * id, 8, kEmb, emb_tmp.data());
-        HIPCK(hipMemcpyAsync(d_x.p, emb_tmp.data(), kEmb * sizeof(float), hipMemcpyHostToDevice, st));
-        k_broadcast_emb<<<(kStreams + 255) / 256, 256, 0, st>>>((const float*)d_x.p, (float*)d_streams.p);
+    int step_no_head(int id, int second = -1, bool verifying = false) {
+        const int rows = second < 0 ? 1 : 2;
+        const int base_pos = pos;
+        if (pos+rows > capacity) throw std::runtime_error("Nano context capacity exceeded");
+        for (int r=0; r<rows; ++r) {
+            gguf_dequant_row(emb_host + (size_t)3264 * (r ? second : id), 8, kEmb, emb_tmp.data()+r*kEmb);
+            HIPCK(hipMemcpyAsync(d_x.p, emb_tmp.data()+r*kEmb, kEmb * sizeof(float), hipMemcpyHostToDevice, st));
+            k_broadcast_emb<<<(kStreams+255)/256,256,0,st>>>((float*)d_x.p,(float*)d_streams.p+r*kStreams);
+        }
 
         char* hdb = (char*)hip_dev_stage;
         float* hd_lat32 = hip_mapped ? (float*)(hdb + kNanoOffLatF32) : nullptr;
@@ -1323,221 +1413,271 @@ struct NanoEngine {
 
         for (int i = 0; i < kLayers; ++i) {
             const auto& lw = L[i];
-            if (!lw.is_moe) {
-                k_hc_read_norm<<<1, 256, 0, st>>>(
-                    (const float*)d_streams.p, (const float*)lw.hc_attn_read.data.p,
-                    (const float*)lw.attn_norm.data.p, (float*)d_x.p);
-                run_attn_or_gdn(lw);
-                k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
-                    (float*)d_streams.p, (const float*)lw.hc_attn_write.data.p,
-                    (const float*)lw.hc_attn_mix.data.p, (const float*)d_y.p);
-                if (lw.has_ffn) {
-                    k_hc_read_norm<<<1, 256, 0, st>>>(
-                        (const float*)d_streams.p, (const float*)lw.hc_ffn_read.data.p,
-                        (const float*)lw.ffn_norm.data.p, (float*)d_x.p);
-                    launch_q8<true>(lw.ffn_up, (const float*)d_x.p, (float*)d_ffn_h.p);
-                    launch_q8(lw.ffn_down, (const float*)d_ffn_h.p, (float*)d_y.p);
+            for (int row=0; row<rows; ++row) {
+                pos = base_pos + row;
+                float* streams = (float*)d_streams.p + row*kStreams;
+                if (!lw.is_moe) {
+                    run_attn_or_gdn(lw, row, rows, verifying && row == 1);
                     k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
-                        (float*)d_streams.p, (const float*)lw.hc_ffn_write.data.p,
-                        (const float*)lw.hc_ffn_mix.data.p, (const float*)d_y.p);
+                        streams, (const float*)lw.hc_attn_write.data.p,
+                        (const float*)lw.hc_attn_mix.data.p, (const float*)d_y.p);
+                    if (lw.has_ffn) {
+                        k_hc_read_norm<<<1, 256, 0, st>>>(
+                            streams, (const float*)lw.hc_ffn_read.data.p,
+                            (const float*)lw.ffn_norm.data.p, (float*)d_x.p);
+                        launch_q8<true>(lw.ffn_up, (const float*)d_x.p, (float*)d_ffn_h.p);
+                        launch_q8(lw.ffn_down, (const float*)d_ffn_h.p, (float*)d_y.p);
+                        k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
+                            streams, (const float*)lw.hc_ffn_write.data.p,
+                            (const float*)lw.hc_ffn_mix.data.p, (const float*)d_y.p);
+                    }
+                    if (draft) draft->capture(i,row,streams,(const float*)hc_head_read.data.p);
+                    continue;
                 }
-                continue;
-            }
 
-            // ---- Shortcut-MoE Overlapped Layer ----
-            const int cu_slot = cu_slot_of_layer[i];
-            // 1. Read pre-attention shortcut & dispatch router + latent_down BEFORE attn/GDN!
-            k_hc_read_norm<<<1, 256, 0, st>>>(
-                (const float*)d_streams.p, (const float*)lw.hc_moe_read.data.p,
-                (const float*)lw.ffn_pre_exp_norm.data.p, (float*)d_shortcut.p);
-            k_f32_gemv<<<kExperts / 8, 256, 0, st>>>(
-                (const float4*)lw.ffn_gate_inp.data.p, (const float*)d_shortcut.p,
-                kExperts, kEmb, (float*)d_rlogits.p);
-            k_router_topk<<<1, 512, 0, st>>>(
-                (const float*)d_rlogits.p, (const float*)lw.exp_probs_b.data.p, hd_ids, hd_wts);
-            if (!hip_mapped) {
-                HIPCK(hipMemcpyAsync(h_ids, d_ids_fb.p, kTopK * sizeof(int), hipMemcpyDeviceToHost, st));
-                HIPCK(hipMemcpyAsync(h_wts, d_wts_fb.p, kTopK * sizeof(float), hipMemcpyDeviceToHost, st));
-            }
-            if (hip_mapped) {
-                launch_q8<false, false, true>(lw.ffn_latent_down, (const float*)d_shortcut.p,
-                                              (float*)d_latent.p, nullptr, hd_lat32);
-                if (cu_slot >= 0 && fp16_5060m)
-                    k_f32_to_f16<<<3, 256, 0, st>>>((const float*)d_latent.p, hd_lat16, kHidden);
-            } else {
-                launch_q8(lw.ffn_latent_down, (const float*)d_shortcut.p, (float*)d_latent.p);
-                HIPCK(hipMemcpyAsync(h_lat_f32, d_latent.p, kHidden * sizeof(float), hipMemcpyDeviceToHost, st));
-            }
-            HIPCK(hipEventRecord(ev_latent, st));
-
-            // 2. Immediately enqueue attn/GDN + shared expert on XTX to overlap with host/5060M dispatch!
-            k_hc_read_norm<<<1, 256, 0, st>>>(
-                (const float*)d_streams.p, (const float*)lw.hc_attn_read.data.p,
-                (const float*)lw.attn_norm.data.p, (float*)d_x.p);
-            run_attn_or_gdn(lw);
-            k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
-                (float*)d_streams.p, (const float*)lw.hc_attn_write.data.p,
-                (const float*)lw.hc_attn_mix.data.p, (const float*)d_y.p);
-            k_hc_read_norm<<<1, 256, 0, st>>>(
-                (const float*)d_streams.p, (const float*)lw.hc_ffn_read.data.p,
-                (const float*)lw.ffn_norm.data.p, (float*)d_x.p);
-            launch_q8<true>(lw.ffn_up_shexp, (const float*)d_x.p, (float*)d_moe_h.p);
-            launch_q8(lw.ffn_down_shexp, (const float*)d_moe_h.p, (float*)d_shared.p);
-
-            // 3. Wait for router + latent event (fires while XTX runs attn/GDN + shared expert!)
-            HIPCK(hipEventSynchronize(ev_latent));
-
-            // 4. Execute routed experts
-            bool fused_norm_done = false;
-#ifdef SCORIA_CUDA
-            if (cu_slot >= 0 && cu) {
-                cu->launch_layer(cu_slot, fp16_5060m);
-                cu->sync();
-                ++stat_5060m_calls;
-                step_hits[i] += kTopK;
+                // ---- Shortcut-MoE Overlapped Layer ----
+                const int cu_slot = cu_slot_of_layer[i];
+                // 1. Read pre-attention shortcut & dispatch router + latent_down BEFORE attn/GDN!
+                k_hc_read_norm<<<1, 256, 0, st>>>(
+                    streams, (const float*)lw.hc_moe_read.data.p,
+                    (const float*)lw.ffn_pre_exp_norm.data.p, (float*)d_shortcut.p);
+                k_f32_gemv<<<kExperts / 8, 256, 0, st>>>(
+                    (const float4*)lw.ffn_gate_inp.data.p, (const float*)d_shortcut.p,
+                    kExperts, kEmb, (float*)d_rlogits.p);
+                k_router_topk<<<1, 512, 0, st>>>(
+                    (const float*)d_rlogits.p, (const float*)lw.exp_probs_b.data.p, hd_ids, hd_wts);
+                if (!hip_mapped) {
+                    HIPCK(hipMemcpyAsync(h_ids, d_ids_fb.p, kTopK * sizeof(int), hipMemcpyDeviceToHost, st));
+                    HIPCK(hipMemcpyAsync(h_wts, d_wts_fb.p, kTopK * sizeof(float), hipMemcpyDeviceToHost, st));
+                }
                 if (hip_mapped) {
-                    if (fp16_5060m)
-                        k_f16_to_f32<<<3, 256, 0, st>>>(hd_out16, (float*)d_routed.p, kHidden);
-                    else
-                        k_copy_f32<<<3, 256, 0, st>>>(hd_out32, (float*)d_routed.p, kHidden);
+                    launch_q8<false, false, true>(lw.ffn_latent_down, (const float*)d_shortcut.p,
+                                                  (float*)d_latent.p, nullptr, hd_lat32);
+                    if (cu_slot >= 0 && fp16_5060m)
+                        k_f32_to_f16<<<3, 256, 0, st>>>((const float*)d_latent.p, hd_lat16, kHidden);
                 } else {
-                    HIPCK(hipMemcpyAsync(d_routed.p, h_out_f32, kHidden * sizeof(float), hipMemcpyHostToDevice, st));
+                    launch_q8(lw.ffn_latent_down, (const float*)d_shortcut.p, (float*)d_latent.p);
+                    HIPCK(hipMemcpyAsync(h_lat_f32, d_latent.p, kHidden * sizeof(float), hipMemcpyDeviceToHost, st));
                 }
-            } else
-#endif
-            {
-                cache.poll_completed();
-                int n_hits = 0, n_miss = 0;
-                int miss_ids[kTopK];
-                float miss_wts[kTopK];
-                int protected_slots[kTopK + 4];
-                int n_prot = 0;
-                for (int j = 0; j < kTopK; ++j) {
-                    int e = h_ids[j];
-                    float w = h_wts[j];
-                    int s = cache.lookup_and_touch(i, e);
-                    if (s >= 0) {
-                        h_slot_ids[n_hits] = s;
-                        h_hit_wts[n_hits] = w;
-                        protected_slots[n_prot++] = s;
-                        ++n_hits;
+                HIPCK(hipEventRecord(ev_latent, st));
+
+                // 2. Immediately enqueue attn/GDN + shared expert on XTX to overlap with host/5060M dispatch!
+                run_attn_or_gdn(lw, row, rows, verifying && row == 1);
+                k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
+                    streams, (const float*)lw.hc_attn_write.data.p,
+                    (const float*)lw.hc_attn_mix.data.p, (const float*)d_y.p);
+                k_hc_read_norm<<<1, 256, 0, st>>>(
+                    streams, (const float*)lw.hc_ffn_read.data.p,
+                    (const float*)lw.ffn_norm.data.p, (float*)d_x.p);
+                launch_q8<true>(lw.ffn_up_shexp, (const float*)d_x.p, (float*)d_moe_h.p);
+                launch_q8(lw.ffn_down_shexp, (const float*)d_moe_h.p, (float*)d_shared.p);
+
+                // 3. Wait for router + latent event (fires while XTX runs attn/GDN + shared expert!)
+                HIPCK(hipEventSynchronize(ev_latent));
+
+                // 4. Execute routed experts
+                bool fused_norm_done = false;
+    #ifdef SCORIA_CUDA
+                if (cu_slot >= 0 && cu) {
+                    cu->launch_layer(cu_slot, fp16_5060m);
+                    cu->sync();
+                    ++stat_5060m_calls;
+                    step_hits[i] += kTopK;
+                    if (hip_mapped) {
+                        if (fp16_5060m)
+                            k_f16_to_f32<<<3, 256, 0, st>>>(hd_out16, (float*)d_routed.p, kHidden);
+                        else
+                            k_copy_f32<<<3, 256, 0, st>>>(hd_out32, (float*)d_routed.p, kHidden);
                     } else {
-                        cache.record_miss(i, e);
-                        miss_ids[n_miss] = e;
-                        miss_wts[n_miss] = w;
-                        ++n_miss;
+                        HIPCK(hipMemcpyAsync(d_routed.p, h_out_f32, kHidden * sizeof(float), hipMemcpyHostToDevice, st));
                     }
-                }
-                stat_hits += (uint64_t)n_hits;
-                stat_misses += (uint64_t)n_miss;
-                step_hits[i] += (unsigned)n_hits;
-                step_misses[i] += (unsigned)n_miss;
-
-                if (n_hits > 0) {
-                    if (!hip_mapped) {
-                        HIPCK(hipMemcpyAsync(d_slot_fb.p, h_slot_ids, (size_t)n_hits * sizeof(int), hipMemcpyHostToDevice, st));
-                        HIPCK(hipMemcpyAsync(d_hwts_fb.p, h_hit_wts, (size_t)n_hits * sizeof(float), hipMemcpyHostToDevice, st));
+                } else
+    #endif
+                {
+                    cache.poll_completed();
+                    int n_hits = 0, n_miss = 0;
+                    int miss_ids[kTopK];
+                    float miss_wts[kTopK];
+                    int protected_slots[kTopK + 4];
+                    int n_prot = 0;
+                    for (int j = 0; j < kTopK; ++j) {
+                        int e = h_ids[j];
+                        float w = h_wts[j];
+                        int s = cache.lookup_and_touch(i, e);
+                        if (s >= 0) {
+                            h_slot_ids[n_hits] = s;
+                            h_hit_wts[n_hits] = w;
+                            protected_slots[n_prot++] = s;
+                            ++n_hits;
+                        } else {
+                            cache.record_miss(i, e);
+                            miss_ids[n_miss] = e;
+                            miss_wts[n_miss] = w;
+                            ++n_miss;
+                        }
                     }
-                    k_moe_up_cached<<<dim3(kInter / 32, n_hits), 256, 0, st>>>(
-                        (const uint4*)cache.up_codes.p, cache.up_scales.p,
-                        (const float*)d_latent.p, hd_slot_ids, (float*)d_moe_h.p);
-                    k_moe_down_cached<<<dim3(kHidden / 16, n_hits), 256, 0, st>>>(
-                        (const uint4*)cache.down_codes.p, cache.down_scales.p,
-                        (const float*)d_moe_h.p, hd_slot_ids, hd_hit_wts, (float*)d_routed_parts.p);
-                }
+                    stat_hits += (uint64_t)n_hits;
+                    stat_misses += (uint64_t)n_miss;
+                    step_hits[i] += (unsigned)n_hits;
+                    step_misses[i] += (unsigned)n_miss;
 
-                // Run Tier-3 CPU misses concurrently with XTX GPU hit kernels!
-                if (n_miss > 0) {
-                    nano_cpu_moe_avx2(lw.up_exps_host, lw.down_exps_host, h_lat_f32,
-                                      miss_ids, miss_wts, n_miss, cpu_threads,
-                                      cpu_scratch.data(), h_cpu_out);
-                    if (!hip_mapped) {
-                        HIPCK(hipMemcpyAsync(d_cpu_fb.p, h_cpu_out, kHidden * sizeof(float), hipMemcpyHostToDevice, st));
+                    if (n_hits > 0) {
+                        if (!hip_mapped) {
+                            HIPCK(hipMemcpyAsync(d_slot_fb.p, h_slot_ids, (size_t)n_hits * sizeof(int), hipMemcpyHostToDevice, st));
+                            HIPCK(hipMemcpyAsync(d_hwts_fb.p, h_hit_wts, (size_t)n_hits * sizeof(float), hipMemcpyHostToDevice, st));
+                        }
+                        k_moe_up_cached<<<dim3(kInter / 32, n_hits), 256, 0, st>>>(
+                            (const uint4*)cache.up_codes.p, cache.up_scales.p,
+                            (const float*)d_latent.p, hd_slot_ids, (float*)d_moe_h.p);
+                        k_moe_down_cached<<<dim3(kHidden / 16, n_hits), 256, 0, st>>>(
+                            (const uint4*)cache.down_codes.p, cache.down_scales.p,
+                            (const float*)d_moe_h.p, hd_slot_ids, hd_hit_wts, (float*)d_routed_parts.p);
                     }
-                }
 
-                // Fused zero-atomic routed reduction + RMSNorm directly into d_routed.
-                k_reduce_and_rms_norm_768<<<1, 256, 0, st>>>(
-                    (const float*)d_routed_parts.p, n_hits, hd_cpu_out, n_miss > 0 ? 1 : 0,
-                    (const float*)lw.ffn_routed_norm.data.p, (float*)d_routed.p);
-                fused_norm_done = true;
+                    // Run Tier-3 CPU misses concurrently with XTX GPU hit kernels!
+                    if (n_miss > 0) {
+                        nano_cpu_moe_avx2(lw.up_exps_host, lw.down_exps_host, h_lat_f32,
+                                          miss_ids, miss_wts, n_miss, cpu_threads,
+                                          cpu_scratch.data(), h_cpu_out);
+                        if (!hip_mapped) {
+                            HIPCK(hipMemcpyAsync(d_cpu_fb.p, h_cpu_out, kHidden * sizeof(float), hipMemcpyHostToDevice, st));
+                        }
+                    }
 
-                // Dynamic global LRU cache promotion:
-                //   - cap >= 64: async background thread + dedicated st_dma (up to 4 while filling, 1 once full)
-                //   - cap < 64:  deterministic synchronous promotion on st
-                if (cache.cap > 0 && n_miss > 0) {
-                    if (cache.async_enabled) {
-                        const int max_p = (cache.n_used < cache.cap) ? 4 : 1;
-                        int promoted = 0;
-                        for (int j = 0; j < n_miss && promoted < max_p; ++j) {
-                            int e = miss_ids[j];
-                            if (!cache.should_promote(i, e)) continue;
-                            if (cache.enqueue_async(i, e, lw.up_exps_host, lw.down_exps_host,
-                                                    protected_slots, n_prot, step_evictions)) {
+                    // Fused zero-atomic routed reduction + RMSNorm directly into d_routed.
+                    k_reduce_and_rms_norm_768<<<1, 256, 0, st>>>(
+                        (const float*)d_routed_parts.p, n_hits, hd_cpu_out, n_miss > 0 ? 1 : 0,
+                        (const float*)lw.ffn_routed_norm.data.p, (float*)d_routed.p);
+                    fused_norm_done = true;
+
+                    // Dynamic global LRU cache promotion:
+                    //   - cap >= 64: async background thread + dedicated st_dma (up to 4 while filling, 1 once full)
+                    //   - cap < 64:  deterministic synchronous promotion on st
+                    if (cache.cap > 0 && n_miss > 0) {
+                        if (cache.async_enabled) {
+                            const int max_p = (cache.n_used < cache.cap) ? 4 : 1;
+                            int promoted = 0;
+                            for (int j = 0; j < n_miss && promoted < max_p; ++j) {
+                                int e = miss_ids[j];
+                                if (!cache.should_promote(i, e)) continue;
+                                if (cache.enqueue_async(i, e, lw.up_exps_host, lw.down_exps_host,
+                                                        protected_slots, n_prot, step_evictions)) {
+                                    ++promoted;
+                                    ++step_promos;
+                                    ++stat_promos;
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else {
+                            const int max_p = (cache.n_used < cache.cap) ? 2 : 1;
+                            int promoted = 0;
+                            for (int j = 0; j < n_miss && promoted < max_p; ++j) {
+                                int e = miss_ids[j];
+                                if (!cache.should_promote(i, e)) continue;
+                                if (promoted > 0) HIPCK(hipStreamSynchronize(st));
+                                int victim = cache.promote_sync(i, e, lw.up_exps_host, lw.down_exps_host,
+                                                                protected_slots, n_prot, step_evictions, st);
+                                if (victim < 0) break;
+                                protected_slots[n_prot++] = victim;
                                 ++promoted;
                                 ++step_promos;
                                 ++stat_promos;
-                            } else {
-                                break;
                             }
-                        }
-                    } else {
-                        const int max_p = (cache.n_used < cache.cap) ? 2 : 1;
-                        int promoted = 0;
-                        for (int j = 0; j < n_miss && promoted < max_p; ++j) {
-                            int e = miss_ids[j];
-                            if (!cache.should_promote(i, e)) continue;
-                            if (promoted > 0) HIPCK(hipStreamSynchronize(st));
-                            int victim = cache.promote_sync(i, e, lw.up_exps_host, lw.down_exps_host,
-                                                            protected_slots, n_prot, step_evictions, st);
-                            if (victim < 0) break;
-                            protected_slots[n_prot++] = victim;
-                            ++promoted;
-                            ++step_promos;
-                            ++stat_promos;
                         }
                     }
                 }
-            }
 
-            // 5. Routed norm (if not fused) + latent_up + shared + HC write
-            if (!fused_norm_done) {
-                k_rms_norm_768<<<1, 256, 0, st>>>((float*)d_routed.p, (const float*)lw.ffn_routed_norm.data.p);
+                // 5. Routed norm (if not fused) + latent_up + shared + HC write
+                if (!fused_norm_done) {
+                    k_rms_norm_768<<<1, 256, 0, st>>>((float*)d_routed.p, (const float*)lw.ffn_routed_norm.data.p);
+                }
+                launch_q8<false, true>(lw.ffn_latent_up, (const float*)d_routed.p, (float*)d_y.p, (const float*)d_shared.p);
+                k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
+                    streams, (const float*)lw.hc_ffn_write.data.p,
+                    (const float*)lw.hc_ffn_mix.data.p, (const float*)d_y.p);
+                if (draft) draft->capture(i,row,streams,(const float*)hc_head_read.data.p);
             }
-            launch_q8<false, true>(lw.ffn_latent_up, (const float*)d_routed.p, (float*)d_y.p, (const float*)d_shared.p);
-            k_hc_write_mix<<<(kEmb + 255) / 256, 256, 0, st>>>(
-                (float*)d_streams.p, (const float*)lw.hc_ffn_write.data.p,
-                (const float*)lw.hc_ffn_mix.data.p, (const float*)d_y.p);
         }
-
-        ++pos;
+        if (draft) draft->inject(base_pos, rows);
+        pos = base_pos + rows;
         report_cache_step();
         return 0;
     }
 
-    void run_head() {
+    void head_input(float* dest, int row=0) {
         k_hc_read_norm<<<1, 256, 0, st>>>(
-            (const float*)d_streams.p, (const float*)hc_head_read.data.p,
-            (const float*)output_norm.data.p, (float*)d_x.p);
+            (const float*)d_streams.p + row*kStreams, (const float*)hc_head_read.data.p,
+            (const float*)output_norm.data.p, dest);
+    }
+
+    int propose(int id) {
+        gguf_dequant_row(emb_host + (size_t)3264*id,8,kEmb,draft_input.data());
+        launch_q8(lm_head,draft->propose(pos,draft_input.data()),(float*)d_logits.p);
+        return draft->select(id,(float*)d_logits.p);
+    }
+
+    void run_head() {
+        head_input((float*)d_x.p);
         launch_q8(lm_head, (const float*)d_x.p, (float*)d_logits.p);
     }
 
-    int step(int id, Vec* logits_out) {
+    int step(int id, Vec* logits_out, bool argmax = true) {
         step_no_head(id);
         if (!logits_out) return 0;
         run_head();
         logits_out->resize(kVocab);
         HIPCK(hipMemcpyAsync(logits_out->data(), d_logits.p, kVocab * sizeof(float), hipMemcpyDeviceToHost, st));
         HIPCK(hipStreamSynchronize(st));
+        if (!argmax) return 0;
         return (int)(std::max_element(logits_out->begin(), logits_out->end()) - logits_out->begin());
+    }
+
+    void step_sampled(int id, Vec& logits, int* top_ids) {
+        if (!top_ids) {
+            step(id, &logits, false);
+            return;
+        }
+        step_no_head(id);
+        run_head();
+        // The dense FFN is idle here. Its 16384 floats cover 4096 value/ID pairs.
+        logits.resize(64);
+        glimmer_top64((float*)d_logits.p, 1, kVocab, (float*)d_ffn_h.p, 12288,
+                      logits.data(), top_ids, st);
+        HIPCK(hipStreamSynchronize(st));
+    }
+
+    void argmax_row(int row) {
+        k_argmax_p1<<<256,256,0,st>>>((float*)d_logits.p+row*kVocab,(int*)d_arg_i.p,(float*)d_arg_v.p);
+        k_argmax_p2<<<1,256,0,st>>>((int*)d_arg_i.p,(float*)d_arg_v.p,(int*)d_arg_out.p+row);
+    }
+
+    // Verify a proposal and compute its bonus distribution in one vocabulary pass.
+    void verify_pair(int anchor, int guess, bool greedy, float* scores, int* ids) {
+        auto* x = (float*)d_pair.p;
+        // Row 1 writes its recurrent state to separate buffers. Only commit
+        // those buffers when the target accepts the draft.
+        step_no_head(anchor, guess, true);
+        head_input(x);
+        head_input(x+kEmb, 1);
+        k_q8_gemv<3072,false,false,false,true><<<kVocab/8,256,0,st>>>(
+            (int4*)lm_head.codes.p, (_Float16*)lm_head.scales.p, x, kVocab, kEmb,
+            nullptr, (float*)d_logits.p, nullptr);
+        if (greedy) {
+            argmax_row(0);
+            argmax_row(1);
+            HIPCK(hipMemcpyAsync(ids,d_arg_out.p,2*sizeof(int),hipMemcpyDeviceToHost,st));
+        } else {
+            glimmer_top64((float*)d_logits.p,2,kVocab,(float*)d_ffn_h.p,16384,scores,ids,st);
+        }
+        HIPCK(hipStreamSynchronize(st));
     }
 
     int step_greedy_only(int id, bool need_next) {
         step_no_head(id);
         if (!need_next) return 0;
         run_head();
-        k_argmax_p1<<<256, 256, 0, st>>>((const float*)d_logits.p, (int*)d_arg_i.p, (float*)d_arg_v.p);
-        k_argmax_p2<<<1, 256, 0, st>>>((const int*)d_arg_i.p, (const float*)d_arg_v.p, (int*)d_arg_out.p);
+        argmax_row(0);
         int next = 0;
         HIPCK(hipMemcpyAsync(&next, d_arg_out.p, sizeof(int), hipMemcpyDeviceToHost, st));
         HIPCK(hipStreamSynchronize(st));
@@ -1550,7 +1690,7 @@ struct NanoEngine {
 int run_nano(const char* path, const std::vector<int>& ids, int gen, const char* dump, bool quiet) try {
     for (int id : ids) if (id < 0 || id >= kVocab)
         throw std::runtime_error("token ID outside [0, 262144)");
-    NanoEngine model(load_nano(path));
+    NanoEngine model(load_nano(path), (int)ids.size()+gen);
     std::ofstream file;
     if (dump) {
         file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -1599,13 +1739,14 @@ int run_nano(const char* path, const std::vector<int>& ids, int gen, const char*
     return 1;
 }
 
-static int sample_logits(const Vec& logits, float temp, float top_p, int k, std::mt19937_64& rng) {
+static int sample_logits(const Vec& logits, float temp, float top_p, int k, std::mt19937_64& rng, bool sorted) {
     if (temp <= 0) return (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
     std::vector<int> order(logits.size());
     std::iota(order.begin(), order.end(), 0);
     if (k <= 0 || k > int(order.size())) k = (int)order.size();
-    std::partial_sort(order.begin(), order.begin() + k, order.end(),
-                      [&](int a, int b) { return logits[a] > logits[b]; });
+    if (!sorted)
+        std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                          [&](int a, int b) { return logits[a] > logits[b]; });
     Vec probs(k);
     float sum = 0;
     for (int i = 0; i < k; ++i) {
@@ -1618,16 +1759,62 @@ static int sample_logits(const Vec& logits, float temp, float top_p, int k, std:
     return order[std::discrete_distribution<int>(probs.begin(), probs.begin() + count)(rng)];
 }
 
-int serve_nano(const char* path, int ctx, bool (*cancel)()) try {
-    if (ctx < 2 || ctx > kMaxCtx) throw std::runtime_error("expected context between 2 and 2048");
-    NanoEngine model(load_nano(path));
-    std::cout << "READY " << ctx << std::endl;
+// Match the longest recent suffix. Never use a token beyond the consumed history.
+static int lookup_draft(const std::vector<int>& history) {
+    int n = (int)history.size(), best = 7, guess = -1;
+    for (int end = n-1; end >= std::max(8,n-8192); --end) {
+        if (history[end-1] != history.back()) continue;
+        int len = 1;
+        while (len < std::min(end,64) && history[end-1-len] == history[n-1-len]) ++len;
+        if (len > best) { best = len; guess = history[end]; }
+        if (best == 64) break;
+    }
+    return guess;
+}
+
+int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const char* adapter) try {
+    if (ctx < 2 || ctx > kMaxCtx) throw std::runtime_error("expected context between 2 and 524288");
+    NanoEngine model(load_nano(path), ctx, adapter);
     auto elapsed = [](auto start) {
         return std::chrono::duration<double, std::milli>(clk::now() - start).count();
     };
+    // The final emitted token hasn't been consumed. Clients may also strip
+    // reasoning from history, so retain one checkpoint at the prompt boundary.
+    // Attention KV is append-only. Only GDN and convolution need a backup.
+    std::vector<int> live, checkpoint;
+    live.reserve(ctx);
+    const char* pair_env = std::getenv("SCORIA_NANO_PAIR_PREFILL");
+    const bool paired_prefill = !model.trace_cache && (!pair_env || std::atoi(pair_env) != 0);
+    const char* reuse_env = std::getenv("SCORIA_NANO_REUSE");
+    const bool reuse = !reuse_env || std::atoi(reuse_env) != 0;
+    DevBuf saved_conv(reuse ? model.d_conv.bytes : 0), saved_state(reuse ? model.d_state.bytes : 0);
+    if (lookup || model.draft) {
+        model.proposal_conv = DevBuf(model.d_conv.bytes);
+        model.proposal_state = DevBuf(model.d_state.bytes);
+    }
+    std::cout << "READY " << ctx << std::endl;
+    auto copy_state = [&](bool restore) {
+        auto copy = [&](DevBuf& saved, DevBuf& current) {
+            HIPCK(hipMemcpyAsync(restore ? current.p : saved.p, restore ? saved.p : current.p,
+                                 current.bytes, hipMemcpyDeviceToDevice, model.st));
+        };
+        copy(saved_conv, model.d_conv);
+        copy(saved_state, model.d_state);
+    };
+    int pending_prefix = 0;
     string line;
     while (std::getline(std::cin, line)) try {
-        if (line.empty() || line[0] == 'C' || line[0] == 'P') continue;
+        if (line.empty() || line[0] == 'C') continue;
+        if (line == "Q") break;
+        if (line[0] == 'P') {
+            // One checkpoint slot. Hints select where to save, never what to reuse.
+            pending_prefix = 0;
+            std::istringstream hints(line.substr(1));
+            int count, prefix;
+            if (hints >> count && count == 1 && hints >> prefix && prefix > 0 && prefix < ctx)
+                pending_prefix = prefix;
+            continue;
+        }
         if (line[0] == 'S') {
             std::cout << "S 0 0 0 0 0 0" << std::endl;
             continue;
@@ -1646,43 +1833,121 @@ int serve_nano(const char* path, int ctx, bool (*cancel)()) try {
         std::vector<int> prompt(n);
         for (auto& id : prompt)
             if (!(ss >> id) || id < 0 || id >= kVocab) throw std::runtime_error("invalid prompt token");
-        model.reset_state();
+        const int boundary = pending_prefix > 0 && pending_prefix < n ? pending_prefix : n;
+        pending_prefix = 0;
+        auto extends = [&](const std::vector<int>& prefix) {
+            return !prefix.empty() && prefix.size() < prompt.size() &&
+                   std::equal(prefix.begin(), prefix.end(), prompt.begin());
+        };
         auto start = clk::now();
+        // Preserve the shared checkpoint while processing sibling requests.
+        // If a longer live match bypasses the requested boundary, keep the
+        // existing matching snapshot or save the full prompt instead.
+        if (!extends(live)) {
+            if (extends(checkpoint) && (!model.draft || model.pos - (int)checkpoint.size() < glimmer::rewind_guard)) {
+                copy_state(true);
+                model.pos = (int)checkpoint.size();
+            } else {
+                model.reset_state();
+            }
+        }
+        const int reused = model.pos;
+        live.clear();
+        const bool kept = reuse && boundary <= reused && (int)checkpoint.size() == boundary &&
+                          extends(checkpoint);
+        if (!kept) checkpoint.clear();
         Vec logits;
+        int top_ids[64];
+        int* compact = temp > 0 && k > 0 && k <= 64 ? top_ids : nullptr;
         int next_greedy = 0;
         bool cancelled = false;
-        for (int i = 0; i < n; ++i) {
+        for (int i = reused; i < n; ++i) {
             if (i + 1 == n) {
                 if (temp <= 0) next_greedy = model.step_greedy_only(prompt[i], true);
-                else model.step(prompt[i], &logits);
+                else model.step_sampled(prompt[i], logits, compact);
+            } else if (i+2 < n && i+1 != boundary && paired_prefill) {
+                model.step_no_head(prompt[i],prompt[i+1]);
+                ++i;
             } else {
                 model.step_no_head(prompt[i]);
             }
             if ((cancelled = cancel())) break;
-        }
-        double pf_ms = elapsed(start);
-        std::cout << "R 0 " << n << " " << pf_ms << std::endl;
-        start = clk::now();
-        std::mt19937_64 rng(seed);
-        int generated = 0;
-        bool stopped = false;
-        while (!cancelled && generated < std::min(limit, ctx - n)) {
-            int id = (temp <= 0) ? next_greedy : sample_logits(logits, temp, p, k, rng);
-            std::cout << "T " << id << std::endl;
-            ++generated;
-            stopped = std::find(stop.begin(), stop.end(), id) != stop.end();
-            if (stopped || generated == std::min(limit, ctx - n)) break;
-            if (!(cancelled = cancel())) {
-                if (temp <= 0) next_greedy = model.step_greedy_only(id, true);
-                else model.step(id, &logits);
+            if (reuse && i + 1 == boundary && boundary < n) {
+                copy_state(false);
+                checkpoint.assign(prompt.begin(), prompt.begin() + boundary);
             }
         }
+        if (!cancelled && reuse) {
+            live = prompt;
+            if (checkpoint.empty()) {
+                copy_state(false);
+                checkpoint = prompt;
+            }
+        }
+        double pf_ms = elapsed(start);
+        std::cout << "R " << reused << " " << n - reused << " " << pf_ms << std::endl;
+        start = clk::now();
+        std::mt19937_64 rng(seed);
+        int generated = 0, drafted = 0, accepted = 0, cooldown = 0;
+        const int budget = std::min(limit,ctx-n);
+        const bool speculate = (lookup || model.draft) && (temp <= 0 || compact);
+        if (speculate && !reuse) live = prompt;
+        bool stopped = false;
+        auto draw = [&]() {
+            if (temp <= 0) return next_greedy;
+            int idx = sample_logits(logits,temp,p,k,rng,compact!=nullptr);
+            return compact ? compact[idx] : idx;
+        };
+        int id = cancelled ? 0 : draw();
+        while (!cancelled && generated < budget) {
+            std::cout << "T " << id << std::endl;
+            ++generated;
+            stopped = std::find(stop.begin(),stop.end(),id) != stop.end();
+            if (stopped || generated == budget || (cancelled = cancel())) break;
+            if (reuse || speculate) live.push_back(id);
+            int guess = -1;
+            if (cooldown) --cooldown;
+            else if (speculate && generated+1 < budget) guess = model.draft ? model.propose(id) : lookup_draft(live);
+            if (guess >= 0 && std::find(stop.begin(),stop.end(),guess) == stop.end()) {
+                ++drafted;
+                float scores[128];
+                int ids[128];
+                model.verify_pair(id,guess,temp<=0,scores,ids);
+                auto verified = [&](int row) {
+                    if (temp <= 0) return ids[row];
+                    logits.assign(scores+64*row,scores+64*(row+1));
+                    return ids[64*row+sample_logits(logits,temp,p,k,rng,true)];
+                };
+                id = verified(0);
+                if (id == guess) {
+                    std::swap(model.d_conv, model.proposal_conv);
+                    std::swap(model.d_state, model.proposal_state);
+                    ++accepted;
+                    ++generated;
+                    live.push_back(id);
+                    std::cout << "T " << id << std::endl;
+                    id = verified(1);
+                } else {
+                    --model.pos;
+                    cooldown = model.draft ? 0 : 8;
+                }
+            } else {
+                if (temp <= 0) next_greedy = model.step_greedy_only(id,true);
+                else model.step_sampled(id,logits,compact);
+                id = draw();
+            }
+        }
+        if (!reuse) live.clear();
+        if (cancelled) { live.clear(); checkpoint.clear(); }
         double dec_ms = elapsed(start);
-        printf("D %s %d %.1f %d 0 0\n", stopped ? "stop" : cancelled ? "cancel" : "length",
-               generated, dec_ms, generated);
+        printf("D %s %d %.1f %d %d %d\n", stopped ? "stop" : cancelled ? "cancel" : "length",
+               generated, dec_ms, generated-accepted, drafted, accepted);
         fflush(stdout);
         model.print_summary("serve", n, pf_ms, generated, dec_ms);
     } catch (const std::exception& e) {
+        pending_prefix = 0;
+        live.clear();
+        checkpoint.clear();
         model.cache.drain_promotions();
         (void)hipDeviceSynchronize();
         std::cout << "E " << e.what() << std::endl;

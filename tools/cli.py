@@ -5,6 +5,7 @@ Dispatches subcommands to the native HIP binaries and Python tools inside the
 scoria checkout while keeping all extra flags verbatim.
 """
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -280,8 +281,8 @@ def _cmd_config(args):
     ap.add_argument("--api-port", type=int, default=None, help="set default OpenAI API port")
     ap.add_argument("--host", default=None, help="set default bind host")
     ap.add_argument("--log", default=None, metavar="FILE", help="set default request log path")
-    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda"), default=None,
-                    help="set default vision encoder device (cpu, 5060m, or cuda)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx"), default=None,
+                    help="set default vision encoder device (cpu, 5060m, cuda, or xtx)")
     ns = ap.parse_args(args)
 
     cfg = paths.load_config()
@@ -362,12 +363,35 @@ def _pick_port(host, preferred, explicit, avoid=()):
     return None
 
 
+def _service_info(host, port, path):
+    # Probe the listener directly, without following redirects or using HTTP proxies.
+    conn = http.client.HTTPConnection(_display_host(host), port, timeout=0.75)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        if response.status == 200:
+            info = json.loads(response.read(1024))
+            if isinstance(info, dict):
+                return info
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    return {}
+
+
+def _matching_dashboard(host, port, backend):
+    info = _service_info(host, port, "/api/scoria/ui")
+    return (info.get("service") == "scoria-ui" and info.get("backend") == backend
+            and info.get("host") in (host, "0.0.0.0"))
+
+
 def _cmd_ui(args, root=ROOT):
     cfg = paths.load_config()
     default_port = cfg["port"] if isinstance(cfg.get("port"), int) and not isinstance(cfg.get("port"), bool) else 8095
     default_api_port = cfg["api_port"] if isinstance(cfg.get("api_port"), int) and not isinstance(cfg.get("api_port"), bool) else 8090
     default_host = cfg["host"] if isinstance(cfg.get("host"), str) and cfg["host"].strip() else "127.0.0.1"
-    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda") else None
+    default_vision_device = cfg["vision_device"] if cfg.get("vision_device") in ("cpu", "5060m", "cuda", "xtx") else None
 
     ap = argparse.ArgumentParser(
         prog="scoria ui",
@@ -384,8 +408,8 @@ def _cmd_ui(args, root=ROOT):
                     help="SSD KV prefix cache directory (forwarded to API server and dashboard)")
     ap.add_argument("--log", default=None, metavar="FILE",
                     help="request log JSONL path (forwarded to API server and dashboard)")
-    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda"), default=default_vision_device,
-                    help="vision encoder device (cpu, 5060m for Glimmer CUDA offload, or cuda)")
+    ap.add_argument("--vision-device", choices=("cpu", "5060m", "cuda", "xtx"), default=default_vision_device,
+                    help="vision encoder device (cpu, cuda, 5060m or on-demand xtx for Glimmer)")
     ap.add_argument("--open", action="store_true", help="open the WebUI in the default browser once ready")
     ns = ap.parse_args(args)
 
@@ -395,6 +419,17 @@ def _cmd_ui(args, root=ROOT):
     want_port = ns.port if port_explicit else default_port
 
     api_port = _pick_port(ns.host, want_api_port, api_explicit)
+    if (api_port != want_api_port and not ns.models_dir and not ns.web_model
+            and not ns.log and not ns.cache_dir and "--vision-device" not in args
+            and not any(arg.startswith("--vision-device=") for arg in args)
+            and _matching_dashboard(ns.host, want_port, f"http://{_url_host(ns.host)}:{want_api_port}")):
+        info = _service_info(ns.host, want_api_port, "/api/scoria/instance")
+        if info.get("service") == "scoria-loader" and info.get("host") == ns.host:
+            url = f"http://{_url_host(ns.host)}:{want_port}/"
+            print(f"Scoria UI is already running at {url}")
+            if ns.open:
+                webbrowser.open(url)
+            return 0
     if api_port is None:
         print(f"scoria ui: port {want_api_port} is already in use (pass --api-port or stop the existing process)", file=sys.stderr)
         return 1
@@ -402,6 +437,12 @@ def _cmd_ui(args, root=ROOT):
         print(f"scoria ui: port {want_api_port} is in use, using {api_port}", file=sys.stderr, flush=True)
 
     port = _pick_port(ns.host, want_port, port_explicit, avoid=(api_port,))
+    backend_url = f"http://{_url_host(ns.host)}:{api_port}"
+    reuse_ui = (port != want_port and want_port != api_port and not ns.log and not ns.cache_dir
+                and _matching_dashboard(ns.host, want_port, backend_url))
+    if reuse_ui:
+        port = want_port
+        print(f"scoria ui: reusing existing Scoria dashboard on port {port}", flush=True)
     if port is None:
         print(f"scoria ui: port {want_port} is already in use (pass --port or stop the existing process)", file=sys.stderr)
         return 1
@@ -412,7 +453,6 @@ def _cmd_ui(args, root=ROOT):
     ns.port = port
 
     url_host = _url_host(ns.host)
-    backend_url = f"http://{url_host}:{ns.api_port}"
     web_url = f"http://{url_host}:{ns.port}/"
     dash_url = f"http://{url_host}:{ns.port}/dashboard"
     api_url = f"{backend_url}/v1"
@@ -463,20 +503,21 @@ def _cmd_ui(args, root=ROOT):
             print(f"scoria ui: timed out waiting for API server on {api_url}", file=sys.stderr)
             return 1
 
-        ui_proc = subprocess.Popen(ui_cmd)
-        if not _wait_port(ns.host, ns.port, timeout=15.0, proc=ui_proc):
-            if ui_proc.poll() is not None:
-                print(f"scoria ui: WebUI server exited early (code {ui_proc.returncode})", file=sys.stderr)
-                return ui_proc.returncode or 1
-            print(f"scoria ui: timed out waiting for WebUI server on {web_url}", file=sys.stderr)
-            return 1
+        if not reuse_ui:
+            ui_proc = subprocess.Popen(ui_cmd)
+            if not _wait_port(ns.host, ns.port, timeout=15.0, proc=ui_proc):
+                if ui_proc.poll() is not None:
+                    print(f"scoria ui: WebUI server exited early (code {ui_proc.returncode})", file=sys.stderr)
+                    return ui_proc.returncode or 1
+                print(f"scoria ui: timed out waiting for WebUI server on {web_url}", file=sys.stderr)
+                return 1
 
         print(
             f"\nScoria UI is running:\n"
             f"  WebUI:      {web_url}\n"
             f"  Dashboard:  {dash_url}\n"
             f"  OpenAI API: {api_url}\n"
-            f"Press Ctrl+C to stop.\n",
+            + ("Ctrl+C stops only the API. The existing dashboard stays running.\n" if reuse_ui else "Press Ctrl+C to stop.\n"),
             flush=True,
         )
         if ns.open:
@@ -487,7 +528,7 @@ def _cmd_ui(args, root=ROOT):
             if srv_rc is not None:
                 print(f"scoria ui: API server exited unexpectedly (code {srv_rc})", file=sys.stderr)
                 return srv_rc or 1
-            ui_rc = ui_proc.poll()
+            ui_rc = ui_proc.poll() if ui_proc is not None else None
             if ui_rc is not None:
                 print(f"scoria ui: WebUI server exited unexpectedly (code {ui_rc})", file=sys.stderr)
                 return ui_rc or 1

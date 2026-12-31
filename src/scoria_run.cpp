@@ -106,8 +106,8 @@ int main(int argc, char** argv) {
     if (scoria::peek_arch(pack) == "nemochonk") {
         if (ids.empty() || gen < 0 || seek || batch || prefill_chunk || n_agents || dflash_path ||
             kv_set || kv_stream != -1 || cache_g_set || !profile.empty() || ctx <= 0 ||
-            ids.size() + gen > (size_t)std::min(ctx, 2048)) {
-            fprintf(stderr, "NemoChonk supports --ids/--ids-file, --gen, --quiet, --dump and up to 2048 tokens total\n");
+            (ctx_set && ctx > 524288) || ids.size() + gen > (size_t)(ctx_set ? ctx : 2048)) {
+            fprintf(stderr, "NemoChonk supports --ids/--ids-file, --gen, --quiet, --dump and --ctx up to 524288 (default 2048)\n");
             return 2;
         }
         return scoria::run_nano(pack, ids, gen, dump, quiet);

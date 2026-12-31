@@ -37,9 +37,12 @@ bin/scoria serve "$model" --port 18096 --effort low
 
 The OpenAI chat endpoint uses model ID `nemochonk-nano-95b-a7b` and the embedded
 Tekken tokenizer and chat template. Supported reasoning efforts are `low`,
-`high` and `max`. Text only, one sequence at a time, up to 2,048 tokens
-including generation. At this length the attention indexer would select the
-entire causal prefix. Longer contexts require sparse selection.
+`high` and `max`. Nano supports text only. Experimental sparse attention
+allows up to 524,288 tokens including generation. In the model dialog choose
+262144 or 524288 and leave KV precision on Auto. Prompt lookup is optional.
+For a dedicated server try `scoria serve "$model" --ctx 262144 --nano-lookup`.
+See [Nano memory costs and validation limits](docs/NANO.md#long-context-and-speculation)
+before sending a large prompt.
 
 HIP runs the dense backbone (SoA Q8_0 + F32), Codex's verified mixer kernels
 (`src/kernels/nano.h`: conv, delta, gate_norm, attention), and a global Tier-1
@@ -49,8 +52,9 @@ cache misses execute on the CPU with AVX2 `vpshufb` (`src/nano_cpu.cpp`, 14T
 default) while GPU cache hits run concurrently. When built with
 `-DSCORIA_CUDA=ON`, up to 4 full MoE layers stay resident in an optional static
 RTX 5060M vault (`src/nano_5060m.cpp`). Use a host with at least 64 GiB RAM for
-the memory-mapped checkpoint. Each request starts with empty sequence state.
-There is no prefix cache or speculative decoding for this model.
+the memory-mapped checkpoint. The server reuses matching prefixes and batches pairs of input tokens.
+Optional prompt lookup and experimental neural drafting are described in
+[Nano decoding](docs/NANO.md#long-context-and-speculation).
 
 ### Nano expert cache & offload
 
@@ -142,6 +146,11 @@ Default XDG directories: config `~/.config/scoria/config.json`, models `~/.local
 
 Environment overrides: `SCORIA_PYTHON` (Python interpreter; auto-detects `.venv` or sibling `venv-conv`), `SCORIA_URL` (default `http://127.0.0.1:8090` for `scoria status`), `SCORIA_MODELS_DIR`, `SCORIA_LOG`, and `SCORIA_CACHE_DIR`.
 
+With `scoria ui`, select Muse Glimmer and click **Load model**. Automatic acceleration uses a single
+`dflash-Muse-Glimmer-1.5-30B-*.gguf` drafter in the model directory. With multiple matches, choose one
+from **Acceleration**. With none, the loader shows standard decoding. Choose **Off** to save GPU memory.
+The chat header shows the loaded configuration. Check drafted tokens on the dashboard for actual use.
+
 ## Documentation
 
 - [docs/TECHNICAL.md](docs/TECHNICAL.md) — full benchmarks, kernel numbers, eGPU design, browser loader, `.scoria` packs & conversion, presets, and repo layout
@@ -151,3 +160,19 @@ Environment overrides: `SCORIA_PYTHON` (Python interpreter; auto-detects `.venv`
 - [docs/FORMAT.md](docs/FORMAT.md) — `.scoria` pack format and encodings
 - [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) — step-by-step runbook for AI coding agents
 - [docs/ADDING-A-MODEL.md](docs/ADDING-A-MODEL.md) — guide for adding a new model architecture
+
+## Vision and multi-image requests
+
+Qwen vision groups uncached images within a request up to 1,048,576 resized
+pixels per batch. Duplicate image URLs are encoded once. On memory pressure
+the server splits batches and can retry a single CUDA image on CPU.
+Independent chat requests still run sequentially.
+
+For Muse Glimmer on an RX 7900 XTX, try `scoria ui --vision-device xtx`
+with the Vulkan-backed mtmd adapter built and the matching projector beside
+the GGUF. This experimental mode loads the projector for each uncached image,
+copies the embeddings to host memory, then releases the projector. It checks
+for 3 GiB of free GPU memory before loading. Leave additional headroom for
+large images. Reduce text context or select CPU vision if memory is tight.
+The text model stays resident. CPU remains the default. Vulkan embeddings
+can differ slightly from CPU embeddings.

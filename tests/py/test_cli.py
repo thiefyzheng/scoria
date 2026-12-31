@@ -251,6 +251,7 @@ def test_ui_command_starts_children_prints_banner_and_opens_browser(monkeypatch,
 
 
 def test_ui_command_no_open_and_unexpected_exit_cleans_up(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "_port_available", lambda host, port: True)
     root = tmp_path / "scoria"
     root.mkdir()
     monkeypatch.setenv("SCORIA_PYTHON", "/usr/bin/python3")
@@ -277,6 +278,7 @@ def test_ui_command_no_open_and_unexpected_exit_cleans_up(monkeypatch, tmp_path,
 
 
 def test_ui_command_usage_and_early_exit(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "_port_available", lambda host, port: True)
     assert "ui [args...]" in cli.USAGE
     root = tmp_path / "scoria"
     root.mkdir()
@@ -363,6 +365,7 @@ def test_ui_port_fallback_and_explicit_busy_error(monkeypatch, tmp_path, capsys)
     monkeypatch.setattr(cli, "_wait_port", lambda host, port, timeout=15.0, proc=None: True)
     monkeypatch.setattr(cli.time, "sleep", lambda _s: cli.signal.getsignal(cli.signal.SIGINT)(cli.signal.SIGINT, None))
 
+    monkeypatch.setattr(cli, "_matching_dashboard", lambda *args: False)
     # Default port busy -> auto-picks 8096
     assert cli.main(["ui"], root=str(tmp_path / "repo")) == 0
     assert procs[1].cmd[procs[1].cmd.index("--port") + 1] == "8096"
@@ -373,6 +376,14 @@ def test_ui_port_fallback_and_explicit_busy_error(monkeypatch, tmp_path, capsys)
     assert cli.main(["ui", "--port", "8095"], root=str(tmp_path / "repo")) == 1
     assert procs == []
     assert "already in use" in capsys.readouterr().err
+
+
+    # An independently managed dashboard targeting our API stays running.
+    monkeypatch.setattr(cli, "_matching_dashboard",
+                        lambda host, port, backend: port == 8095 and backend == "http://127.0.0.1:8090")
+    assert cli.main(["ui"], root=str(tmp_path / "repo")) == 0
+    assert len(procs) == 1 and any(x.endswith("serve.py") for x in procs[0].cmd)
+    assert "reusing existing Scoria dashboard" in capsys.readouterr().out
 
 
 def test_ui_and_config_vision_device(monkeypatch, tmp_path):
@@ -394,3 +405,16 @@ def test_ui_and_config_vision_device(monkeypatch, tmp_path):
     procs.clear()
     assert cli.main(["ui", "--vision-device", "cpu"], root=str(tmp_path / "repo")) == 0
     assert procs[0].cmd[procs[0].cmd.index("--vision-device") + 1] == "cpu"
+
+
+def test_ui_reuses_running_pair(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli.paths, "load_config", lambda: {})
+    monkeypatch.setattr(cli, "_port_available", lambda host, port: port not in (8090, 8095))
+    monkeypatch.setattr(cli, "_matching_dashboard", lambda host, port, backend: port == 8095)
+    monkeypatch.setattr(cli, "_service_info", lambda host, port, path: {"service": "scoria-loader", "host": host})
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd: pytest.fail("duplicate server"))
+    opened = []
+    monkeypatch.setattr(cli.webbrowser, "open", opened.append)
+    assert cli.main(["ui", "--open"], root=str(tmp_path)) == 0
+    assert opened == ["http://127.0.0.1:8095/"]
+    assert "already running" in capsys.readouterr().out

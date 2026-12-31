@@ -11,21 +11,23 @@ __device__ inline float wave_sum(float x) {
 __device__ inline float logistic(float x) { return 1.f / (1.f + expf(-x)); }
 
 // History is time-major so adjacent channels load adjacent floats.
-__global__ void conv(float* qkv, float* hist, const float* filter) {
+__global__ void conv(float* qkv, float* hist, const float* filter, float* output = nullptr) {
+    if (!output) output = hist;
     constexpr int n = 16896;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float x = qkv[i];
     float y = hist[i]*filter[4*i] + hist[i+n]*filter[4*i+1]
             + hist[i+2*n]*filter[4*i+2] + x*filter[4*i+3];
-    hist[i] = hist[i+n];
-    hist[i+n] = hist[i+2*n];
-    hist[i+2*n] = x;
+    output[i] = hist[i+n];
+    output[i+n] = hist[i+2*n];
+    output[i+2*n] = x;
     qkv[i] = y * logistic(y);
 }
 
 // A wave owns a full state row and keeps it in registers for all three updates.
 __global__ void delta(const float* qkv, float* state, float* gate, const float* alpha,
-                      const float* beta, const float* dt, const float* a) {
+                      const float* beta, const float* dt, const float* a, float* output = nullptr) {
+    if (!output) output = state;
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int lane = threadIdx.x % 32, h = row / 64;
     float u = alpha[h] + dt[h];
@@ -56,7 +58,7 @@ __global__ void delta(const float* qkv, float* state, float* gate, const float* 
         }
     }
     #pragma unroll
-    for (int i = 0; i < 4; ++i) state[row*128 + lane + 32*i] = s[i];
+    for (int i = 0; i < 4; ++i) output[row*128 + lane + 32*i] = s[i];
 }
 
 __global__ void gate_norm(float* gate, const float* norm) {
@@ -68,8 +70,111 @@ __global__ void gate_norm(float* gate, const float* norm) {
 }
 
 // One block per query head, sharing the causal prefix across all 16 heads.
-// At the 2048-token limit the entire prefix fits in the indexer's top-k.
-__global__ void attention(const float* q, const float* k, const float* v, int n, float* y) {
+// The indexer uses affine layer normalization (including mean and bias).
+template<int D>
+__global__ void index_norm(const float* x, const float* scale, const float* bias, float* out) {
+    __shared__ float sums[8], squares[8];
+    int t = threadIdx.x;
+    float a = 0, b = 0;
+    for (int i=t; i<D; i+=256) { a += x[i]; b += x[i]*x[i]; }
+    a = wave_sum(a); b = wave_sum(b);
+    if (!(t%32)) { sums[t/32] = a; squares[t/32] = b; }
+    __syncthreads();
+    float mean=0, second=0;
+    for (int i=0; i<8; ++i) { mean+=sums[i]; second+=squares[i]; }
+    mean /= D;
+    float inv = rsqrtf(fmaxf(0.f,second/D-mean*mean)+1e-6f);
+    for (int i=t; i<D; i+=256) out[i]=(x[i]-mean)*inv*scale[i]+bias[i];
+}
+
+// Monotonic unsigned keys let the radix passes compare signed float scores.
+__global__ void index_score(const float* q, const float* k, const float* w, int n, unsigned* keys) {
+    int j=blockIdx.x*8+threadIdx.x/32, lane=threadIdx.x%32;
+    if (j>=n) return;
+    float dots[4]={};
+    for (int d=lane; d<128; d+=32) {
+        float key=k[j*128+d];
+        #pragma unroll
+        for (int h=0; h<4; ++h) dots[h]+=key*q[h*128+d];
+    }
+    float score=0;
+    for (int h=0; h<4; ++h) score+=w[h]*fmaxf(wave_sum(dots[h]),0.f);
+    unsigned bits=__float_as_uint(score==0.f ? 0.f : score);
+    if (!lane) keys[j]=bits ^ ((bits>>31) ? ~0u : 0x80000000u);
+}
+
+// Find the 2048th highest key with four most-significant-byte passes.
+// State holds the selected prefix and one-based rank within that prefix.
+__global__ void index_hist(const unsigned* keys, int n, int shift, unsigned* state, unsigned* hist) {
+    __shared__ unsigned bins[256];
+    int t=threadIdx.x;
+    bins[t]=0;
+    __syncthreads();
+    unsigned mask=~(0xffffffffu >> (24-shift));
+    unsigned prefix=shift==24 ? 0 : state[0];
+    for (int i=blockIdx.x*256+t; i<n; i+=gridDim.x*256)
+        if ((keys[i]&mask)==prefix) atomicAdd(bins+((keys[i]>>shift)&255),1u);
+    __syncthreads();
+    hist[blockIdx.x*256+t]=bins[t];
+}
+
+__global__ void index_rank(unsigned* state, const unsigned* hist, int blocks, int shift) {
+    __shared__ unsigned totals[256];
+    int t=threadIdx.x;
+    unsigned sum=0;
+    for (int i=0; i<blocks; ++i) sum+=hist[i*256+t];
+    totals[t]=sum;
+    __syncthreads();
+    if (!t) {
+        unsigned rank=shift==24 ? 2048 : state[1];
+        for (int i=255; i>=0; --i) {
+            if (rank>totals[i]) { rank-=totals[i]; continue; }
+            state[0]=(shift==24 ? 0u : state[0]) | (unsigned(i)<<shift);
+            state[1]=rank;
+            break;
+        }
+    }
+}
+
+// One wave per tile. Resolve ties by lower position and emit in time order.
+__global__ void index_select(const unsigned* keys, int n, const unsigned* state, int* ids) {
+    __shared__ unsigned higher[32], equal[32], base[32], quota[32];
+    int t=threadIdx.x, wave=t/32, lane=t%32;
+    unsigned threshold=state[0], left=state[1], offset=0;
+    for (int start=0; start<n; start+=1024) {
+        int i=start+t;
+        unsigned key=i<n ? keys[i] : 0;
+        unsigned gt=__ballot(i<n && key>threshold), eq=__ballot(i<n && key==threshold);
+        if (!lane) { higher[wave]=__popc(gt); equal[wave]=__popc(eq); }
+        __syncthreads();
+        if (!t) {
+            for (int w=0; w<32; ++w) {
+                unsigned take=min(left,equal[w]);
+                quota[w]=take; base[w]=offset;
+                offset+=higher[w]+take; left-=take;
+            }
+        }
+        __syncthreads();
+        unsigned before=(1u<<lane)-1;
+        unsigned ties=__popc(eq&before);
+        if (i<n && (key>threshold || (key==threshold && ties<quota[wave])))
+            ids[base[wave]+__popc(gt&before)+min(ties,quota[wave])]=i;
+        __syncthreads();
+    }
+}
+
+inline void select_positions(unsigned* keys, int n, unsigned* scratch, int* ids, hipStream_t stream) {
+    int blocks=(n+255)/256;
+    if (blocks>128) blocks=128;
+    for (int shift=24; shift>=0; shift-=8) {
+        index_hist<<<blocks,256,0,stream>>>(keys,n,shift,scratch,scratch+2);
+        index_rank<<<1,256,0,stream>>>(scratch,scratch+2,blocks,shift);
+    }
+    index_select<<<1,1024,0,stream>>>(keys,n,scratch,ids);
+}
+
+
+__global__ void attention(const float* q, const float* k, const float* v, int n, float* y, const int* ids=nullptr) {
     __shared__ float scores[2048], tmp[8];
     int tid = threadIdx.x, wave = tid/32, lane = tid%32;
     int base = blockIdx.x*256;
@@ -77,7 +182,7 @@ __global__ void attention(const float* q, const float* k, const float* v, int n,
     for (int j = wave; j < n; j += 8) {
         float sum = 0;
         #pragma unroll
-        for (int d = lane; d < 256; d += 32) sum += q[base+d] * k[j*256+d];
+        for (int d = lane; d < 256; d += 32) sum += q[base+d] * k[(ids ? ids[j] : j)*256+d];
         sum = wave_sum(sum)/16.f;
         if (!lane) scores[j] = sum;
         peak = fmaxf(peak, sum);
@@ -98,7 +203,7 @@ __global__ void attention(const float* q, const float* k, const float* v, int n,
     denom = 0;
     for (int i = 0; i < 8; ++i) denom += tmp[i];
     float value = 0;
-    for (int j = 0; j < n; ++j) value += scores[j] * v[j*256+tid];
+    for (int j = 0; j < n; ++j) value += scores[j] * v[(ids ? ids[j] : j)*256+tid];
     y[base+tid] = value / denom;
 }
 

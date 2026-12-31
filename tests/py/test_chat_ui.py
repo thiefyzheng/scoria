@@ -488,12 +488,14 @@ def test_loader_sync_arch_bounds():
     r = js("""
 R = {
   nano: syncArchBounds('nemochonk', 65536, 8),
+  nanoLong: syncArchBounds('nemochonk', 1048576, 8),
   nanoSmall: syncArchBounds('nemochonk', 1024, 16),
   glimmer: syncArchBounds('muse-glimmer', 65536, 8),
   qwen: syncArchBounds('qwen4exp', 0, 0),
 };""")
-    assert r["nano"] == {"ctx": 2048, "kv": 0, "max": 2048}
-    assert r["nanoSmall"] == {"ctx": 1024, "kv": 0, "max": 2048}
+    assert r["nano"] == {"ctx": 65536, "kv": 0, "max": 524288}
+    assert r["nanoLong"] == {"ctx": 524288, "kv": 0, "max": 524288}
+    assert r["nanoSmall"] == {"ctx": 1024, "kv": 0, "max": 524288}
     assert r["glimmer"] == {"ctx": 65536, "kv": 8, "max": 1048576}
     assert r["qwen"] == {"ctx": 65536, "kv": 0, "max": 1048576}
 

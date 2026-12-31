@@ -302,6 +302,10 @@ def test_effort_of(monkeypatch):
     assert serve.effort_of({"reasoning_effort": "xhigh"}) == "xhigh"
     assert serve.effort_of({"reasoning_effort": "low", "reasoning": {"effort": "medium"}}) == "high"
     assert serve.effort_of({"reasoning_effort": "bogus"}) == "high"
+    monkeypatch.setattr(serve, "MODEL_ARCH", "nemochonk")
+    assert serve.effort_of({"reasoning_effort": "off"}) == "low"
+    assert serve.effort_of({"reasoning": {"effort": "none"}}) == "low"
+    assert serve.effort_of({"reasoning_effort": "xhigh"}) == "max"
 
 
 def test_sse_chunk_bytes_framing():
@@ -1136,22 +1140,38 @@ def test_dynamic_arch_switching_and_custom_path(monkeypatch, tmp_path):
     nano_idx = names.index("nano.gguf")
     glimmer_idx = names.index("glimmer.gguf")
 
-    # NemoChonk enforces ctx <= 2048 and kv == 0
-    assert _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 4096, "kv": 0}, hdr)[0] == 400
+    # NemoChonk enforces ctx <= 524288 and kv == 0
+    assert _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 524289, "kv": 0}, hdr)[0] == 400
     assert _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 2048, "kv": 8}, hdr)[0] == 400
 
     # Valid load into NemoChonk clears incompatible flags
-    code, res = _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 2048, "kv": 0}, hdr)
+    code, res = _http_call("POST", "/v1/scoria/loader", {"model": nano_idx, "ctx": 524288, "kv": 0, "nano_lookup": True}, hdr)
     assert code == 200 and res["loaded"] is True and res["arch"] == "nemochonk"
+    assert res["nano_lookup"] and "--nano-lookup" in engine.cmd and res["ctx"] == 524288
     assert serve.MODEL_ARCH == "nemochonk" and serve.A.model_id == "nemochonk-nano-95b-a7b"
     assert serve.THINK_O == 34 and serve.THINK_C == 35 and serve.STOPS == [10, 11]
     assert "--profile" not in engine.cmd and "--mtp" not in engine.cmd and "--dflash" not in engine.cmd and "--kv-stream" not in engine.cmd
 
-    # Switch to Muse Glimmer
+    # Switch to Muse Glimmer with one matching helper.
+    draft = _write_fake_gguf(mdir / "dflash-Muse-Glimmer-1.5-30B-Q4.gguf", "dflash")
+    assert engine.loader()["drafters"][glimmer_idx] == [draft.name]
     code, res = _http_call("POST", "/v1/scoria/loader", {"model": glimmer_idx, "ctx": 16384, "kv": 8}, hdr)
     assert code == 200 and res["arch"] == "muse-glimmer"
     assert serve.MODEL_ARCH == "muse-glimmer" and serve.A.model_id == "muse-glimmer-1.5-30b"
     assert serve.THINK_O == -1 and serve.STOPS == [20, 21]
+
+    assert "--nano-lookup" not in engine.cmd
+    assert res["drafter"] == draft.name
+    assert engine.cmd[engine.cmd.index("--dflash") + 1] == str(draft)
+    cfg = {"model": glimmer_idx, "ctx": 16384, "kv": 8}
+    engine.configure(dict(cfg, draft_mode="off"))
+    assert "--dflash" not in engine.cmd
+    other = _write_fake_gguf(mdir / "dflash-Muse-Glimmer-1.5-30B-Q8.gguf", "dflash")
+    with pytest.raises(ValueError, match="Multiple DFlash"):
+        engine.configure(cfg)
+    with pytest.raises(ValueError, match="unavailable"):
+        engine.configure(dict(cfg, draft_mode="../other.gguf"))
+    assert engine.configure(dict(cfg, draft_mode=other.name))["drafter"] == other.name
 
     # Invalid custom path rejected cleanly
     assert _http_call("POST", "/v1/scoria/loader", {"path": str(tmp_path / "missing.gguf"), "ctx": 4096, "kv": 0}, hdr)[0] == 400
@@ -1172,3 +1192,71 @@ def test_dynamic_arch_switching_and_custom_path(monkeypatch, tmp_path):
     assert "qwen.scoria" in res["models"] and res["model"] == res["models"].index("qwen.scoria")
     assert serve.MODEL_ARCH == "qwen4exp" and serve.A.model_id == "scoria-qwen4-35b-a3b"
     assert p_nano.exists()
+
+
+@pytest.mark.parametrize("oom", [False, True])
+def test_vision_batch_budget_order_and_duplicates(monkeypatch, oom):
+    np = pytest.importorskip("numpy")
+    calls = []
+
+    class Encoder:
+        def encode_images(self, images):
+            calls.append([img.width for img in images])
+            if oom and len(images) > 1:
+                raise RuntimeError("out of memory")
+            grids = [(1, 2, img.width // 128) for img in images]
+            return np.concatenate([np.full((img.width // 256, 2), img.width) for img in images]), grids
+
+        def trim_scratch(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "vision_5060m", types.SimpleNamespace(smart_resize=lambda h, w: (h, w)))
+    monkeypatch.setattr(serve, "VISION", Encoder())
+    monkeypatch.setattr(serve, "_VIS_EMB_CACHE", {})
+    monkeypatch.setattr(serve, "load_pil_image", lambda u: types.SimpleNamespace(height=1024, width=int(u)))
+    urls = ["256", "512", "256", "1024"]
+    for _ in range(2):
+        rows, grids = serve.encode_images_cached(urls)
+        assert rows[:, 0].tolist() == [256, 512, 512, 256, 1024, 1024, 1024, 1024]
+        assert [g[2] for g in grids] == [2, 4, 2, 8]
+    assert calls == [[256, 512]] + ([[256], [512]] if oom else []) + [[1024]]
+
+
+def test_vision_swap_resumes_after_init_failure(monkeypatch):
+    pytest.importorskip("numpy")
+    import threading
+    events = []
+    engine = types.SimpleNamespace(lock=threading.Lock(),
+                                   suspend_5060m=lambda n: events.append(("suspend", n)),
+                                   resume_5060m=lambda: events.append("resume"))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("vision init failed")
+
+    monkeypatch.setattr(serve, "_VIS_EMB_CACHE", {})
+    monkeypatch.setattr(serve, "ENGINE", engine)
+    monkeypatch.setattr(serve, "VISION", None)
+    monkeypatch.setattr(serve, "VISION_SWAP", 3)
+    monkeypatch.setattr(serve, "VisionEncoder5060M", fail)
+    with pytest.raises(RuntimeError, match="vision init failed"):
+        serve.encode_images_cached(["unused"])
+    assert events == [("suspend", 3), "resume"]
+
+
+def test_keepalive_during_prefill():
+    import threading
+    sent = threading.Event()
+
+    class Sink(FakeSock):
+        def write(self, data):
+            n = super().write(data)
+            sent.set()
+            return n
+
+    sock = Sink()
+    h = mk_handler(sock)
+    with h._keepalive(True, interval=0.01):
+        assert sent.wait(1)
+    frame = serve.http_chunk(b": keepalive\n\n")
+    assert sock.getvalue().replace(frame, b"") == b""
+    assert h._write_lock is None

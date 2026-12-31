@@ -1,0 +1,290 @@
+// TensorFold Nano DFlash2, native BF16 safetensors. Included inside nano.cpp
+// to share the engine's HIP stream and move-only device buffers.
+__global__ void nano_capture(const float* x, const float* w, float* dst) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    dst[c] = x[3*c] * w[0] + x[3*c+1] * w[1] + x[3*c+2] * w[2];
+}
+
+// One wave per output, sharing each weight row across the two prefill tokens.
+template<int Rows>
+__global__ void nano_draft_gemv(const uint16_t* w, const float* x, float* y, int k, int stride) {
+    const int lane = threadIdx.x & 31, n = blockIdx.x * 8 + (threadIdx.x >> 5);
+    float acc[Rows]{};
+    for (int i = lane * 8; i < k; i += 256) {
+        const uint4 v = *reinterpret_cast<const uint4*>(w + n*k + i);
+        const uint32_t bits[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[r] += __uint_as_float(bits[j] << 16) * x[r*k + i + 2*j];
+                acc[r] += __uint_as_float(bits[j] & 0xffff0000u) * x[r*k + i + 2*j + 1];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        for (int off = 16; off; off >>= 1) acc[r] += __shfl_xor(acc[r], off, 32);
+        if (!lane) y[r*stride + n] = acc[r];
+    }
+}
+
+// One 16x16 output tile per block. Split K over eight waves for occupancy.
+__global__ void nano_draft_gemm(const uint16_t* w, const float* x, float* y, int k, int stride) {
+    using b16x16 = short __attribute__((ext_vector_type(16)));
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, lr = lane & 15;
+    const int n = blockIdx.x * 16;
+    glimmer::f32x8 acc{};
+    for (int i = wave * 16; i < k; i += 128) {
+        b16x16 a, b;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint32_t u = __float_as_uint(x[lr*k + i + j]);
+            a[j] = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+        }
+        __builtin_memcpy(&b, w + (n + lr)*k + i, sizeof(b));
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+    }
+    __shared__ float partial[8][256];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) partial[wave][(2*j + lane/16)*16 + lr] = acc[j];
+    __syncthreads();
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += partial[i][tid];
+    y[(tid >> 4)*stride + n + lr] = sum;
+}
+
+__global__ void nano_draft_conv(float* out, const float* x, const float* dyn, const float* base, int side) {
+    constexpr int groups = kEmb / 16;
+    const int i = blockIdx.x * 256 + threadIdx.x, t = i / kEmb, c = i % kEmb;
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int tap = side * 4 + j;
+        if (t >= j) sum += x[i - j*kEmb] * (base[tap*kEmb + c] + dyn[(t*8 + tap)*groups + c/16]);
+    }
+    out[i] = sum;
+}
+
+struct NanoDraft {
+    static constexpr int H = kEmb, B = 16, FF = 12288, KV = 1024, HD = 128;
+    static constexpr int DYN = 8*H/16, QKV = H + 2*KV, RANK = 256;
+    static constexpr float eps = 1.e-6f;
+    static constexpr int taps[] = {0, 10, 19, 29, 39};
+
+    template<class T> struct Buffer : DevBuf {
+        explicit Buffer(size_t count = 0) : DevBuf(count*sizeof(T)) {}
+        T* data() const { return reinterpret_cast<T*>(p); }
+    };
+    using F = Buffer<float>;
+    using Half = Buffer<__half>;
+    using Codes = std::vector<uint16_t>;
+    struct Matrix {
+        Buffer<uint16_t> w;
+        int n, k;
+        void apply(hipStream_t st, const float* x, float* y, int m = B, int stride = 0) const {
+            if (!stride) stride = n;
+            if (m == 1) nano_draft_gemv<1><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
+            else if (m == 2) nano_draft_gemv<2><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
+            else if (m == B) nano_draft_gemm<<<n/16, 256, 0, st>>>(w.data(), x, y, k, stride);
+            else throw std::logic_error("Unsupported Nano DFlash2 batch");
+        }
+    };
+
+    static float decode(uint16_t code) {
+        uint32_t bits = uint32_t(code) << 16;
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    struct Reader {
+        std::ifstream file;
+        nlohmann::json header;
+        uint64_t base = 0, size = 0;
+        explicit Reader(const string& dir) : file(dir + "/model.safetensors", std::ios::binary | std::ios::ate) {
+            if (!file) throw std::runtime_error("Missing Nano DFlash2 model.safetensors in " + dir);
+            size = file.tellg();
+            uint64_t len = 0;
+            if (!file.seekg(0).read(reinterpret_cast<char*>(&len), 8) || len > 16*kMiB || len+8 > size)
+                throw std::runtime_error("Invalid Nano DFlash2 safetensors header");
+            base = len + 8;
+            string buf(len, ' ');
+            if (!file.read(buf.data(), len)) throw std::runtime_error("Truncated Nano DFlash2 header");
+            header = nlohmann::json::parse(buf);
+        }
+        Codes read(const string& name, const std::vector<int>& shape) {
+            const auto& tensor = header.at(name);
+            const auto& offsets = tensor.at("data_offsets");
+            const size_t count = std::accumulate(shape.begin(), shape.end(), size_t{1}, std::multiplies<size_t>());
+            const size_t bytes = count * sizeof(uint16_t);
+            const uint64_t start = offsets.at(0).get<uint64_t>(), end = offsets.at(1).get<uint64_t>();
+            if (tensor.at("dtype") != "BF16" || tensor.at("shape") != shape ||
+                start > end || end > size-base || end-start != bytes)
+                throw std::runtime_error("Invalid Nano DFlash2 tensor " + name);
+            Codes data(count);
+            if (!file.seekg(base + start).read(reinterpret_cast<char*>(data.data()), bytes))
+                throw std::runtime_error("Truncated Nano DFlash2 tensor " + name);
+            return data;
+        }
+        Matrix mat(const string& name, int n, int k) {
+            auto values = read(name + ".weight", {n, k});
+            Buffer<uint16_t> w(values.size());
+            HIPCK(hipMemcpy(w.p, values.data(), w.bytes, hipMemcpyHostToDevice));
+            return {std::move(w), n, k};
+        }
+        F vec(const string& name, const std::vector<int>& shape) {
+            auto values = read(name, shape);
+            Vec floats(values.size());
+            std::transform(values.begin(), values.end(), floats.begin(), decode);
+            F f(values.size());
+            HIPCK(hipMemcpy(f.p, floats.data(), f.bytes, hipMemcpyHostToDevice));
+            return f;
+        }
+    };
+
+    struct Layer {
+        Matrix q, k, v, o, gate, up, down, attn_conv, mlp_conv;
+        F q_norm, k_norm, attn_norm, mlp_norm, attn_base, mlp_base;
+        Half keys, values;
+        int window;
+        float theta;
+    } layers[5];
+    hipStream_t st;
+    Matrix fc, hidden;
+    Codes prev, next;
+    F enc_norm, out_norm;
+    F captured{2*5*H}, residual{B*H}, norm{B*H}, dyn{B*DYN}, conv{B*H};
+    F qkv{B*QKV}, qrot{B*H}, attn{B*H}, proj{B*H}, gu{B*2*FF}, mid{B*FF};
+    Half k_block{B*KV}, v_block{B*KV};
+
+    NanoDraft(const string& dir, int ctx, hipStream_t stream) : st(stream) {
+        std::ifstream config(dir + "/config.json");
+        if (!config) throw std::runtime_error("Missing Nano DFlash2 config.json in " + dir);
+        const auto cfg = nlohmann::json::parse(config);
+        const auto& draft = cfg.at("dflash_config");
+        if (cfg.at("hidden_size") != H || cfg.at("num_hidden_layers") != 5 ||
+            cfg.at("sliding_window") != 4096 || cfg.at("no_rope_layers") != std::vector<int>{4} ||
+            cfg.at("num_attention_heads") != 24 || cfg.at("num_key_value_heads") != 8 ||
+            cfg.at("head_dim") != HD || cfg.at("rope_theta") != 10000 ||
+            draft.at("block_size") != B || draft.at("mask_token_id") != 999 ||
+            draft.at("tap_mode") != "block_readout" ||
+            draft.at("target_layer_ids") != std::vector<int>(taps, taps+5) ||
+            draft.at("conv_group_size") != 16 || draft.at("conv_kernel_size") != 4 ||
+            draft.at("selector_top_k") != 32 || draft.at("selector_rank") != RANK)
+            throw std::runtime_error("Expected TensorFold NemoChonk Nano DFlash2 configuration");
+
+        Reader r(dir);
+        hidden = r.mat("candidate_selector.hidden_projection", RANK, H);
+        prev = r.read("candidate_selector.predecessor_codebook", {kVocab, RANK});
+        next = r.read("candidate_selector.successor_codebook", {kVocab, RANK});
+        fc = r.mat("fc", H, 5*H);
+        enc_norm = r.vec("hidden_norm.weight", {H});
+        out_norm = r.vec("norm.weight", {H});
+        for (int i = 0; i < 5; ++i) {
+            auto& l = layers[i];
+            const string p = "layers." + std::to_string(i) + ".";
+            l.attn_base = r.vec(p + "attention_conv.base_kernel", {2,4,H});
+            l.attn_conv = r.mat(p + "attention_conv.kernel_projection", DYN, H);
+            l.attn_norm = r.vec(p + "input_layernorm.weight", {H});
+            l.down = r.mat(p + "mlp.down_proj", H, FF);
+            l.gate = r.mat(p + "mlp.gate_proj", FF, H);
+            l.up = r.mat(p + "mlp.up_proj", FF, H);
+            l.mlp_base = r.vec(p + "mlp_conv.base_kernel", {2,4,H});
+            l.mlp_conv = r.mat(p + "mlp_conv.kernel_projection", DYN, H);
+            l.mlp_norm = r.vec(p + "post_attention_layernorm.weight", {H});
+            l.k_norm = r.vec(p + "self_attn.k_norm.weight", {HD});
+            l.k = r.mat(p + "self_attn.k_proj", KV, H);
+            l.o = r.mat(p + "self_attn.o_proj", H, H);
+            l.q_norm = r.vec(p + "self_attn.q_norm.weight", {HD});
+            l.q = r.mat(p + "self_attn.q_proj", H, H);
+            l.v = r.mat(p + "self_attn.v_proj", KV, H);
+            l.window = i == 4 ? ctx+B : 4096;
+            l.theta = i == 4 ? 0.f : 10000.f;
+            const size_t elements = size_t(l.window + glimmer::rewind_guard)*KV;
+            l.keys = Half(elements);
+            l.values = Half(elements);
+        }
+    }
+
+    void capture(int layer, int row, const float* streams, const float* hc_head_read) {
+        for (int i = 0; i < 5; ++i) {
+            if (layer == taps[i])
+                nano_capture<<<H/256, 256, 0, st>>>(streams, hc_head_read, captured.data() + (5*row+i)*H);
+        }
+    }
+
+    // Only the verified prefix is visible to propose(). A rejected row will
+    // be overwritten by the next real token at the same absolute position.
+    void inject(int pos, int rows) {
+        if (rows != 1 && rows != 2) throw std::logic_error("Invalid Nano DFlash2 injection size");
+        fc.apply(st, captured.data(), proj.data(), rows);
+        glimmer::rms_norm_f32<<<rows, 256, 0, st>>>(norm.data(), proj.data(), enc_norm.data(), H, eps);
+        for (auto& l : layers) {
+            l.k.apply(st, norm.data(), qkv.data(), rows, 2*KV);
+            l.v.apply(st, norm.data(), qkv.data()+KV, rows, 2*KV);
+            glimmer::dflash2_inject_kv<<<dim3(rows, 8), HD, 0, st>>>(
+                qkv.data(), 2*KV, l.k_norm.data(), l.keys.data(), l.values.data(),
+                8, HD, pos, l.window + glimmer::rewind_guard, l.theta, eps);
+        }
+    }
+
+    void begin_block(const F& weight, const Matrix& projection, const F& base) {
+        glimmer::rms_norm_f32<<<B, 256, 0, st>>>(norm.data(), residual.data(), weight.data(), H, eps);
+        projection.apply(st, norm.data(), dyn.data());
+        nano_draft_conv<<<B*H/256, 256, 0, st>>>(conv.data(), norm.data(), dyn.data(), base.data(), 0);
+    }
+    void end_block(const F& base) {
+        nano_draft_conv<<<B*H/256, 256, 0, st>>>(conv.data(), proj.data(), dyn.data(), base.data(), 1);
+        glimmer::residual_add_f32<<<B*H/256, 256, 0, st>>>(residual.data(), conv.data(), B*H);
+    }
+
+    float* propose(int pos, const float* host_embeddings) {
+        HIPCK(hipMemcpyAsync(residual.p, host_embeddings, residual.bytes, hipMemcpyHostToDevice, st));
+        for (auto& l : layers) {
+            begin_block(l.attn_norm, l.attn_conv, l.attn_base);
+            l.q.apply(st, conv.data(), qkv.data(), B, QKV);
+            l.k.apply(st, conv.data(), qkv.data()+H, B, QKV);
+            l.v.apply(st, conv.data(), qkv.data()+H+KV, B, QKV);
+            glimmer::dflash2_qkv_rope<<<dim3(B, 32), HD, 0, st>>>(
+                qkv.data(), QKV, l.q_norm.data(), l.k_norm.data(), qrot.data(), k_block.data(), v_block.data(),
+                24, 8, HD, pos, l.theta, eps);
+            glimmer::dflash2_attn_noncausal<<<dim3(24, B), HD, 0, st>>>(
+                qrot.data(), l.keys.data(), l.values.data(), k_block.data(), v_block.data(),
+                attn.data(), 24, 8, HD, pos, B, l.window, 1.f/std::sqrt(float(HD)));
+            l.o.apply(st, attn.data(), proj.data());
+            end_block(l.attn_base);
+
+            begin_block(l.mlp_norm, l.mlp_conv, l.mlp_base);
+            l.gate.apply(st, conv.data(), gu.data(), B, 2*FF);
+            l.up.apply(st, conv.data(), gu.data()+FF, B, 2*FF);
+            glimmer::swiglu_fused<<<B*FF/256, 256, 0, st>>>(mid.data(), gu.data(), B, FF);
+            l.down.apply(st, mid.data(), proj.data());
+            end_block(l.mlp_base);
+        }
+        // Slot zero is the anchor. Only project the first masked slot while
+        // the target's verifier handles one speculative candidate at a time.
+        glimmer::rms_norm_f32<<<1, 256, 0, st>>>(norm.data(), residual.data()+H, out_norm.data(), H, eps);
+        return norm.data();
+    }
+
+    int select(int anchor_tok, float* logits) {
+        float values[64], gate[RANK];
+        int ids[64];
+        hidden.apply(st, norm.data(), proj.data(), 1);
+        glimmer_top64(logits, 1, kVocab, gu.data(), FF, values, ids, st);
+        HIPCK(hipMemcpyAsync(gate, proj.p, sizeof(gate), hipMemcpyDeviceToHost, st));
+        HIPCK(hipStreamSynchronize(st));
+        for (int j = 0; j < RANK; ++j) gate[j] *= decode(prev[anchor_tok*RANK+j]);
+        int best = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (unsigned(ids[i]) >= kVocab) return -1;
+            float dot = 0;
+            for (int j = 0; j < RANK; ++j) dot += gate[j]*decode(next[ids[i]*RANK+j]);
+            values[i] += dot;
+            if (values[i] > values[best]) best = i;
+        }
+        return ids[best];
+    }
+};

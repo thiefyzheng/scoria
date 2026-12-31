@@ -106,8 +106,17 @@ textarea{flex:1;font:14.5px/1.5 var(--sans);resize:none;height:64px;padding:8px 
 <strong id="loaderTitle">Model settings</strong>
 <label>Model<select id="weights"></select></label>
 <label>Or custom model path<input id="customPath" type="text" placeholder="/path/to/model.gguf or .scoria"></label>
-<label>Context length (tokens)<input id="context" type="number" min="256" max="1048576" required></label>
+<label>Context length (tokens)<input id="context" list="ctxSizes" type="number" min="256" max="1048576" required></label>
+<datalist id="ctxSizes"><option value="2048">2K</option><option value="65536">64K</option><option value="262144">256K</option><option value="524288">512K</option></datalist>
+<div id="nanoPanel" hidden>
+<label>Speculative decoding<select id="nanoLookup"><option value="off">Off</option><option value="lookup">Prompt lookup (experimental)</option></select></label>
+<small>Lookup tries repeated text. Longer contexts reserve more GPU memory and can slow down generation. 256K uses 5 GiB for attention, 512K uses 10 GiB.</small>
+</div>
 <label>KV cache precision<select id="precision"><option value="0">Auto</option><option value="8">8 bit</option><option value="16">16 bit</option></select></label>
+<div id="draftPanel" hidden>
+<label>Acceleration<select id="draftMode"></select></label>
+<small id="draftHint"></small>
+</div>
 <output id="loadStatus" aria-live="polite"></output>
 <div class="actions"><button type="button" id="closeLoader">Close</button><button class="primary" id="applyModel">Load model</button></div>
 </form></dialog>
@@ -213,7 +222,7 @@ function loaderPayload(modelVal,customPath,ctxVal,kvVal){
 function shouldAutoOpenLoader(data){
   return !!(data&&data.loaded===false&&Number(data.model)<0)}
 function syncArchBounds(arch,ctxVal,kvVal){
-  if(arch==='nemochonk')return {ctx:Math.min(Number(ctxVal)||2048,2048),kv:0,max:2048};
+  if(arch==='nemochonk')return {ctx:Math.min(Number(ctxVal)||2048,524288),kv:0,max:524288};
   return {ctx:Number(ctxVal)||65536,kv:Number(kvVal)||0,max:1048576}}
 // ---- end pure stream helpers ----
 if(typeof document!=='undefined'){
@@ -222,14 +231,37 @@ let history=[],busy=false,ctl=null,chatGen=0;
 const byId=id=>document.getElementById(id);
 const loader=byId('loader'),weights=byId('weights'),customPath=byId('customPath'),context=byId('context'),
   precision=byId('precision'),loadStatus=byId('loadStatus'),applyModel=byId('applyModel');
-let loading=false,modelArches=[];
+const draftMode=byId('draftMode'),draftPanel=byId('draftPanel');
+let loading=false,modelArches=[],loaderState={};
+function updateDraftHint(){
+  const files=loaderState.drafters?.[weights.value]||[];
+  const custom=customPath.value.trim();
+  const ambiguous=!custom&&files.length>1&&draftMode.value==='auto';
+  applyModel.disabled=loading||ambiguous;
+  byId('draftHint').textContent=draftMode.value==='off'?'Standard decoding uses less GPU memory.':
+    custom?'Checks for a DFlash file alongside Glimmer when loading.':
+    ambiguous?'Choose a DFlash file or select Off.':
+    !files.length?'Standard decoding. To enable DFlash, put the matching drafter GGUF beside the model.':
+    'Will use '+(draftMode.value==='auto'?files[0]:draftMode.value);
+}
+draftMode.onchange=updateDraftHint;
 function applyArchForSelection(){
   const idx=Number(weights.value),arch=(!customPath.value.trim()&&idx>=0&&idx<modelArches.length)?modelArches[idx]:'';
+  byId('nanoPanel').hidden=arch!=='nemochonk';
+  byId('nanoLookup').value=idx===loaderState.model&&loaderState.nano_lookup?'lookup':'off';
+  precision.options[1].disabled=precision.options[2].disabled=arch==='nemochonk';
+  draftPanel.hidden=!loaderState.web_drafting||!(arch==='muse-glimmer'||customPath.value.trim());
+  const files=customPath.value.trim()?[]:loaderState.drafters?.[idx]||[];
+  draftMode.replaceChildren(new Option('Automatic (recommended)','auto'),
+    ...files.map(f=>new Option(f,f)),new Option('Off','off'));
+  if(!customPath.value.trim()&&idx===loaderState.model)draftMode.value=loaderState.draft_mode||'auto';
+  updateDraftHint();
   const b=syncArchBounds(arch,context.value,precision.value);
   context.max=String(b.max);
   if(arch==='nemochonk'){context.value=String(b.ctx);precision.value='0'}
 }
 function applyLoaderData(data,clearPath){
+  loaderState=data;
   const list=Array.isArray(data.models)?data.models:[];
   modelArches=Array.isArray(data.arches)?data.arches:[];
   weights.replaceChildren(...list.map((name,i)=>new Option(name,i)));
@@ -247,7 +279,10 @@ function applyLoaderData(data,clearPath){
     applyArchForSelection();
     loadStatus.className='';
     loadStatus.textContent=(data.loaded?'Loaded':'Unloaded')+' · '+data.ctx.toLocaleString()+' tokens. Changes apply to all chats.';
-    byId('openLoader').textContent='Model';
+    const glimmer=data.loaded&&data.arch==='muse-glimmer'&&data.web_drafting;
+    if(data.loaded&&data.nano_lookup)loadStatus.textContent+=' Prompt lookup enabled.';
+    if(glimmer)loadStatus.textContent+=data.drafter?' DFlash loaded · '+data.drafter:' DFlash is off.';
+    byId('openLoader').textContent=glimmer?(data.drafter?'Model · DFlash':'Model · Standard'):'Model';
     byId('openLoader').title=list[data.model]||'';
   }
 }
@@ -256,13 +291,15 @@ async function modelSettings(save){
   let editable=save;
   loading=true;
   const config=save?loaderPayload(weights.value,customPath.value,context.value,precision.value):null;
+  if(save&&!byId('nanoPanel').hidden)config.nano_lookup=byId('nanoLookup').value==='lookup';
+  if(save&&!draftPanel.hidden)config.draft_mode=draftMode.value;
   if(save&&!config.path&&(!Number.isInteger(config.model)||config.model<0)){
     loading=false;
     loadStatus.className='err';
     loadStatus.textContent='Select a model or enter a custom model path.';
     return;
   }
-  for(const field of [weights,customPath,context,precision,applyModel])field.disabled=true;
+  for(const field of [weights,customPath,context,precision,draftMode,byId('nanoLookup'),applyModel])field.disabled=true;
   loadStatus.className='';
   loadStatus.textContent=save?'Loading model…':'Reading settings…';
   try{
@@ -276,7 +313,8 @@ async function modelSettings(save){
     loadStatus.className='err';loadStatus.textContent=err.message;
   }finally{
     loading=false;
-    for(const field of [weights,customPath,context,precision,applyModel])field.disabled=!editable;
+    for(const field of [weights,customPath,context,precision,draftMode,byId('nanoLookup'),applyModel])field.disabled=!editable;
+    if(editable)updateDraftHint();
   }
 }
 byId('openLoader').onclick=()=>{loader.showModal();modelSettings(false)};
@@ -289,8 +327,8 @@ byId('settings').onsubmit=e=>{e.preventDefault();modelSettings(true)};
     const r=await fetch('/v1/scoria/loader',{cache:'no-store'});
     if(!r.ok)return;
     const data=await r.json();
+    applyLoaderData(data,false);
     if(shouldAutoOpenLoader(data)){
-      applyLoaderData(data,false);
       if(!loader.open)loader.showModal();
     }
   }catch(_){}

@@ -1,5 +1,6 @@
 """Glimmer image projection via the optional llama.cpp mtmd adapter."""
 from collections import OrderedDict
+from contextlib import contextmanager
 import ctypes as C
 import glob
 import hashlib
@@ -47,18 +48,23 @@ class GlimmerVision:
         lib.glimmer_vision_error.restype = C.c_char_p
         lib.glimmer_vision_free.argtypes = [C.c_void_p]
         lib.glimmer_vision_free.restype = None
-        lib.glimmer_vision_init.argtypes = [C.c_char_p, C.c_char_p, C.c_bool, C.POINTER(C.c_int)]
-        lib.glimmer_vision_init.restype = C.c_void_p
+        init = lib.glimmer_vision_init_xtx if device == "xtx" else lib.glimmer_vision_init
+        init.argtypes = [C.c_char_p, C.c_char_p, C.c_bool, C.POINTER(C.c_int)]
+        init.restype = C.c_void_p
         lib.glimmer_vision_encode.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.POINTER(C.c_int)]
         lib.glimmer_vision_encode.restype = C.POINTER(C.c_float)
         width = C.c_int()
-        self.ctx = lib.glimmer_vision_init(os.fsencode(target), os.fsencode(projector), device == "5060m",
-                                         C.byref(width))
+        self.ctx = init(os.fsencode(target), os.fsencode(projector), device in ("5060m", "xtx"), C.byref(width))
         if not self.ctx:
             raise RuntimeError(lib.glimmer_vision_error().decode())
         self._finalizer = weakref.finalize(self, lib.glimmer_vision_free, self.ctx)
         self.width = width.value
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        # Older adapters continue to release after every image.
+        self._batch = getattr(lib, "glimmer_vision_xtx_batch", None) if device == "xtx" else None
+        if self._batch is not None:
+            self._batch.argtypes = [C.c_void_p, C.c_bool]
+            self._batch.restype = None
         self.cache = OrderedDict()
         self.hash_cache = {}
         self.url_cache = {}
@@ -66,7 +72,7 @@ class GlimmerVision:
         self.ram_cache_bytes = max(0, int(os.environ.get("SCORIA_VISION_CACHE_MB", "4096"))) * 1024**2
         self.disk_cache_bytes = max(0, int(os.environ.get("SCORIA_VISION_DISK_CACHE_MB", "16384"))) * 1024**2
         self.disk_cache_dir = os.path.join(tempfile.gettempdir(), "scoria-glimmer-vision-cache")
-        self.proj_tag = _projector_tag(projector)
+        self.proj_tag = _projector_tag(projector) + ("_xtx" if device == "xtx" else "")
 
     def close(self):
         lock = getattr(self, "lock", None)
@@ -249,6 +255,20 @@ class GlimmerVision:
             self.url_cache[url_key] = key
         return rows, row_hash
 
+    @contextmanager
+    def _image_group(self, count):
+        batch = getattr(self, "_batch", None)
+        if count < 2 or batch is None:
+            yield
+            return
+        # Keep close() and other requests out until the text GPU is free.
+        with self.lock:
+            batch(self.ctx, True)
+            try:
+                yield
+            finally:
+                batch(self.ctx, False)
+
     def prepare_urls(self, prompt, urls, loader, ctx, on_progress=None):
         urls = list(urls)
         total = len(urls)
@@ -258,7 +278,7 @@ class GlimmerVision:
         sizes = []
         f = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="scoria_glimmer_", delete=False)
         try:
-            with f:
+            with f, self._image_group(total):
                 for i, url in enumerate(urls):
                     rows, row_hash = self.encode_url(url, loader)
                     sizes.append(len(rows))
@@ -281,7 +301,7 @@ class GlimmerVision:
         sizes = []
         f = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="scoria_glimmer_", delete=False)
         try:
-            with f:
+            with f, self._image_group(prompt.count(self.tokens[1])):
                 for image in images:
                     rows = self.encode(image)
                     sizes.append(len(rows))

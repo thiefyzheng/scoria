@@ -999,6 +999,7 @@ int main(int argc, char** argv) {
     scoria::ModelOptions opt;
     opt.max_ctx = 65536;
     opt.lock_ple = true;
+    bool nano_lookup = false;
     int kmax = 0;
     PrefixCache cache;
     bool ctx_set = false, kv_set = false, cache_g_set = false;
@@ -1020,6 +1021,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--kv-cache-g")) { opt.kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
         else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
         else if (!strcmp(argv[i], "--mtp")) kmax = atoi(need_arg(i, "--mtp"));
+        else if (!strcmp(argv[i], "--nano-lookup")) nano_lookup = true;
         else if (!strcmp(argv[i], "--dflash")) opt.dflash_dir = need_arg(i, "--dflash");
         else if (!strcmp(argv[i], "--draft-vocab")) opt.draft_vocab = need_arg(i, "--draft-vocab");
         else if (!strcmp(argv[i], "--cache-mb")) cache.budget_bytes = (size_t)std::max(0, atoi(need_arg(i, "--cache-mb"))) << 20;
@@ -1043,7 +1045,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (scoria::peek_arch(pack) == "nemochonk") {
-        return scoria::serve_nano(pack, ctx_set ? opt.max_ctx : 2048, poll_cancel);
+        return scoria::serve_nano(pack, ctx_set ? opt.max_ctx : 2048, poll_cancel, nano_lookup, opt.dflash_dir.c_str());
     }
     if (scoria::peek_arch(pack) == "muse-glimmer") {
         return serve_glimmer(pack, opt.max_ctx, opt.kv_bits, opt.dflash_dir);

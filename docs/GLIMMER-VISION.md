@@ -69,3 +69,30 @@ is present). Startup fails if the requested device is absent. Use
 `--no-vision` for text only. Check `/v1/models` for the vision capability.
 Pi's Scoria model entry should list both `text` and `image` as inputs when
 vision is enabled. Send images as OpenAI image_url content parts with data URLs.
+
+## Sharing a single RX 7900 XTX
+
+Build the Vulkan adapter above and start with `--vision-device xtx`. Leave
+at least 3 GiB free for vision. Reduce the text context or choose CPU vision
+if the adapter reports insufficient memory. The projector loads on the first
+embedding cache miss, handles all remaining images in that request, then
+releases its Vulkan context before text processing resumes. This includes
+time spent fetching subsequent remote images, so prefer data URLs. Fully
+cached requests skip the upload. A single uncached image still pays for
+one upload. Rebuild `scoria_glimmer_vision` after updating the Python
+frontend to enable grouping with an older installation.
+
+To compare both modes on the same adapter with RAM and disk caches off,
+run the following command while the GPU is idle.
+
+```sh
+python bench/glimmer_vision_hot.py "$MODEL" "$PROJECTOR"
+```
+
+On an RX 7900 XTX with a Q8_0 projector, four synthetic images at mixed
+resolutions took 4.380 s with separate loads and 1.482 s with grouping
+(2.96× in one run). Prompt IDs, row hashes and embedding bytes matched
+exactly. A cold single image took 1.582 s. The driver reported about
+1,996 MiB used immediately after release and 35–36 MiB one second later
+for both single and grouped calls, versus 26 MiB before the first encode.
+The benchmark measures image preparation alone, without the HIP text worker.

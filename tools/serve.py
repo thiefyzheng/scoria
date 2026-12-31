@@ -11,6 +11,8 @@ usage: serve.py PACK [--port 8090] [--ctx 65536] [--model-dir DIR] [--log FILE] 
 """
 import argparse, base64, contextlib, hashlib, io, json, os, re, shlex, signal, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
 from functools import cached_property
+from collections import deque
+from itertools import islice
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -50,12 +52,13 @@ def build_parser():
                          "ram32 (32 GiB host RAM: no PLE mlock + VRAM-only 65K INT8 KV)")
     ap.add_argument("--ctx", type=int, default=None,
                     help="max context length (default 65536, or 262144 with --profile iq5|q5-stream|q5k-max|desktop)")
+    ap.add_argument("--nano-lookup", action="store_true", help="experimental Nano prompt-lookup speculation")
     ap.add_argument("--kv", type=int, default=0, help="KV cache precision in bits (8, 16, or 0 for auto)")
     ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
                     help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
     ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
     ap.add_argument("--mtp", type=int, default=None, help="speculative decoding MTP draft depth K")
-    ap.add_argument("--dflash", default="", help="path to DFlash-2 drafter GGUF (for Muse Glimmer 1.5)")
+    ap.add_argument("--dflash", default="", help="Glimmer draft GGUF or experimental Nano DFlash2 directory")
     ap.add_argument("--draft-vocab", default=os.path.join(ROOT, "data", "draft-vocab", "qwen4-mtp.txt"),
                     help="MTP draft vocabulary file (used with --mtp; the shipped one makes --profile iq5 with MTP fit "
                          "in 24 GiB; pass '' for the full head)")
@@ -82,8 +85,8 @@ def build_parser():
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
                     help="enable vision encoder (CPU by default; pass --vision-device cuda for an auxiliary CUDA GPU)")
     ap.add_argument("--mmproj", help="Glimmer vision projector GGUF (default: single sibling mmproj-Muse-Glimmer*.gguf)")
-    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda", "5060m"],
-                    help="vision encoder device: cpu (recommended for single-GPU RX 7900 XTX) or cuda (Qwen), 5060m (Glimmer via ggml)")
+    ap.add_argument("--vision-device", default="cpu", choices=["cpu", "cuda", "5060m", "xtx"],
+                    help="vision encoder device: cpu (recommended for single-GPU RX 7900 XTX) or cuda (Qwen), 5060m or on-demand xtx (Glimmer)")
     ap.add_argument("--vision-mode", default="bf16", choices=["bf16", "fp8", "nvfp4"],
                     help="CUDA vision encoder precision (when --vision-device cuda)")
     ap.add_argument("--vision-lib", default="",
@@ -292,10 +295,20 @@ def web_models():
     return models
 
 
+def glimmer_drafters(pack):
+    """Only consider local Glimmer helpers, never another model's drafter."""
+    from pathlib import Path
+
+    return sorted(str(p) for p in Path(pack).parent.glob("dflash-Muse-Glimmer-1.5-30B-*.gguf")
+                  if not p.is_symlink() and p.is_file() and _peek_gguf_arch(p) == "dflash")
+
+
 class Engine:
     @staticmethod
     def command(args):
         cmd = [args.engine_bin, args.pack]
+        if getattr(args, "nano_lookup", False):
+            cmd.append("--nano-lookup")
         if args.profile:
             cmd += ["--profile", args.profile]
         if args.ctx is not None:
@@ -337,6 +350,8 @@ class Engine:
         self.phase_detail = {}
         self.last_drained = None   # set by _drain_locked() from the cancelled pass's closing D line (think budget)
         self._custom_models = []
+        self.web_drafting = A.no_model and "--dflash" not in shlex.split(A.engine_args)
+        self.draft_mode = "auto"
         if A.pack and not A.lazy_load:
             with self.lock:
                 self._start_locked()
@@ -362,8 +377,14 @@ class Engine:
         pack, ctx, kv = A.pack, A.ctx, A.kv
         models = self.models
         idx = models.index(pack) if (pack is not None and pack in models) else -1
-        return dict(models=[os.path.basename(p) for p in models],
-                    arches=[_model_arch(p) for p in models],
+        arches = [_model_arch(p) for p in models]
+        candidates = [[os.path.basename(d) for d in glimmer_drafters(p)]
+                      if self.web_drafting and arch == "muse-glimmer" else []
+                      for p, arch in zip(models, arches)]
+        return dict(models=[os.path.basename(p) for p in models], arches=arches,
+                    nano_lookup=getattr(A, "nano_lookup", False),
+                    web_drafting=self.web_drafting, drafters=candidates, draft_mode=self.draft_mode,
+                    drafter=os.path.basename(A.dflash) if A.dflash else None,
                     model=idx, ctx=ctx, kv=kv, loaded=self.is_loaded(),
                     pack=pack, arch=(MODEL_ARCH if pack else None))
 
@@ -371,6 +392,8 @@ class Engine:
         if not isinstance(body, dict):
             raise ValueError("Expected JSON object with ctx, kv, and model or path")
         allowed = {"model", "ctx", "kv", "path"}
+        if self.web_drafting:
+            allowed.update(("draft_mode", "nano_lookup"))
         if not set(body).issubset(allowed) or not {"ctx", "kv"}.issubset(body):
             raise ValueError("Expected integer model, ctx and kv")
         if type(body["ctx"]) is not int or type(body["kv"]) is not int:
@@ -402,14 +425,17 @@ class Engine:
         target_arch = _model_arch(pack)
         if target_arch not in SUPPORTED_ARCHES:
             raise ValueError(f"Unsupported model architecture: {target_arch or 'unknown'}")
-        if target_arch == "nemochonk" and (ctx > 2048 or kv):
-            raise ValueError("NemoChonk requires automatic KV precision and at most 2048 tokens")
+        if target_arch == "nemochonk" and (ctx > 524288 or kv):
+            raise ValueError("NemoChonk requires automatic KV precision and at most 524288 tokens")
         if not 256 <= ctx <= 1048576 or kv not in (0, 8, 16):
             raise ValueError("Invalid model, context or KV precision")
         if {"--ctx", "--kv"}.intersection(shlex.split(A.engine_args)):
             raise ValueError("Move --ctx and --kv out of --engine-args to use the loader")
         args = argparse.Namespace(**vars(A))
         args.pack, args.ctx, args.kv = pack, ctx, kv
+        if type(body.get("nano_lookup", False)) is not bool:
+            raise ValueError("nano_lookup must be a boolean")
+        args.nano_lookup = target_arch == "nemochonk" and body.get("nano_lookup", False)
         if target_arch == "nemochonk":
             args.profile = None
             args.dflash = ""
@@ -421,6 +447,19 @@ class Engine:
         elif target_arch == "qwen4exp" and MODEL_ARCH != "qwen4exp":
             args.dflash = ""
             args.mmproj = None
+        mode = body.get("draft_mode", "auto")
+        if self.web_drafting and target_arch == "muse-glimmer":
+            choices = glimmer_drafters(pack)
+            if mode == "auto":
+                if len(choices) > 1:
+                    raise ValueError("Multiple DFlash files found. Select one or turn acceleration off.")
+                args.dflash = choices[0] if choices else ""
+            elif mode == "off":
+                args.dflash = ""
+            else:
+                args.dflash = next((p for p in choices if os.path.basename(p) == mode), "")
+                if not args.dflash:
+                    raise ValueError("DFlash file unavailable. Reopen model settings.")
         cmd = self.command(args)
         need_runtime = (A.pack is None or target_arch != MODEL_ARCH
                         or (pack != A.pack and target_arch != "qwen4exp"))
@@ -440,6 +479,7 @@ class Engine:
                         self._start_locked()
                     raise
                 A.pack, A.ctx, A.kv = pack, ctx, kv
+                A.nano_lookup = args.nano_lookup
                 A.profile, A.dflash, A.mtp = args.profile, args.dflash, args.mtp
                 A.kv_stream, A.mmproj = args.kv_stream, args.mmproj
                 if runtime is not None:
@@ -451,6 +491,7 @@ class Engine:
                     self._custom_models.append(pack)
             else:
                 self._start_locked()
+            self.draft_mode = mode if target_arch == "muse-glimmer" else "auto"
             return self.loader()
 
     def set_phase(self, phase, detail=None):
@@ -696,59 +737,76 @@ _VIS_EMB_CACHE = {}  # sha256(url) -> (np.ndarray [n_tok, 2048], (t, gh, gw))
 _VIS_CPU_FALLBACK = None
 
 
-def encode_images_cached(urls):
+def _encode_vision_batch(enc, images):
+    """Split on memory pressure before falling back to CPU for one image."""
     global _VIS_CPU_FALLBACK
-    import numpy as np
-    out_emb, out_grids, miss_idx, miss_imgs = [None] * len(urls), [None] * len(urls), [], []
-    keys = [hashlib.sha256(u.encode("utf-8", "ignore")).hexdigest() for u in urls]
-    for i, (u, k) in enumerate(zip(urls, keys)):
-        hit = _VIS_EMB_CACHE.get(k)
-        if hit is not None:
-            out_emb[i], out_grids[i] = hit
-        else:
-            miss_idx.append(i)
-            miss_imgs.append(load_pil_image(u))
-    if miss_imgs:
-        # Encode one image at a time (ViT attention is strictly per-image via cu_seqlens) so multi-image
-        # conversations never blow past 5060M scratch VRAM; fall back to CPU encoder if CUDA OOMs.
-        def _encode_one(enc, img):
-            try:
-                e, g = enc.encode_images([img])
-                enc.trim_scratch()
-                return e, g[0]
-            except Exception as ex:
-                if "out of memory" in str(ex).lower() or "scoria_vision_forward" in str(ex):
-                    enc.trim_scratch()
-                    print(f"5060M vision OOM ({ex}); falling back to CPU vision for this image", file=sys.stderr, flush=True)
-                    global _VIS_CPU_FALLBACK
-                    if _VIS_CPU_FALLBACK is None:
-                        _VIS_CPU_FALLBACK = VisionEncoderCPU(A.model_dir, A.pack)
-                    e, g = _VIS_CPU_FALLBACK.encode_images([img])
-                    return e, g[0]
-                raise
+    try:
+        embeds, grids = enc.encode_images(images)
+    except Exception as ex:
+        if "out of memory" not in str(ex).lower() and "scoria_vision_forward" not in str(ex):
+            raise
+        enc.trim_scratch()
+        if len(images) > 1:
+            mid = len(images) // 2
+            yield from _encode_vision_batch(enc, images[:mid])
+            yield from _encode_vision_batch(enc, images[mid:])
+            return
+        if isinstance(enc, VisionEncoderCPU):
+            raise
+        if _VIS_CPU_FALLBACK is None:
+            _VIS_CPU_FALLBACK = VisionEncoderCPU(A.model_dir, A.pack)
+        embeds, grids = _VIS_CPU_FALLBACK.encode_images(images)
+    else:
+        enc.trim_scratch()
+    sizes = [int(t * h * w) // 4 for t, h, w in grids]
+    if len(grids) != len(images) or sum(sizes) != len(embeds):
+        raise ValueError("Vision embedding count does not match image grids")
+    start = 0
+    for size, grid in zip(sizes, grids):
+        yield embeds[start:start + size].copy(), grid
+        start += size
 
-        if VISION is not None:
-            for idx, img in zip(miss_idx, miss_imgs):
-                sl, grid = _encode_one(VISION, img)
-                out_emb[idx], out_grids[idx] = sl.copy(), grid
+
+def encode_images_cached(urls):
+    import numpy as np
+    keys = [hashlib.sha256(u.encode("utf-8", "ignore")).hexdigest() for u in urls]
+    results = {k: _VIS_EMB_CACHE[k] for k in keys if k in _VIS_EMB_CACHE}
+    missing = {k: u for k, u in zip(keys, urls) if k not in results}
+
+    def encode(enc):
+        from vision_5060m import smart_resize
+
+        def flush(batch):
+            for key, result in zip(batch, _encode_vision_batch(enc, list(batch.values())), strict=True):
                 if len(_VIS_EMB_CACHE) >= 64:
                     _VIS_EMB_CACHE.pop(next(iter(_VIS_EMB_CACHE)))
-                _VIS_EMB_CACHE[keys[idx]] = (out_emb[idx], grid)
+                results[key] = _VIS_EMB_CACHE[key] = result
+
+        # Keep each batch within one full-resolution image's patch budget.
+        batch, pixels = {}, 0
+        for key, url in missing.items():
+            img = load_pil_image(url)
+            h, w = smart_resize(img.height, img.width)
+            if batch and pixels + h * w > 1048576:
+                flush(batch)
+                batch, pixels = {}, 0
+            batch[key] = img
+            pixels += h * w
+        if batch:
+            flush(batch)
+
+    if missing:
+        if VISION is not None:
+            encode(VISION)
         else:
             with ENGINE.lock:
                 ENGINE.suspend_5060m(VISION_SWAP)
-                enc = VisionEncoder5060M(A.model_dir, VISION_LIB, mode=A.vision_mode)
                 try:
-                    for idx, img in zip(miss_idx, miss_imgs):
-                        sl, grid = _encode_one(enc, img)
-                        out_emb[idx], out_grids[idx] = sl.copy(), grid
-                        if len(_VIS_EMB_CACHE) >= 64:
-                            _VIS_EMB_CACHE.pop(next(iter(_VIS_EMB_CACHE)))
-                        _VIS_EMB_CACHE[keys[idx]] = (out_emb[idx], grid)
+                    with contextlib.closing(VisionEncoder5060M(A.model_dir, VISION_LIB, mode=A.vision_mode)) as enc:
+                        encode(enc)
                 finally:
-                    enc.close()
-                ENGINE.resume_5060m()
-    return np.concatenate(out_emb, axis=0), out_grids
+                    ENGINE.resume_5060m()
+    return np.concatenate([results[k][0] for k in keys], axis=0), [results[k][1] for k in keys]
 
 
 def extract_content_and_images(content, images_out):
@@ -798,8 +856,12 @@ def effort_of(body):
     e = body.get("reasoning_effort")
     if isinstance(body.get("reasoning"), dict):
         e = body["reasoning"].get("effort", e)
-    if MODEL_ARCH == "nemochonk" and e == "max":
-        return e
+    if MODEL_ARCH == "nemochonk":
+        # The Nano preview template has no disabled mode. Use its lowest
+        # supported effort for clients that request none/off.
+        levels = {"off": "low", "none": "low", "minimal": "low", "low": "low",
+                  "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+        return levels.get(e, levels.get(A.effort, "high"))
     if e is None:
         return A.effort
     return {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh",
@@ -1323,8 +1385,8 @@ def _load_runtime_state(pack, target_arch, args):
             "model_id": DEFAULT_MODEL_IDS["muse-glimmer"] if args.model_id in _AUTO_MODEL_IDS else args.model_id,
             "vision": vis, "vision_lib": "", "vision_swap": 0,
         }
-    if args.vision_device == "5060m" or args.mmproj:
-        raise ValueError("--mmproj and --vision-device 5060m require Glimmer")
+    if args.vision_device in ("5060m", "xtx") or args.mmproj:
+        raise ValueError("--mmproj and --vision-device 5060m/xtx require Glimmer")
     from transformers import AutoTokenizer
     allow_optional_tokenizer_imports()
     tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
@@ -1350,7 +1412,8 @@ def _load_runtime_state(pack, target_arch, args):
 
 def _apply_runtime_state(rt):
     global TOK, Q, GEN, THINK_O, THINK_C, TOOL_O, TOOL_CALL_O, TOOL_CALL_C, THINK_BUDGET_IDS
-    global MODEL_ARCH, STOPS, VISION, VISION_LIB, VISION_SWAP
+    global MODEL_ARCH, STOPS, VISION, VISION_LIB, VISION_SWAP, _VIS_CPU_FALLBACK
+    _VIS_CPU_FALLBACK = None
     MODEL_ARCH = rt["arch"]
     TOK = rt["tok"]
     Q = rt["q"]
@@ -1393,10 +1456,13 @@ def init(argv=None):
         ENGINE = Engine()
         return
     arch = _model_arch(A.pack)
+    if A.nano_lookup and arch != "nemochonk":
+        raise ValueError("--nano-lookup requires Nano")
     if arch == "nemochonk":
-        if A.dflash or A.mtp or A.profile or A.kv or A.mmproj or A.kv_stream:
+        if (A.dflash and A.nano_lookup) or A.mtp or A.profile or A.kv or A.mmproj or A.kv_stream:
             raise ValueError("NemoChonk requires the default text-only engine settings")
-        A.ctx = min(A.ctx, 2048)
+        if A.ctx > 524288:
+            raise ValueError("Nano supports up to 524288 tokens")
         _apply_runtime_state(_load_runtime_state(A.pack, "nemochonk", A))
         ENGINE = Engine()
         return
@@ -1412,6 +1478,71 @@ def log(rec):
     os.makedirs(os.path.dirname(os.path.abspath(A.log)), exist_ok=True)
     with open(A.log, "a") as f:
         f.write(json.dumps(rec) + "\n")
+
+
+def _render_chat(body):
+    msgs, images = norm_messages(body.get("messages", []))
+    tools = [] if body.get("tool_choice") == "none" else body.get("tools") or []
+    stop = norm_stop(body.get("stop"))
+    effort = effort_of(body)
+    if MODEL_ARCH == "nemochonk" and images:
+        raise ValueError("NemoChonk supports text chat only")
+    prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
+                                     return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
+    if prompt and isinstance(prompt[0], list):
+        prompt = prompt[0]
+    return msgs, images, tools, stop, effort, prompt
+
+
+class NanoPrefillQueue:
+    """Group concurrent requests in FIFO order. Each handler owns its own socket."""
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.pending = deque()
+
+    def plan(self, group):
+        prompts = []
+        for item in group:
+            item["tokenizer"] = TOK
+            try:
+                item["rendered"] = _render_chat(item["body"])
+                prompts.append(item["rendered"][-1])
+            except Exception:
+                # The owning HTTP handler returns the normal validation error.
+                return
+        limit = min(map(len, prompts)) - 1
+        shared = 0
+        while shared < limit and all(p[shared] == prompts[0][shared] for p in prompts[1:]):
+            shared += 1
+        if shared >= 16:
+            for item in group[:-1]:
+                item["prefix"] = shared
+
+    @contextlib.contextmanager
+    def turn(self, body):
+        item = {"body": body}
+        with self.cv:
+            self.pending.append(item)
+            self.cv.notify_all()
+        try:
+            with self.cv:
+                self.cv.wait_for(lambda: self.pending[0] is item)
+                if "tokenizer" not in item:
+                    self.cv.wait_for(lambda: len(self.pending) >= 8, timeout=0.005)
+                    group = list(islice(self.pending, 8))
+                else:
+                    group = []
+            with REQUEST_LOCK:
+                if MODEL_ARCH == "nemochonk" and len(group) > 1:
+                    self.plan(group)
+                yield item if item.get("tokenizer") is TOK else {}
+        finally:
+            with self.cv:
+                self.pending.popleft()
+                self.cv.notify_all()
+
+
+NANO_QUEUE = NanoPrefillQueue()
 
 
 class H(BaseHTTPRequestHandler):
@@ -1439,6 +1570,8 @@ class H(BaseHTTPRequestHandler):
             self._client_gone()
 
     def do_GET(self):
+        if self.path == "/api/scoria/instance" and A.no_model:
+            return self._json(200, {"service": "scoria-loader", "host": A.host})
         if self.path == "/v1/scoria/loader":
             return self._json(200, ENGINE.loader())
         if self.path.rstrip("/") in ("/v1/models", "/models"):
@@ -1499,27 +1632,20 @@ class H(BaseHTTPRequestHandler):
             return self._json(400, {"error": {"message": f"bad request body: {e}"}})
         if not isinstance(body, dict):
             return self._json(400, {"error": {"message": "bad request body: expected JSON object"}})
+        if MODEL_ARCH == "nemochonk":
+            with NANO_QUEUE.turn(body) as plan:
+                return self._chat(body, plan)
         with REQUEST_LOCK:
             return self._chat(body)
 
-    def _chat(self, body):
+    def _chat(self, body, plan=None):
         shm_path = None
         vision_arg = None
         vision_ms = 0.0
         try:
             try:
-                msgs, images = norm_messages(body.get("messages", []))
-                tools = body.get("tools") or []
-                if body.get("tool_choice") == "none":
-                    tools = []   # the template has no "don't call" switch; not advertising the tools is the closest match
-                stop = norm_stop(body.get("stop"))
-                effort = effort_of(body)
-                if MODEL_ARCH == "nemochonk" and images:
-                    raise ValueError("NemoChonk supports text chat only")
-                prompt = TOK.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=True,
-                                                 return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
-                if prompt and isinstance(prompt[0], list):
-                    prompt = prompt[0]
+                rendered = (plan or {}).get("rendered") or _render_chat(body)
+                msgs, images, tools, stop, effort, prompt = rendered
                 if images and MODEL_ARCH == "muse-glimmer":
                     if VISION is None:
                         raise ValueError("vision is disabled on this server")
@@ -1566,14 +1692,14 @@ class H(BaseHTTPRequestHandler):
                         f.write(embeds.tobytes())
                         f.write(pos3.tobytes())
                     vision_arg = (shm_path, rope_delta)
-                prefix_hints = []
+                prefix_hints = [plan["prefix"]] if plan and plan.get("prefix") else []
                 sys_msgs = []
                 for m in msgs:
                     if m.get("role") == "system":
                         sys_msgs.append(m)
                     else:
                         break
-                if (sys_msgs or tools) and len(sys_msgs) < len(msgs):
+                if MODEL_ARCH != "nemochonk" and (sys_msgs or tools) and len(sys_msgs) < len(msgs):
                     try:
                         sys_ids = TOK.apply_chat_template(sys_msgs, tools=tools, add_generation_prompt=False, tokenize=True,
                                                           return_dict=True, reasoning_effort=effort, preserve_thinking=True)["input_ids"]
@@ -1591,11 +1717,13 @@ class H(BaseHTTPRequestHandler):
                 return self._json(400, {"error": {"message": f"render failed: {e}"}})
             thinking = bool(prompt) and prompt[-1] == THINK_O
             try:
+                if MODEL_ARCH == "nemochonk" and len(prompt) >= ENGINE.ctx:
+                    raise ValueError(f"Nano prompt has {len(prompt)} tokens, context is {ENGINE.ctx}. Leave room for output.")
                 raw_max = body.get("max_completion_tokens")
                 if raw_max is None:
                     raw_max = body.get("max_tokens")
                 max_new = 32768 if raw_max is None else int(raw_max)
-                max_new = max(1, min(max_new, ENGINE.ctx - len(prompt) - 1))
+                max_new = max(1, min(max_new, ENGINE.ctx - len(prompt) - (0 if MODEL_ARCH == "nemochonk" else 1)))
                 temp = body.get("temperature", GEN.get("temperature", 1.0))
                 temp = 0.0 if temp is None else float(temp)
                 raw_top_p = body.get("top_p", GEN.get("top_p", 1.0))
@@ -1616,9 +1744,42 @@ class H(BaseHTTPRequestHandler):
                 with contextlib.suppress(OSError):
                     os.unlink(shm_path)
 
+    @contextlib.contextmanager
+    def _keepalive(self, enabled, interval=15.0):
+        """Keep streaming clients connected during long prefill and buffered tool calls."""
+        if not enabled:
+            yield
+            return
+        stop = threading.Event()
+        self._write_lock = threading.Lock()
+        self._last_send = time.monotonic()
+
+        def ping():
+            while not stop.wait(interval):
+                with self._write_lock:
+                    if time.monotonic() - self._last_send < interval:
+                        continue
+                    try:
+                        self.wfile.write(http_chunk(b": keepalive\n\n"))
+                        self.wfile.flush()
+                    except OSError:
+                        self.close_connection = True
+                        return
+
+        thread = threading.Thread(target=ping, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+            self._write_lock = None
+
     def _chunk(self, rid, created, delta, finish=None, usage=None):
-        self.wfile.write(sse_chunk_bytes(rid, created, A.model_id, delta, finish, usage))
-        self.wfile.flush()
+        with getattr(self, "_write_lock", None) or contextlib.nullcontext():
+            self.wfile.write(sse_chunk_bytes(rid, created, A.model_id, delta, finish, usage))
+            self.wfile.flush()
+            self._last_send = time.monotonic()
 
     def _run(self, prompt, thinking, max_new, temp, top_p, top_k, seed, stream, rid, created, body, prefix_hints=(),
              vision_arg=None, vision_ms=0.0, stop=None, tools=None):
@@ -1661,8 +1822,8 @@ class H(BaseHTTPRequestHandler):
             ctx, left = prompt, max_new
             while True:
                 over = False
-                with contextlib.closing(ENGINE.generate(ctx, left, temp, top_p, top_k, seed, prefix_hints,
-                                                        vision_arg)) as g:
+                with self._keepalive(stream), contextlib.closing(
+                        ENGINE.generate(ctx, left, temp, top_p, top_k, seed, prefix_hints, vision_arg)) as g:
                     for kind, val in g:
                         if kind == "R":
                             if info:   # a resumed pass: how much of prompt + gen the engine still had

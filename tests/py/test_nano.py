@@ -96,3 +96,99 @@ def test_nano_expert_cache(tmp_path):
             assert mae < 3e-3, f"mae {mae} for mib={mib} overlap={overlap} 5060m={use_5060}"
             for p in range(n_pos):
                 assert top5_ids(logits, p) == base_top5[p]
+
+
+def test_nano_batch_plan(monkeypatch):
+    queue = serve.NanoPrefillQueue()
+    monkeypatch.setattr(serve, "_render_chat", lambda body: (body["tokens"],))
+    common = list(range(32))
+    for tails, expected in [([[40], [41], [42]], 32), ([[40], [40]], 32), ([[], [40]], 31)]:
+        group = [{"body": {"tokens": common + tail}} for tail in tails]
+        queue.plan(group)
+        assert [x.get("prefix") for x in group] == [expected] * (len(group) - 1) + [None]
+    for body in ({"tokens": [9, 8, 7]}, {}):
+        group = [{"body": {"tokens": common}}, {"body": body}]
+        queue.plan(group)
+        assert all("prefix" not in x for x in group)
+
+
+@pytest.mark.parametrize("ctx", [262144, 524288])
+def test_nano_context_budget(monkeypatch, ctx):
+    """Reserve room for the first output and allow every remaining slot."""
+    from types import SimpleNamespace
+    import threading
+
+    monkeypatch.setattr(serve, "MODEL_ARCH", "nemochonk")
+    monkeypatch.setattr(serve, "ENGINE", SimpleNamespace(ctx=ctx, lock=threading.Lock()))
+    handler = object.__new__(serve.H)
+    handler._json = lambda code, obj: (code, obj)
+    calls = []
+    handler._run = lambda prompt, thinking, max_new, *args, **kwargs: calls.append((len(prompt), max_new))
+    for remaining in (2, 1, 0, -1):
+        size = ctx - remaining
+        plan = {"rendered": ([], [], [], [], None, [42] * size)}
+        result = handler._chat({"max_tokens": 64}, plan)
+        if remaining <= 0:
+            code, response = result
+            assert code == 400
+            message = response["error"]["message"]
+            assert str(size) in message and str(ctx) in message
+    assert calls == [(ctx - 2, 2), (ctx - 1, 1)]
+
+
+@pytest.mark.parametrize("ctx", [262144, 524288])
+def test_nano_long_prefix_protocol(monkeypatch, ctx):
+    """Exercise queue planning and the real worker wire format without a GPU."""
+    from io import StringIO
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(serve, "MODEL_ARCH", "nemochonk")
+    monkeypatch.setattr(serve, "STOPS", [2])
+    monkeypatch.setattr(serve, "_render_chat", lambda body: (body["tokens"],))
+    shared = ctx - 2
+    group = [{"body": {"tokens": [7] * shared + [tail]}} for tail in (1024, 1025)]
+    serve.NanoPrefillQueue().plan(group)
+    assert group[0]["prefix"] == shared and "prefix" not in group[1]
+
+    engine = object.__new__(serve.Engine)
+    engine.p = SimpleNamespace(stdin=StringIO(), poll=lambda: None,
+                               stdout=StringIO(f"R {shared} 1 7.5\nT 123\nD length 1 0.1 1 0 0\n"))
+    events = list(engine.generate(group[0]["rendered"][-1], 1, 0, 1, 0, 42,
+                                  prefix_hints=[group[0]["prefix"]]))
+    assert engine.p.stdin.getvalue() == (
+        f"P 1 {shared}\nG 1 0 1 0 42 1 2 {ctx - 1} " + "7 " * shared + "1024\n"
+    )
+    assert events[0] == ("R", {"reused": shared, "prefilled": 1, "prefill_ms": 7.5})
+    assert events[1] == ("T", [123])
+    assert events[2][1]["n_gen"] == 1
+
+
+def test_nano_queue_after_error(monkeypatch):
+    import concurrent.futures
+    import threading
+
+    queue = serve.NanoPrefillQueue()
+    monkeypatch.setattr(serve, "MODEL_ARCH", "nemochonk")
+    monkeypatch.setattr(serve, "_render_chat", lambda body: (list(range(20)) + [body],))
+    barrier = threading.Barrier(8)
+    seen = []
+
+    def request(i):
+        barrier.wait(timeout=5)
+        with queue.turn(i) as plan:
+            seen.append((i, plan.get("prefix")))
+            if i == 3:
+                raise ValueError("client failed")
+            return i
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        futures = [pool.submit(request, i) for i in range(8)]
+        for i, future in enumerate(futures):
+            if i == 3:
+                with pytest.raises(ValueError):
+                    future.result(timeout=5)
+            else:
+                assert future.result(timeout=5) == i
+    assert sorted(i for i, _ in seen) == list(range(8))
+    assert not queue.pending
+    assert seen[-1][1] is None

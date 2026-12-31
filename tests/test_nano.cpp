@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -100,7 +101,77 @@ void recurrent_test() {
     dg.compare(gate);
 }
 
+void index_test() {
+    using namespace scoria::nano;
+    Device scratch(Vec(128*256+2)), out(Vec(2048));
+    std::mt19937 rng(31);
+    for (int n : {2049, 4097, 262144, 524288}) {
+        std::vector<unsigned> keys(n);
+        std::vector<int> expected(n), actual(2048);
+        std::iota(expected.begin(),expected.end(),0);
+        for (auto& key : keys) key = n==2049 ? 7 : n==262144 ? rng()%32 : rng();
+        Device dk(Vec(n,0));
+        check(hipMemcpy(dk.p,keys.data(),n*sizeof(unsigned),hipMemcpyHostToDevice));
+        select_positions((unsigned*)dk.p,n,(unsigned*)scratch.p,(int*)out.p,nullptr);
+        check(hipMemcpy(actual.data(),out.p,2048*sizeof(int),hipMemcpyDeviceToHost));
+        std::partial_sort(expected.begin(),expected.begin()+2048,expected.end(),[&](int a,int b){
+            return keys[a]==keys[b] ? a<b : keys[a]>keys[b];
+        });
+        expected.resize(2048);
+        std::sort(expected.begin(),expected.end());
+        if (actual!=expected) throw std::runtime_error("wrong sparse positions");
+        printf("top 2048 of %d matched CPU sort\n",n);
+    }
+}
+
+// Full-length key scan and sparse gather. The largest scores are at the
+// very end of the sequence, so truncation or wrapping cannot pass this test.
+__global__ void init_sparse(float* keys, float* values, int n) {
+    int pos=blockIdx.x, d=threadIdx.x;
+    if (d<128) keys[pos*128+d] = d==0 ? float(pos) : 0.f;
+    values[pos*256+d] = pos >= n-2048 ? 0.5f : -0.5f;
+}
+
+void sparse_test(int n) {
+    using namespace scoria::nano;
+    Vec query(512), weights(4,0.f);
+    query[0]=1; weights[0]=1;
+    Device q(query), w(weights), out(Vec(4096)), zero(Vec(4096)), scores(Vec(n,0.f));
+    Device work(Vec(128*256+2)), ids(Vec(2048));
+    float *keys, *values;
+    check(hipMalloc(&keys,(size_t)n*128*sizeof(float)));
+    check(hipMalloc(&values,(size_t)n*256*sizeof(float)));
+    init_sparse<<<n,256>>>(keys,values,n);
+    index_score<<<(n+7)/8,256>>>(q.p,keys,w.p,n,(unsigned*)scores.p);
+    select_positions((unsigned*)scores.p,n,(unsigned*)work.p,(int*)ids.p,nullptr);
+    attention<<<16,256>>>(zero.p,values,values,2048,out.p,(int*)ids.p);
+    printf("sparse attention at %d: ",n);
+    out.compare(Vec(4096,0.5f));
+
+    // Rewind one token, as on a rejected guess. The previous last score
+    // stays in scratch and beats every valid score after reversing the sign.
+    // The final wave is partial, and signed ranking must now choose the start.
+    weights[0] = -1.f;
+    check(hipMemcpy(w.p, weights.data(), weights.size()*sizeof(float), hipMemcpyHostToDevice));
+    const int prefix = n - 1;
+    index_score<<<(prefix+7)/8,256>>>(q.p,keys,w.p,prefix,(unsigned*)scores.p);
+    select_positions((unsigned*)scores.p,prefix,(unsigned*)work.p,(int*)ids.p,nullptr);
+    attention<<<16,256>>>(zero.p,values,values,2048,out.p,(int*)ids.p);
+    check(hipGetLastError());
+    printf("sparse attention after rewind to %d: ",prefix);
+    out.compare(Vec(4096,-0.5f));
+    std::vector<int> selected(2048);
+    check(hipMemcpy(selected.data(), ids.p, selected.size()*sizeof(int), hipMemcpyDeviceToHost));
+    for (int i=0; i<2048; ++i)
+        if (selected[i]!=i) throw std::runtime_error("wrong sparse positions after rewind");
+    check(hipFree(keys));
+    check(hipFree(values));
+}
+
 int main() {
+    sparse_test(262144);
+    sparse_test(524288);
+    index_test();
     attention_test();
     recurrent_test();
 }
