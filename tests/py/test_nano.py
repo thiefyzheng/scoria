@@ -62,15 +62,17 @@ def test_nano_expert_cache(tmp_path):
         sl = arr[pos * vocab:(pos + 1) * vocab]
         return sorted(range(vocab), key=lambda i: sl[i], reverse=True)[:5]
 
-    configs = [(0, 0, "0"), (32, 1, "0"), (4096, 0, "0"), (4096, 1, "0")]
+    configs = [(0, 0, "0", 0), (32, 1, "0", 0), (4096, 0, "0", 0), (4096, 1, "0", 0),
+               (0, 0, "0", 1)]  # isolate wave GEMV from changes to expert residency
     if os.getenv("SCORIA_NANO_5060M", "4") != "0":
-        configs.append((4096, 1, os.getenv("SCORIA_NANO_5060M", "4")))
+        configs.append((4096, 1, os.getenv("SCORIA_NANO_5060M", "4"), 0))
 
     baseline = None
     base_top5 = None
-    for mib, overlap, use_5060 in configs:
-        dump = tmp_path / f"{mib}-{overlap}-{use_5060}"
-        env = dict(os.environ, SCORIA_NANO_CACHE_STATS="1", SCORIA_NANO_CACHE_MIB=str(mib),
+    for mib, overlap, use_5060, wave in configs:
+        dump = tmp_path / f"{mib}-{overlap}-{use_5060}-{wave}"
+        env = dict(os.environ, SCORIA_NANO_WAVE_GEMV=str(wave),
+                   SCORIA_NANO_CACHE_STATS="1", SCORIA_NANO_CACHE_MIB=str(mib),
                    SCORIA_NANO_OVERLAP=str(overlap), SCORIA_NANO_5060M=use_5060)
         run = subprocess.run(cmd + ["--dump", str(dump)], check=True, env=env, capture_output=True, text=True)
         stats = re.findall(r"hits=(\d+) misses=(\d+) bytes=(\d+) evictions=(\d+)", run.stderr)
@@ -290,6 +292,60 @@ def test_nano_prefill_tiles(tmp_path):
         return ids
 
     assert run(64) == run(0)
+
+
+@pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
+def test_nano_large_tiles_and_split_decode(tmp_path):
+    # 256 prompt rows plus a scalar tail. Disable residency changes for parity.
+    prompt = [1] + [2599, 9056, 1398, 10188] * 64
+    commands = tmp_path / "requests"
+    commands.write_text("G 8 0 1 0 42 0 257 " + " ".join(map(str, prompt)) + "\nQ\n")
+
+    def generate(rows, **options):
+        env = dict(os.environ, SCORIA_NANO_PREFILL_ROWS=str(rows), SCORIA_NANO_5060M="0",
+                   SCORIA_NANO_CACHE_MIB="0", SCORIA_NANO_CACHE_STATS="0",
+                   SCORIA_NANO_STATS="1", SCORIA_NANO_DECODE_PROFILE="1", **options)
+        env.pop("SCORIA_NANO_PRELOAD", None)
+        with commands.open() as stream:
+            result = subprocess.run([BUILD / "scoria-serve", os.environ["SCORIA_NANO_GGUF"],
+                                     "--ctx", "4096"], stdin=stream, env=env, text=True,
+                                    capture_output=True, check=True, timeout=180)
+        assert "dec_prof serve] steps=7 " in result.stderr
+        if rows > 64:
+            assert f"max_rows={rows} " in result.stderr
+        ids = [int(x) for line in result.stdout.splitlines() if line.startswith("T ")
+               for x in line.split()[1:]]
+        assert len(ids) == 8
+        return ids
+
+    ref = generate(64)
+    assert generate(128, SCORIA_NANO_SPLIT_ROUTER="1") == ref
+    assert generate(256, SCORIA_NANO_SPLIT_ROUTER="1", SCORIA_NANO_CPU_POOL="1") == ref
+    assert generate(256, SCORIA_NANO_PF_WMMA="1", SCORIA_NANO_SPLIT_ATTN="1",
+                    SCORIA_NANO_WAVE_GEMV="1") == ref
+
+
+@pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
+def test_nano_stream_and_eviction(tmp_path):
+    # Layer 8 is routed. Fill all 64 slots, then force eviction and ring reuse.
+    profile = tmp_path / "ranked"
+    profile.write_text("nano-v1\n" + "\n".join(str(8 * 512 + i) for i in range(64)))
+    env = dict(os.environ, SCORIA_NANO_PRELOAD=str(profile), SCORIA_NANO_PRELOAD_PCT="100",
+               SCORIA_NANO_CACHE_HOT_PCT="50", SCORIA_NANO_CACHE_ADAPT="1",
+               SCORIA_NANO_CACHE_MIB="204", SCORIA_NANO_CACHE_STATS="0", SCORIA_NANO_5060M="0",
+               SCORIA_NANO_PF_GROUP4="1", SCORIA_NANO_PF_STREAM="1", SCORIA_NANO_PF_STREAM_SLOTS="1",
+               SCORIA_NANO_PF_STREAM_CPU_US_ROW="1000", SCORIA_NANO_DEFER_PROMO="1",
+               SCORIA_NANO_SPLIT_ROUTER="1", SCORIA_NANO_STATS="1")
+    commands = tmp_path / "commands"
+    prompt = [1] + [2599, 9056, 1398, 10188] * 16
+    commands.write_text("G 8 0 1 0 42 0 65 " + " ".join(map(str, prompt)) + "\nQ\n")
+    with commands.open() as stream:
+        result = subprocess.run([BUILD / "scoria-serve", os.environ["SCORIA_NANO_GGUF"],
+                                 "--ctx", "4096"], env=env, stdin=stream, text=True,
+                                capture_output=True, check=True, timeout=180)
+    assert "Nano preloaded 64 experts" in result.stderr
+    assert "pf_stream:" in result.stderr and "pf_stream: 0 exps" not in result.stderr
+    assert sum(len(line.split()) - 1 for line in result.stdout.splitlines() if line.startswith("T ")) == 8
 
 
 @pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")

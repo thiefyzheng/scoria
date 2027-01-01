@@ -5,6 +5,12 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <cmath>
 #include <cstdlib>
@@ -224,6 +230,233 @@ void nano_repack_q8_0_soa(const uint8_t* src, size_t n_rows, size_t width,
     }
 }
 
+namespace {
+
+struct MoEJob {
+    const uint8_t* up_bank = nullptr;
+    const uint8_t* down_bank = nullptr;
+    const float* latent = nullptr;
+    const int* expert_ids = nullptr;
+    const float* expert_wts = nullptr;
+    int k_exp = 0;
+    int up_tasks = 0;
+    int dn_tasks = 0;
+    float* scratch_h = nullptr;
+    float* out = nullptr;
+};
+
+constexpr int kUpRowBytes = (int)(kUpBlocksPerRow * kBlockBytes);     // 408
+constexpr int kDownRowBytes = (int)(kDownBlocksPerRow * kBlockBytes); // 2176
+constexpr int kUpChunksPerSlot = 64;   // 64 rows/chunk (32 pairs)
+constexpr int kDownRowPairs = (int)(kHidden / 2); // 384 pairs
+
+inline void run_up_task(int task, const MoEJob& job) {
+    int s = task / kUpChunksPerSlot;
+    int c = task % kUpChunksPerSlot;
+    int e = job.expert_ids[s];
+    const uint8_t* up = job.up_bank + (size_t)e * kUpBytesPerExp;
+    float* h = job.scratch_h + (size_t)s * kInter;
+    int r0 = c * 64;
+    for (int r = r0; r < r0 + 64; r += 2) {
+        const uint8_t* rp0 = up + (size_t)r * kUpRowBytes;
+        const uint8_t* rp1 = rp0 + kUpRowBytes;
+        if (r + 2 < r0 + 64) {
+            _mm_prefetch((const char*)(rp0 + 2 * kUpRowBytes), _MM_HINT_T0);
+            _mm_prefetch((const char*)(rp1 + 2 * kUpRowBytes), _MM_HINT_T0);
+        }
+        float v0, v1;
+        dot_mxfp4_2rows_avx2(rp0, rp1, (int)kUpBlocksPerRow, job.latent, v0, v1);
+        h[r] = act_sq_tanh_relu(v0);
+        h[r + 1] = act_sq_tanh_relu(v1);
+    }
+}
+
+inline void run_down_pair(int pair, const MoEJob& job) {
+    int r = pair * 2;
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int j = 0; j < job.k_exp; ++j) {
+        int e = job.expert_ids[j];
+        const uint8_t* down = job.down_bank + (size_t)e * kDownBytesPerExp;
+        const uint8_t* rp0 = down + (size_t)r * kDownRowBytes;
+        const uint8_t* rp1 = rp0 + kDownRowBytes;
+        const float* h = job.scratch_h + (size_t)j * kInter;
+        float v0, v1;
+        dot_mxfp4_2rows_avx2(rp0, rp1, (int)kDownBlocksPerRow, h, v0, v1);
+        float w = job.expert_wts[j];
+        acc0 += w * v0;
+        acc1 += w * v1;
+    }
+    job.out[r] = acc0;
+    job.out[r + 1] = acc1;
+}
+
+inline bool use_cpu_pool() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("SCORIA_NANO_CPU_POOL");
+        return v && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+inline int cpu_spin_us() {
+    static const int spin = []() {
+        const char* v = std::getenv("SCORIA_NANO_CPU_SPIN_US");
+        if (!v) return 0;
+        int us = std::atoi(v);
+        if (us < 0) us = 0;
+        if (us > 5000) us = 5000;
+        return us;
+    }();
+    return spin;
+}
+
+class NanoCpuPool {
+public:
+    NanoCpuPool(int n_threads, int spin_us)
+        : n_threads_(n_threads), spin_us_(spin_us) {
+        if (n_threads_ > 1) {
+            workers_.reserve((size_t)(n_threads_ - 1));
+            try {
+                for (int i = 1; i < n_threads_; ++i)
+                    workers_.emplace_back([this]() { worker_loop(); });
+            } catch (...) {
+                // A partially constructed pool still owns joinable threads.
+                shutdown();
+                throw;
+            }
+        }
+    }
+
+    ~NanoCpuPool() { shutdown(); }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_release);
+            if (sleeping_ > 0) cv_.notify_all();
+        }
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    int n_threads() const { return n_threads_; }
+
+    void dispatch(const MoEJob& job) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_ = job;
+            next_up_.store(0, std::memory_order_relaxed);
+            next_dn_.store(0, std::memory_order_relaxed);
+            up_done_.store(0, std::memory_order_relaxed);
+            done_.store(0, std::memory_order_relaxed);
+            epoch_.fetch_add(1, std::memory_order_release);
+            if (sleeping_ > 0) cv_.notify_all();
+        }
+        execute_phases();
+        while (done_.load(std::memory_order_acquire) != n_threads_) {
+            _mm_pause();
+        }
+    }
+
+private:
+    void execute_phases() {
+        const MoEJob job = job_;
+        for (;;) {
+            int start = next_up_.fetch_add(2, std::memory_order_relaxed);
+            if (start >= job.up_tasks) break;
+            int end = std::min(start + 2, job.up_tasks);
+            for (int task = start; task < end; ++task) run_up_task(task, job);
+        }
+        up_done_.fetch_add(1, std::memory_order_acq_rel);
+        while (up_done_.load(std::memory_order_acquire) != n_threads_) {
+            _mm_pause();
+        }
+        for (;;) {
+            int start = next_dn_.fetch_add(2, std::memory_order_relaxed);
+            if (start >= job.dn_tasks) break;
+            int end = std::min(start + 2, job.dn_tasks);
+            for (int pair = start; pair < end; ++pair) run_down_pair(pair, job);
+        }
+        done_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            if (spin_us_ > 0 && seen > 0) {
+                auto deadline = std::chrono::steady_clock::now() +
+                                std::chrono::microseconds(spin_us_);
+                int iter = 0;
+                while (epoch_.load(std::memory_order_acquire) == seen &&
+                       !stop_.load(std::memory_order_acquire)) {
+                    _mm_pause();
+                    if ((++iter & 63) == 0 &&
+                        std::chrono::steady_clock::now() >= deadline) {
+                        break;
+                    }
+                }
+            }
+            if (epoch_.load(std::memory_order_acquire) == seen &&
+                !stop_.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mu_);
+                ++sleeping_;
+                cv_.wait(lk, [this, seen]() {
+                    return epoch_.load(std::memory_order_acquire) != seen ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                --sleeping_;
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+            uint64_t cur = epoch_.load(std::memory_order_acquire);
+            if (cur == seen) continue;
+            seen = cur;
+            execute_phases();
+        }
+    }
+
+    int n_threads_ = 1;
+    int spin_us_ = 0;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int sleeping_ = 0;
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> epoch_{0};
+    // Avoid invalidating the barrier cache lines on every chunk claim.
+    alignas(64) std::atomic<int> next_up_{0};
+    std::atomic<int> next_dn_{0};
+    alignas(64) std::atomic<int> up_done_{0};
+    std::atomic<int> done_{0};
+    MoEJob job_{};
+    std::vector<std::thread> workers_;
+};
+
+void dispatch_pool(const MoEJob& job, int n_threads) {
+    static std::mutex pool_mu;
+    static std::unique_ptr<NanoCpuPool> pool;
+    std::lock_guard<std::mutex> lk(pool_mu);
+    if (!pool || pool->n_threads() != n_threads) {
+        pool.reset();
+        pool = std::make_unique<NanoCpuPool>(n_threads, cpu_spin_us());
+    }
+    pool->dispatch(job);
+}
+
+}  // namespace
+
+void nano_cpu_prefetch_experts(const uint8_t* up_bank,
+                               const int* expert_ids,
+                               int k_exp) {
+    if (k_exp <= 0 || !up_bank || !expert_ids) return;
+    constexpr size_t kPrefetchBytes = 4096;
+    for (int j = 0; j < k_exp; ++j) {
+        const uint8_t* base = up_bank + (size_t)expert_ids[j] * kUpBytesPerExp;
+        for (size_t off = 0; off < kPrefetchBytes; off += 64) {
+            _mm_prefetch((const char*)(base + off), _MM_HINT_T2);
+        }
+    }
+}
+
 void nano_cpu_moe_avx2(const uint8_t* up_bank,
                        const uint8_t* down_bank,
                        const float* latent,
@@ -234,57 +467,34 @@ void nano_cpu_moe_avx2(const uint8_t* up_bank,
                        float* scratch_h,
                        float* out) {
     if (k_exp <= 0) return;
-    constexpr int kUpRowBytes = (int)(kUpBlocksPerRow * kBlockBytes);     // 408
-    constexpr int kDownRowBytes = (int)(kDownBlocksPerRow * kBlockBytes); // 2176
-    constexpr int kUpChunksPerSlot = 64;   // 64 rows/chunk (32 pairs)
-    constexpr int kDownRowPairs = (int)(kHidden / 2); // 384 pairs
+    const MoEJob job{up_bank, down_bank, latent, expert_ids, expert_wts,
+                     k_exp, k_exp * kUpChunksPerSlot, kDownRowPairs, scratch_h, out};
+
+    if (use_cpu_pool()) {
+        int threads = (n_threads > 0) ? n_threads : nano_cpu_default_threads();
+        if (threads <= 1) {
+            for (int task = 0; task < job.up_tasks; ++task) run_up_task(task, job);
+            for (int pair = 0; pair < job.dn_tasks; ++pair) run_down_pair(pair, job);
+        } else {
+            dispatch_pool(job, threads);
+        }
+        return;
+    }
 
     if (n_threads > 0) omp_set_num_threads(n_threads);
 
     #pragma omp parallel
     {
         #pragma omp for schedule(dynamic, 2) nowait
-        for (int task = 0; task < k_exp * kUpChunksPerSlot; ++task) {
-            int s = task / kUpChunksPerSlot;
-            int c = task % kUpChunksPerSlot;
-            int e = expert_ids[s];
-            const uint8_t* up = up_bank + (size_t)e * kUpBytesPerExp;
-            float* h = scratch_h + (size_t)s * kInter;
-            int r0 = c * 64;
-            for (int r = r0; r < r0 + 64; r += 2) {
-                const uint8_t* rp0 = up + (size_t)r * kUpRowBytes;
-                const uint8_t* rp1 = rp0 + kUpRowBytes;
-                if (r + 2 < r0 + 64) {
-                    _mm_prefetch((const char*)(rp0 + 2 * kUpRowBytes), _MM_HINT_T0);
-                    _mm_prefetch((const char*)(rp1 + 2 * kUpRowBytes), _MM_HINT_T0);
-                }
-                float v0, v1;
-                dot_mxfp4_2rows_avx2(rp0, rp1, (int)kUpBlocksPerRow, latent, v0, v1);
-                h[r] = act_sq_tanh_relu(v0);
-                h[r + 1] = act_sq_tanh_relu(v1);
-            }
+        for (int task = 0; task < job.up_tasks; ++task) {
+            run_up_task(task, job);
         }
 
         #pragma omp barrier
 
         #pragma omp for schedule(dynamic, 2)
-        for (int pair = 0; pair < kDownRowPairs; ++pair) {
-            int r = pair * 2;
-            float acc0 = 0.f, acc1 = 0.f;
-            for (int j = 0; j < k_exp; ++j) {
-                int e = expert_ids[j];
-                const uint8_t* down = down_bank + (size_t)e * kDownBytesPerExp;
-                const uint8_t* rp0 = down + (size_t)r * kDownRowBytes;
-                const uint8_t* rp1 = rp0 + kDownRowBytes;
-                const float* h = scratch_h + (size_t)j * kInter;
-                float v0, v1;
-                dot_mxfp4_2rows_avx2(rp0, rp1, (int)kDownBlocksPerRow, h, v0, v1);
-                float w = expert_wts[j];
-                acc0 += w * v0;
-                acc1 += w * v1;
-            }
-            out[r] = acc0;
-            out[r + 1] = acc1;
+        for (int pair = 0; pair < job.dn_tasks; ++pair) {
+            run_down_pair(pair, job);
         }
     }
 }

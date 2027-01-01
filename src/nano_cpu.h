@@ -10,6 +10,10 @@ void nano_repack_mxfp4_soa_expert(const uint8_t* src, uint8_t* dst_codes, uint8_
 void nano_repack_q8_0_soa(const uint8_t* src, size_t n_rows, size_t width,
                           int8_t* dst_codes, uint16_t* dst_scales_f16);
 
+void nano_cpu_prefetch_experts(const uint8_t* up_bank,
+                               const int* expert_ids,
+                               int k_exp);
+
 void nano_cpu_moe_avx2(const uint8_t* up_bank,
                        const uint8_t* down_bank,
                        const float* latent,

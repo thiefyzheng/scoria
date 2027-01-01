@@ -1,5 +1,7 @@
 // Device math regression independent of a model download.
-#include "kernels/nano.h"
+#include "kernels/nano_split_attention.h"
+#include "kernels/nano_wave_gemv.h"
+#include <string_view>
 #include "nano_cpu.h"
 #include <algorithm>
 #include <cmath>
@@ -47,7 +49,12 @@ Vec random_data(int count) {
 void attention_test() {
     Vec q = random_data(4096), k = random_data(2048*256), v = random_data(2048*256), y(4096);
     Device dq(q), dk(k), dv(v), dy(y);
-    for (int n : {1, 7, 9, 257, 2048}) {
+    Device scratch(Vec(scoria::nano::attention_scratch_bytes/sizeof(float)));
+    Device split(y), indices(Vec(2048));
+    std::vector<int> perm(2048);
+    for (int i=0; i<2048; ++i) perm[i] = (197*i)%2048;
+    check(hipMemcpy(indices.p,perm.data(),2048*sizeof(int),hipMemcpyHostToDevice));
+    for (int n : {1, 7, 9, 96, 257, 512, 2048}) {
         scoria::nano::attention<<<16,256>>>(dq.p, dk.p, dv.p, n, dy.p);
         check(hipGetLastError());
         for (int h = 0; h < 16; ++h) {
@@ -65,6 +72,16 @@ void attention_test() {
         }
         printf("attention %d: ", n);
         dy.compare(y);
+        for (bool gather : {false,true}) {
+            auto* ids = gather ? reinterpret_cast<int*>(indices.p) : nullptr;
+            if (gather) scoria::nano::attention<<<16,256>>>(dq.p,dk.p,dv.p,n,dy.p,ids);
+            scoria::nano::split_attention(dq.p,dk.p,dv.p,n,split.p,ids,scratch.p,nullptr);
+            check(hipGetLastError());
+            Vec a(4096), b(4096);
+            check(hipMemcpy(a.data(),dy.p,4096*sizeof(float),hipMemcpyDeviceToHost));
+            check(hipMemcpy(b.data(),split.p,4096*sizeof(float),hipMemcpyDeviceToHost));
+            if (a != b) throw std::runtime_error("split attention changed result");
+        }
     }
 }
 
@@ -246,7 +263,59 @@ void grouped_expert_test() {
     printf("grouped CPU experts matched scalar routing\n");
 }
 
+// Use non-square, partial tiles and a padded destination. Check both kinds
+// of projection against independently unpacked signed codes and FP16 scales.
+void q8_test(int rows, int cols, bool grouped, int k = 128) {
+    using namespace scoria::nano;
+    int stride = cols + 8;
+    Vec x = random_data(rows*k), expected(rows*stride, -7.f), residual(rows*stride, 0.125f);
+    std::vector<int8_t> codes(cols*k);
+    std::vector<_Float16> scales(cols*k/32);
+    for (size_t i = 0; i < codes.size(); ++i) codes[i] = int((i*73 + i/29)%256)-128;
+    for (size_t i = 0; i < scales.size(); ++i) scales[i] = (_Float16)((1+i%7)*0.000035f);
+    Device dc(Vec(codes.size()/4)), ds(Vec(scales.size()/2)), dx(x), dy(expected), copy(expected), dr(residual);
+    check(hipMemcpy(dc.p, codes.data(), codes.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(ds.p, scales.data(), scales.size()*2, hipMemcpyHostToDevice));
+    auto* c = reinterpret_cast<int4*>(dc.p);
+    auto* s = reinterpret_cast<_Float16*>(ds.p);
+    if (grouped) {
+        // Model GDN alpha and beta are 24 and 72 columns, not tile multiples.
+        ProjectionGroup<2> group{{{c,s,dy.p,24,stride},
+                                  {c+24*k/16,s+24*k/32,dy.p+24,cols-24,stride}}};
+        if (rows == 1) wave_inputs<<<cols/4,96>>>(dx.p,group);
+        else if (!launch_q8_wmma_group(group,dx.p,rows,nullptr)) throw std::runtime_error("grouped WMMA not launched");
+    } else if (rows == 1) {
+        if (!launch_wave_q8<true,true,true>(c,s,dx.p,cols,k,dr.p,dy.p,copy.p,nullptr))
+            throw std::runtime_error("wave GEMV not launched");
+    } else if (!launch_q8_wmma<true,true,true>(c,s,dx.p,cols,k,rows,dr.p,dy.p,copy.p,stride,nullptr)) {
+        throw std::runtime_error("WMMA not launched");
+    }
+    check(hipGetLastError());
+    for (int i=0; i<rows; ++i) for (int j=0; j<cols; ++j) {
+        double sum = 0;
+        for (int d=0; d<k; ++d)
+            sum += (double)(_Float16)x[i*k+d] * codes[j*k+d] * (float)scales[(j*k+d)/32];
+        if (!grouped) {
+            double a = 16*std::tanh(std::max(0.,sum)/16);
+            sum = a*a + residual[i*stride+j];
+        }
+        expected[i*stride+j] = sum;
+    }
+    printf("Q8 %s %d x %d x %d: ", rows == 1 ? "wave" : "WMMA", rows,cols,k);
+    dy.compare(expected);
+    if (!grouped) copy.compare(expected);
+}
+
 int main() {
+    hipDeviceProp_t prop{};
+    check(hipGetDeviceProperties(&prop, 0));
+    if (std::string_view(prop.gcnArchName).starts_with("gfx1100")) {
+        q8_test(20, 72, false);
+        q8_test(36, 24, false);
+        q8_test(68, 8200, false);
+        for (int rows : {1,20,36}) q8_test(rows, 96, true, 3072);
+        for (int k : {768,1536,3072,4096,6144,12288}) q8_test(1, 37, false, k);
+    }
     grouped_expert_test();
     tile_test();
     sparse_test(262144);

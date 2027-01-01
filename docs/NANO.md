@@ -286,7 +286,7 @@ on clean shutdown. The ranking tool accepts multiple logs. Use the same
 model and RTX layout for calibration and serving. The profile contains a
 `nano-v1` header and ranked integer keys (layer × 512 + expert). The engine
 reads weights from the current GGUF, skips RTX layers, and fills at most
-half the asynchronous cache before reporting ready. Omit the environment
+half the asynchronous cache before reporting ready by default. Omit the environment
 variable to disable preload. Cache tracing in `bench/nano_compare.py`
 disables prompt reuse and measures a separate serial prefill path.
 
@@ -305,6 +305,168 @@ Preloading 2500 pairs saved 676 ms of prompt processing. Starting the
 process on demand still took longer overall. The 0 and 2500 runs matched
 all 64 generated IDs. The 1024 run diverged. Residency changes can alter
 rounding because CPU misses and XTX hits use different arithmetic.
+
+### Experimental residency, decode and prefill controls
+
+All switches below are opt-in. The profile is read at startup; its cost is
+not included in prompt throughput. Generate a ranking on a separate input:
+
+```bash
+export OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1 SCORIA_NANO_THREADS=14
+SCORIA_NANO_PROFILE=1 python bench/nano_code.py "$model" --layers 4 \
+  --source src/nano_cpu.cpp 2>build/nano-calibration.log
+python bench/nano_profile.py build/nano-calibration.log --limit 5140 >build/nano-ranked.txt
+python bench/nano_code.py "$model" --layers 4 --trials 3
+SCORIA_NANO_PRELOAD=build/nano-ranked.txt SCORIA_NANO_PRELOAD_PCT=80 \
+SCORIA_NANO_CACHE_HOT_PCT=45 SCORIA_NANO_PREFILL_ROWS=256 SCORIA_NANO_PF_GROUP4=1 \
+  python bench/nano_code.py "$model" --layers 4 --trials 3
+```
+
+Each trial starts a fresh process, runs two passes with prefix reuse off and
+reports mismatches against the first generation. Cumulative wall time starts
+at process launch and includes earlier passes. The OS page cache is not flushed.
+
+Local medians of three trials on the XTX, four 5060M layers, 16 GiB cache,
+14 threads, UD-Q4_K_XL. Compared with `9bc6d85`; training input for the
+ranking was `src/nano_cpu.cpp` at that revision. Code: 512 prompt tokens,
+64 greedy outputs, 8192 context. Short: the six-token France prompt above,
+48 outputs, 4096 context. Rates are tok/s excluding the first generated token
+from decode. Neither configuration uses speculation.
+
+| Configuration | Short first / repeat decode | Code first / repeat prefill | Code first / repeat decode |
+| --- | ---: | ---: | ---: |
+| Baseline | 41.78 / 61.21 | 140.97 / 212.28 | 54.47 / 57.76 |
+| 80% preload, 45% hot, 256 rows, grouped by four | 45.78 / 55.89 | 192.20 / 209.61 | 50.63 / 55.83 |
+
+Preloading 4,112 pairs took about 2.2 seconds. It saved about 1 second on
+the first code prefill, **not** enough to recover startup on demand. Short
+outputs matched. Some code repeats diverged at token 29 in both configurations.
+Do not treat this as a general decode improvement.
+
+- `SCORIA_NANO_PRELOAD_PCT=1..100` sets the cache fraction to fill. An explicit
+  `SCORIA_NANO_PRELOAD_LIMIT` overrides it (expert pairs; 0 means capacity).
+  `SCORIA_NANO_CACHE_HOT_PCT=1..100` protects recently reused experts in a
+  separate LRU with room reserved for new admissions. `SCORIA_NANO_CACHE_ADAPT=1`
+  compares aged demand to the eviction candidate and adapts the admission
+  threshold. `SCORIA_NANO_CACHE_ADMIT_MIN`, `SCORIA_NANO_CACHE_ADMIT_MAX` and
+  `SCORIA_NANO_CACHE_DECAY` default to 2, 6 and 4096 lookups respectively.
+- `SCORIA_NANO_DECODE_PROFILE=1` reports host milliseconds per scalar call
+  after prefill. `step` includes submission, waits and expert execution;
+  `head` is separate. These are not GPU kernel timings. Wide speculation
+  is not covered. `SCORIA_NANO_SPLIT_ROUTER=1` lets cache lookup start before
+  the latent vector is ready; `SCORIA_NANO_PREFETCH=1` adds CPU prefetch in
+  this mode. `SCORIA_NANO_DEFER_PROMO=1` delays asynchronous admissions until
+  subsequent work is submitted. `SCORIA_NANO_CPU_POOL=1` replaces scalar
+  OpenMP work with persistent workers (`SCORIA_NANO_CPU_SPIN_US=0..5000`).
+  Neither the split schedule nor the pool reliably improved throughput here.
+- `SCORIA_NANO_PREFILL_ROWS=128` or `256` enables larger tiles when staging
+  memory permits. RTX work is still chunked at 64. `SCORIA_NANO_PF_GROUP4=1`
+  groups up to four resident routes per weight load. `SCORIA_NANO_PF_STREAM=1`
+  uses a separate bounded XTX workspace for high-reuse misses. It compares
+  estimated CPU work with transfer, repacking and GPU work, not measured
+  device timings. The default ring has four slots, a 64 MiB VRAM budget and
+  assumes 7 GB/s (`SCORIA_NANO_PF_STREAM_SLOTS`, `SCORIA_NANO_PF_STREAM_MIB`,
+  `SCORIA_NANO_PF_STREAM_PCIE_GBS`). Check `SCORIA_NANO_STATS=1` for cumulative
+  streamed expert counts. Streaming can change arithmetic and is not required
+  for the table above.
+
+### XTX-only coding preset and engine comparison
+
+These runs explicitly disable the unavailable 5060M. They are **not** an
+A/B against the dual-GPU numbers above. The preset is opt-in. It trades
+startup time, VRAM and CPU power for throughput on a running server.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 SCORIA_NANO_5060M=0 SCORIA_NANO_THREADS=14
+export OMP_WAIT_POLICY=PASSIVE SCORIA_NANO_CACHE_MIB=17920
+export SCORIA_NANO_PREFILL_ROWS=256 SCORIA_NANO_PF_GROUP4=1 SCORIA_NANO_PF_WMMA=1
+# Use representative sources, not the benchmark input (tools/serve.py).
+python bench/nano_calibrate.py "$model" tools/gguf_tokenizer.py tests/py/test_nano.py \
+  src/nano_cpu.cpp >build/nano-code-ranked.txt
+export SCORIA_NANO_PRELOAD=build/nano-code-ranked.txt SCORIA_NANO_PRELOAD_LIMIT=5400
+export SCORIA_NANO_THREADS=12 OMP_WAIT_POLICY=ACTIVE SCORIA_NANO_CACHE_ADAPT=1
+export SCORIA_NANO_SPLIT_ATTN=1 SCORIA_NANO_WAVE_GEMV=1
+# Recommended for GNU OpenMP; omit this line to reproduce the original table.
+export OMP_NUM_THREADS=12 GOMP_SPINCOUNT=30000
+python bench/nano_code.py "$model" --ctx 2048 --layers 0 --trials 3
+python bench/nano_code.py "$model" --ctx 2048 --layers 0 --short --tokens 48 --trials 3
+# Optional sequential comparison, with the Caldera libraries on the loader path:
+python bench/nano_code.py "$model" --ctx 2048 --layers 0 --pyroclast "$pyro" \
+  --caldera "$basalt" --caldera-model "$pack"
+```
+
+- `SCORIA_NANO_PF_WMMA=1` uses wave32 matrix instructions for eligible batched
+  Q8 projections of 16 or more rows. `SCORIA_NANO_WAVE_GEMV=1` holds the
+  single-vector input in registers and splits the dot product across waves,
+  inspired by [Pyroclast](https://github.com/AlienTekOrigin/Pyroclast)'s
+  register tiling ([MIT notice](../third_party/pyroclast/LICENSE)). Both
+  paths are gated on gfx1100. They preserve the Q8
+  weights, FP16 inputs and FP32 accumulation but change reduction order.
+- `SCORIA_NANO_SPLIT_ATTN=1` parallelizes single-query attention from 96
+  positions, including sparse gathers. It matched the original GPU output
+  exactly in native tests through 2048 attended positions.
+- Calibration uses up to 1536 prompt and 40 generated tokens per file.
+  The ranking depends on the files, model and expert arithmetic. Reserve
+  room for KV and scratch; 17.5 GiB is for this short context on an otherwise
+  free 24 GiB XTX. Active OpenMP waiting may waste CPU power when idle.
+
+Local fresh-process medians, Core Ultra 7 255H + RX 7900 XTX, context 2048,
+512-token code review prompt including BOS, 64 greedy outputs. The two
+passes use the same prompt, **no prompt reuse or speculation**. First means
+fresh expert state *after* preload; repeat retains experts but recomputes
+prefill. Filesystem caches were not flushed. Ready includes weight setup
+and preload, not calibration. Rates are tok/s.
+
+| Engine / configuration | Trials | Ready s | Prefill first / repeat | Decode first / repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Scoria control, same ranking and tiles | 3 | 5.95 | 211 / 237 | 56.1 / 59.9 |
+| + WMMA and split attention | 3 | 5.01 | 310 / 560 | 56.0 / 63.4 |
+| + adaptive admission and wave GEMV | 3 | 5.71 | 319 / 543 | 86.2 / 92.0 |
+| Pyroclast 0.7.6 `8ffb066` | 4 | 19.95 | 790 / 1131 | 65.2 / 60.9 |
+| Caldera `6950a9d` | 3 | 13.79 | 162 / 227 | 42.2 / 56.2 |
+
+Scoria preloaded 5400 of 5621 slots. Median launch-to-first-token was
+7.33 s and launch-to-first-completion 8.04 s with the full preset. Without
+preload, one 16 GiB run was ready in 1.52 s but first prefill fell to 139
+and first decode to 61.6. On the six-token France prompt (48 outputs),
+the coding preset gave **38.3 / 89.8** decode versus Pyroclast **55.6 / 66.3**
+(three trials each). The code profile does not fix short cold requests.
+
+Scoria and Pyroclast use the same UD-Q4_K_XL GGUF and report 63
+post-first-token decode steps. Pyroclast reports its own bench rates,
+counting 511 non-BOS prompt tokens. Only normal 4887-resident-expert runs are
+included, not a 550-expert run under VRAM pressure. Caldera used the separate
+MXFP4-expert/MXFP8-dense Basalt pack, 171 resident experts per MoE layer,
+`--spec 0 --prompt-cache 0`; native decode includes all 64 outputs. Avalon
+`8de3d527f` rejected `nemochonk` at load, so there is no Avalon rate.
+
+First decode varied from 68.5 to 89.0 on the full Scoria preset and 52.8
+to 86.8 on Pyroclast. All six full-preset generations matched a saved
+Scoria control generation. Other control and Pyroclast runs diverged at
+token 29; Caldera first diverged at 62. The short generations matched.
+A separate end-to-end harness check with a freshly calibrated profile
+measured Scoria 282 / 525 prefill and 53.2 / 89.6 decode; its repeat also
+diverged at 29. Neither first-pass speed nor greedy parity is guaranteed.
+On `--source src/nano.cpp --length 1024 --tokens 256` with that profile,
+two fresh trials gave 395 / 595 prefill and 79.1 / 90.8 decode, with all
+four generations identical. Pyroclast remains faster at prefill.
+
+**OpenMP sensitivity:** after switching model packs and returning to the
+GGUF, a later interleaved sweep showed substantial first-decode stalls.
+With decode profiling enabled, three-trial medians were 34.2 / 70.7 with
+default active waiting, 38.6 / 80.1 with `OMP_NUM_THREADS=12` alone,
+and 77.8 / 86.9 with both `OMP_NUM_THREADS=12 GOMP_SPINCOUNT=30000`.
+The latter limits idle spinning with GNU OpenMP; the median CPU miss
+time per scalar call fell from 20.0 to 4.9 ms on first decode. The timing
+is sensitive to host load, not just model and GPU. Try the bounded setting
+before relying on the higher active-wait numbers.
+
+With the bounded setting, a fresh ranking and no decode profiler, three
+more trials gave **322 / 508 prefill, 81.7 / 88.2 decode**, 4.39 s ready,
+6.75 s to first completion and 8.49 s through both requests. First decode
+ranged from 73.9 to 87.0. Four of six generations matched the first; two
+repeats diverged at token 29. With the same settings, the short prompt
+measured 36.0 / 87.0 decode, with all six generations identical.
 
 ### Integrated GPU expert misses
 
@@ -356,7 +518,7 @@ head, and tiles stop at recurrent checkpoints. Above position 2047, sparse
 selection still runs separately per row.
 
 Set `SCORIA_NANO_PREFILL_ROWS=0` for the older paired path, or use multiples
-of four through 64 to limit tile size. DFlash2 uses complete 16-row tiles
+of four through 256 to select tile size (64 by default). DFlash2 uses complete 16-row tiles
 for target readout and KV injection, then pairs or single rows for the tail.
 Limits below 16 disable batched adapter prefill. Unavailable mapped
 host memory, tiny synchronous expert caches and optional FP16 RTX staging

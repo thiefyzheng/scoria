@@ -1,4 +1,4 @@
-"""Run a fixed greedy token-ID workload on Scoria, Pyroclast and llama-server backends."""
+"""Run fixed greedy token IDs on Scoria, Pyroclast, Caldera and llama-server."""
 import argparse
 import json
 import socket
@@ -11,10 +11,10 @@ import urllib.request
 from nano_cache import measure
 
 
-def pyroclast(args, binary, prompt):
-    # bench prepends BOS, then advances by --pp tokens per round.
-    text = "The capital of France is"
-    model = str(Path(args.model).resolve().parent)
+def pyroclast(args, binary, prompt, text="The capital of France is"):
+    # bench prepends BOS and advances by --pp per round. Give it exactly
+    # one round of text so it repeats the same prefix instead of continuing.
+    model = str(Path(args.model).resolve())
     token_ids = subprocess.check_output([binary, "tokens", text, "--model", model], text=True)
     if list(map(int, token_ids.strip().split(","))) != prompt[1:]:
         raise RuntimeError("Pyroclast tokenization differs")
@@ -23,13 +23,60 @@ def pyroclast(args, binary, prompt):
         path.write_text(text)
         save = Path(tmp) / "generated"
         subprocess.run([binary, "bench", "--model", model, "--text", str(path),
-                        "--ctx", "2048", "--pp", str(len(prompt)-1), "--tg", str(args.tokens),
+                        "--ctx", str(getattr(args, "ctx", 2048)), "--pp", str(len(prompt)-1), "--tg", str(args.tokens),
                         "--rounds", "2", "--save", str(save), "--draft", "off", "--guess", "0",
                         "--temp", "0", "--seed", "42"], check=True)
         runs = [list(map(int, Path(f"{save}.{i}").read_text().split())) for i in range(2)]
         if any(len(ids) != args.tokens for ids in runs):
             raise RuntimeError("Pyroclast stopped early")
         return runs
+
+
+def caldera(args, prompt):
+    # Caldera requires a separately packed model. Its native decode clock
+    # includes the first generated token, unlike Pyroclast's bench clock.
+    cmd = [args.caldera, "--serve", "--model", args.caldera_model,
+           "--max-context", str(getattr(args, "ctx", 2048)), "--spec", "0", "--prompt-cache", "0"]
+    runs = []
+    start = time.monotonic()
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            def read():
+                line = proc.stdout.readline()
+                if not line.strip() or line.startswith("ERR"):
+                    raise RuntimeError(line.strip() or "Caldera exited")
+                return line.split()
+
+            while read()[0] != "READY":
+                pass
+            print(f"Caldera ready in {time.monotonic()-start:.2f} s", flush=True)
+            for i in range(2):
+                ids = []
+                print("GEN", args.tokens, "temperature=0", *prompt, file=proc.stdin, flush=True)
+                while True:
+                    row = read()
+                    if row[0] == "T":
+                        if not ids:
+                            first = time.monotonic()
+                        ids.append(int(row[1]))
+                        last = time.monotonic()
+                    elif row[0] == "DONE":
+                        break
+                if (len(row) < 9 or len(ids) != args.tokens or int(row[1]) != args.tokens
+                        or int(row[2]) != len(prompt) or any(map(int, row[6:9]))
+                        or float(row[3]) <= 0 or float(row[4]) <= 0):
+                    raise RuntimeError(f"unexpected Caldera counts, speculation or reuse: {row}")
+                print(f"Caldera pass {i+1}: prefill {row[3]} ms ({len(prompt)*1000/float(row[3]):.2f} tok/s), "
+                      f"decode {args.tokens*1000/float(row[4]):.2f} native tok/s, "
+                      f"{(args.tokens-1)/(last-first):.2f} tok/s after first token", flush=True)
+                runs.append(ids)
+            print("QUIT", file=proc.stdin, flush=True)
+            if proc.wait(timeout=30):
+                raise RuntimeError("Caldera failed on shutdown")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return runs
 
 
 def llama(args, binary, prompt):
@@ -88,14 +135,18 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--scoria", action="append", default=[])
     parser.add_argument("--pyroclast")
+    parser.add_argument("--caldera", help="path to basalt")
+    parser.add_argument("--caldera-model", help="corresponding .basalt or .caldera pack")
     parser.add_argument("--llama", action="append", default=[])
     parser.add_argument("--tokens", type=int, default=48)
     parser.add_argument("--port", type=int, default=18096)
     parser.add_argument("--extra", nargs=argparse.REMAINDER, default=[])
     args = parser.parse_args()
     prompt = [1, 2599, 9056, 1398, 10188, 1460]
-    if not (args.scoria or args.llama or args.pyroclast):
-        parser.error("specify --scoria, --pyroclast or --llama")
+    if bool(args.caldera) != bool(args.caldera_model):
+        parser.error("provide --caldera and --caldera-model together")
+    if not (args.scoria or args.llama or args.pyroclast or args.caldera):
+        parser.error("specify --scoria, --pyroclast, --caldera or --llama")
     if not 2 <= args.tokens <= 2048-len(prompt):
         parser.error("token count out of range")
     outputs = []
@@ -107,6 +158,8 @@ if __name__ == "__main__":
             raise RuntimeError("Scoria repeated prompt changed output")
     if args.pyroclast:
         outputs.extend(pyroclast(args, args.pyroclast, prompt))
+    if args.caldera:
+        outputs.extend(caldera(args, prompt))
     for binary in args.llama:
         outputs.extend(llama(args, binary, prompt))
     print("First output IDs:", outputs[0])
