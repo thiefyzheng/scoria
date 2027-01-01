@@ -11,7 +11,8 @@ __device__ inline float wave_sum(float x) {
 __device__ inline float logistic(float x) { return 1.f / (1.f + expf(-x)); }
 
 // History is time-major so adjacent channels load adjacent floats.
-__global__ void conv(float* qkv, float* hist, const float* filter, float* output = nullptr, int rows = 1) {
+__global__ void conv(float* qkv, float* hist, const float* filter, float* output = nullptr, int rows = 1,
+                     float* prefixes = nullptr, int stride = 0) {
     if (!output) output = hist;
     constexpr int n = 16896;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -23,6 +24,12 @@ __global__ void conv(float* qkv, float* hist, const float* filter, float* output
         a = b;
         b = c;
         c = x;
+        if (prefixes && t+1 < rows) {
+            float* dst = prefixes + t*stride + i;
+            dst[0] = a;
+            dst[n] = b;
+            dst[2*n] = c;
+        }
     }
     output[i] = a;
     output[i+n] = b;
@@ -31,7 +38,8 @@ __global__ void conv(float* qkv, float* hist, const float* filter, float* output
 
 // A wave owns a full state row and keeps it in registers for all three updates.
 __global__ void delta(const float* qkv, float* state, float* gate, const float* alpha,
-                      const float* beta, const float* dt, const float* a, float* output = nullptr, int rows = 1) {
+                      const float* beta, const float* dt, const float* a, float* output = nullptr, int rows = 1,
+                     float* prefixes = nullptr, int stride = 0) {
     if (!output) output = state;
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int lane = threadIdx.x % 32, h = row / 64;
@@ -65,6 +73,11 @@ __global__ void delta(const float* qkv, float* state, float* gate, const float* 
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) s[i] += k[i]*d;
             }
+        }
+        if (prefixes && t+1 < rows) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                prefixes[t*stride + row*128 + lane + 32*i] = s[i];
         }
         qkv += 16896;
         alpha += 24;

@@ -1,0 +1,64 @@
+#version 450
+// One workgroup (or Intel subgroup) per matrix row and route. Read GGUF blocks,
+// including the unaligned scale byte preceding each 16-byte code array.
+#ifdef INTEL_SIMD8
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+#else
+layout(local_size_x=32) in;
+#endif
+layout(binding=0,std430) readonly buffer Input { float x[]; };
+layout(binding=1,std430) readonly buffer Weights { uint packed[]; };
+layout(binding=2,std430) buffer Output { float y[]; };
+layout(push_constant) uniform Args { uint down; uint routes; };
+shared float partial[32];
+uint byteAt(uint p) { return (packed[p/4] >> (8*(p%4))) & 255; }
+const float lut[16] = float[](0,.5,1,1.5,2,3,4,6,0,-.5,-1,-1.5,-2,-3,-4,-6);
+void main() {
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+#ifdef INTEL_SIMD8
+    row = row*16 + gl_SubgroupID;
+    lane = gl_SubgroupInvocationID;
+#endif
+    uint blocks = down == 0 ? 24 : 128;
+    uint base = (uint(x[r]) * 2 + down) * 1671168 + row*blocks*17;
+    float sum = 0;
+    for (uint b=0; b<blocks; ++b) {
+        uint p = base + 17*b;
+        uint e = byteAt(p);
+        float scale = uintBitsToFloat(e == 0 ? 0x00400000u : e<<23);
+#ifdef INTEL_SIMD8
+        // Eight lanes cover an entire block without workgroup barriers.
+        uint a = byteAt(p+1+lane), c = byteAt(p+9+lane);
+        uint i = 32*b + lane;
+        float dot4 = 0;
+        for (uint j=0; j<4; ++j) {
+            uint code = ((j%2 == 0 ? a : c) >> (4*(j/2))) & 15;
+            float v = down == 0 ? x[routes+r*768+i+8*j] : y[r*4096+i+8*j];
+            dot4 = fma(lut[code], v, dot4);
+        }
+        sum = fma(scale,dot4,sum);
+#else
+        uint code = (byteAt(p+1+lane%16) >> (4*(lane/16))) & 15;
+        uint i = 32*b + lane;
+        float v = down == 0 ? x[routes+r*768+i] : y[r*4096+i];
+        sum = fma(scale*lut[code],v,sum);
+#endif
+    }
+#ifdef INTEL_SIMD8
+    sum = subgroupAdd(sum);
+#else
+    partial[lane] = sum;
+    for (uint d=16; d>0; d>>=1) {
+        barrier();
+        if (lane < d) partial[lane] += partial[lane+d];
+    }
+    if (lane == 0) sum = partial[0];
+#endif
+    if (lane == 0) {
+        if (down == 0) {
+            float t = 16*tanh(max(sum,0)/16);
+            y[r*4096+row] = t*t;
+        } else y[routes*4096+r*768+row] = sum;
+    }
+}

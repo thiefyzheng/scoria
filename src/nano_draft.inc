@@ -2,6 +2,8 @@
 // to share the engine's HIP stream and move-only device buffers.
 __global__ void nano_capture(const float* x, const float* w, float* dst) {
     const int c = blockIdx.x * 256 + threadIdx.x;
+    x += blockIdx.y * kStreams;
+    dst += blockIdx.y * 5 * kEmb;
     dst[c] = x[3*c] * w[0] + x[3*c+1] * w[1] + x[3*c+2] * w[2];
 }
 
@@ -87,6 +89,9 @@ struct NanoDraft {
             if (!stride) stride = n;
             if (m == 1) nano_draft_gemv<1><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
             else if (m == 2) nano_draft_gemv<2><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
+            else if (m == 3) nano_draft_gemv<3><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
+            else if (m == 4) nano_draft_gemv<4><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
+            else if (m == 8) nano_draft_gemv<8><<<n/8, 256, 0, st>>>(w.data(), x, y, k, stride);
             else if (m == B) nano_draft_gemm<<<n/16, 256, 0, st>>>(w.data(), x, y, k, stride);
             else throw std::logic_error("Unsupported Nano DFlash2 batch");
         }
@@ -155,7 +160,7 @@ struct NanoDraft {
     Matrix fc, hidden;
     Codes prev, next;
     F enc_norm, out_norm;
-    F captured{2*5*H}, residual{B*H}, norm{B*H}, dyn{B*DYN}, conv{B*H};
+    F captured{B*5*H}, residual{B*H}, norm{B*H}, dyn{B*DYN}, conv{B*H};
     F qkv{B*QKV}, qrot{B*H}, attn{B*H}, proj{B*H}, gu{B*2*FF}, mid{B*FF};
     Half k_block{B*KV}, v_block{B*KV};
 
@@ -208,17 +213,17 @@ struct NanoDraft {
         }
     }
 
-    void capture(int layer, int row, const float* streams, const float* hc_head_read) {
+    void capture(int layer, int row, const float* streams, const float* hc_head_read, int rows = 1) {
         for (int i = 0; i < 5; ++i) {
             if (layer == taps[i])
-                nano_capture<<<H/256, 256, 0, st>>>(streams, hc_head_read, captured.data() + (5*row+i)*H);
+                nano_capture<<<dim3(H/256,rows), 256, 0, st>>>(streams, hc_head_read, captured.data() + (5*row+i)*H);
         }
     }
 
     // Only the verified prefix is visible to propose(). A rejected row will
     // be overwritten by the next real token at the same absolute position.
     void inject(int pos, int rows) {
-        if (rows != 1 && rows != 2) throw std::logic_error("Invalid Nano DFlash2 injection size");
+        if (rows != 1 && rows != 2 && rows != 4 && rows != 8 && rows != B) throw std::logic_error("Invalid Nano DFlash2 injection size");
         fc.apply(st, captured.data(), proj.data(), rows);
         glimmer::rms_norm_f32<<<rows, 256, 0, st>>>(norm.data(), proj.data(), enc_norm.data(), H, eps);
         for (auto& l : layers) {
@@ -240,7 +245,7 @@ struct NanoDraft {
         glimmer::residual_add_f32<<<B*H/256, 256, 0, st>>>(residual.data(), conv.data(), B*H);
     }
 
-    float* propose(int pos, const float* host_embeddings) {
+    void propose(int pos, const float* host_embeddings) {
         HIPCK(hipMemcpyAsync(residual.p, host_embeddings, residual.bytes, hipMemcpyHostToDevice, st));
         for (auto& l : layers) {
             begin_block(l.attn_norm, l.attn_conv, l.attn_base);
@@ -263,28 +268,37 @@ struct NanoDraft {
             l.down.apply(st, mid.data(), proj.data());
             end_block(l.mlp_base);
         }
-        // Slot zero is the anchor. Only project the first masked slot while
-        // the target's verifier handles one speculative candidate at a time.
-        glimmer::rms_norm_f32<<<1, 256, 0, st>>>(norm.data(), residual.data()+H, out_norm.data(), H, eps);
+    }
+
+    // KV injection uses norm/proj/qkv but leaves the noncausal draft
+    // residual intact. Re-score a later mask using the actual predecessor.
+    float* mask(int slot, int count=1) {
+        glimmer::rms_norm_f32<<<count, 256, 0, st>>>(norm.data(), residual.data()+slot*H, out_norm.data(), H, eps);
         return norm.data();
     }
 
-    int select(int anchor_tok, float* logits) {
-        float values[64], gate[RANK];
-        int ids[64];
-        hidden.apply(st, norm.data(), proj.data(), 1);
-        glimmer_top64(logits, 1, kVocab, gu.data(), FF, values, ids, st);
-        HIPCK(hipMemcpyAsync(gate, proj.p, sizeof(gate), hipMemcpyDeviceToHost, st));
+    // Score consecutive masks together, conditioning each selector on
+    // the preceding candidate. The target checks every candidate in order.
+    bool select(int anchor, float* logits, int* guesses, int count) {
+        float values[3*64], gates[3*RANK];
+        int ids[3*64];
+        hidden.apply(st, norm.data(), proj.data(), count);
+        glimmer_top64(logits, count, kVocab, gu.data(), FF, values, ids, st);
+        HIPCK(hipMemcpyAsync(gates, proj.p, count*RANK*sizeof(float), hipMemcpyDeviceToHost, st));
         HIPCK(hipStreamSynchronize(st));
-        for (int j = 0; j < RANK; ++j) gate[j] *= decode(prev[anchor_tok*RANK+j]);
-        int best = 0;
-        for (int i = 0; i < 32; ++i) {
-            if (unsigned(ids[i]) >= kVocab) return -1;
-            float dot = 0;
-            for (int j = 0; j < RANK; ++j) dot += gate[j]*decode(next[ids[i]*RANK+j]);
-            values[i] += dot;
-            if (values[i] > values[best]) best = i;
+        for (int r = 0; r < count; ++r) {
+            float* gate = gates + r*RANK;
+            for (int j = 0; j < RANK; ++j) gate[j] *= decode(prev[anchor*RANK+j]);
+            int best = r*64;
+            for (int i = r*64; i < r*64+32; ++i) {
+                if (unsigned(ids[i]) >= kVocab) return false;
+                float dot = 0;
+                for (int j = 0; j < RANK; ++j) dot += gate[j]*decode(next[ids[i]*RANK+j]);
+                values[i] += dot;
+                if (values[i] > values[best]) best = i;
+            }
+            guesses[r] = anchor = ids[best];
         }
-        return ids[best];
+        return true;
     }
 };

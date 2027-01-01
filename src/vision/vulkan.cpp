@@ -18,6 +18,12 @@ constexpr uint32_t portable[] =
 constexpr uint32_t attention_shader[] =
 #include "attention.inc"
     ;
+constexpr uint32_t moe_intel[] =
+#include "nano_moe_intel.inc"
+    ;
+constexpr uint32_t moe_shader[] =
+#include "nano_moe.inc"
+    ;
 using namespace vk;
 struct SharedBuffer {
     Device device;
@@ -71,13 +77,14 @@ struct VulkanVision::Impl {
     Queue queue;
     UniqueDescriptorSetLayout layout;
     UniquePipelineLayout pl;
-    UniquePipeline pipeline, attn;
+    UniquePipeline pipeline, attn, moe;
+    bool simd8 = false;
     UniqueDescriptorPool descriptors;
     DescriptorSet set;
     UniqueCommandPool pool;
     CommandBuffer cmd;
     UniqueFence done;
-    SharedBuffer input, output, kv;
+    SharedBuffer input, output, kv, staging;
     std::unordered_map<const void *, SharedBuffer> weights;
 
     Impl() {
@@ -190,6 +197,7 @@ struct VulkanVision::Impl {
             }
             return dev->createComputePipelineUnique({}, {{}, stage, *pl}).value;
         };
+        simd8 = supported;
         pipeline = supported ? make_pipeline(shader) : make_pipeline(portable);
         if (supported)
             attn = make_pipeline(attention_shader);
@@ -201,17 +209,25 @@ struct VulkanVision::Impl {
         done = dev->createFenceUnique({});
     }
 
-    void dispatch(SharedBuffer &weight, uint32_t m, uint32_t n, uint32_t k, bool attention = false) {
+    void dispatch(SharedBuffer &weight, uint32_t m, uint32_t n, uint32_t k, bool attention = false, bool experts = false) {
         DescriptorBufferInfo buffers[] = {
             {*input.buf, 0, input.size}, {*weight.buf, 0, weight.size}, {*output.buf, 0, output.size}};
         WriteDescriptorSet write(set, 0, 0, 3, DescriptorType::eStorageBuffer, nullptr, buffers);
         dev->updateDescriptorSets(write, {});
         cmd.begin({CommandBufferUsageFlagBits::eOneTimeSubmit});
-        cmd.bindPipeline(PipelineBindPoint::eCompute, attention ? *attn : *pipeline);
+        cmd.bindPipeline(PipelineBindPoint::eCompute, experts ? *moe : attention ? *attn : *pipeline);
         cmd.bindDescriptorSets(PipelineBindPoint::eCompute, *pl, 0, set, {});
         uint32_t args[] = {n, k};
         cmd.pushConstants(*pl, ShaderStageFlagBits::eCompute, 0, 8, args);
-        if (attention)
+        if (experts) {
+            cmd.dispatch(simd8 ? 256 : 4096, m, 1);
+            MemoryBarrier barrier(AccessFlagBits::eShaderWrite, AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(PipelineStageFlagBits::eComputeShader, PipelineStageFlagBits::eComputeShader,
+                                {}, barrier, {}, {});
+            args[0] = 1;
+            cmd.pushConstants(*pl, ShaderStageFlagBits::eCompute, 0, 8, args);
+            cmd.dispatch(simd8 ? 48 : 768, m, 1);
+        } else if (attention)
             cmd.dispatch((n + 7) / 8, m, 1);
         else
             cmd.dispatch(n / 32, m / 32, 1);
@@ -219,7 +235,7 @@ struct VulkanVision::Impl {
         dev->resetFences(*done);
         queue.submit(SubmitInfo(0, nullptr, nullptr, 1, &cmd), *done);
         if (dev->waitForFences(*done, true, UINT64_MAX) != Result::eSuccess)
-            throw std::runtime_error("Vulkan vision dispatch failed");
+            throw std::runtime_error("Vulkan compute dispatch failed");
     }
 };
 
@@ -311,5 +327,53 @@ extern "C" int igpu_linear(VulkanVision *d, const float *x, const void *w, bool 
     } catch (const std::exception &e) {
         last_error = e.what();
         return -1;
+    }
+}
+
+// Stage only routed misses. Adjacent routes for the same expert share one
+// packed GGUF pair. Bound staging independently of model and prompt size.
+void VulkanVision::nano_moe(const uint8_t *up, const uint8_t *down, const float *x, const int *ids,
+                            const float *weights, const int *routes, int count, int rows, int topk, float *out) {
+    auto &d = *impl;
+    if (!d.moe) {
+        auto module = d.dev->createShaderModuleUnique({{}, d.simd8 ? sizeof(moe_intel) : sizeof(moe_shader),
+                                                       d.simd8 ? moe_intel : moe_shader});
+        PipelineShaderStageCreateInfo stage({}, ShaderStageFlagBits::eCompute, *module, "main");
+        PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup(8);
+        if (d.simd8) {
+            stage.flags = PipelineShaderStageCreateFlagBits::eRequireFullSubgroups;
+            stage.pNext = &subgroup;
+        }
+        d.moe = d.dev->createComputePipelineUnique({}, {{}, stage, *d.pl}).value;
+    }
+    constexpr size_t bytes = 4096 * 768 / 32 * 17;
+    constexpr int batch = 32;
+    d.staging.reserve(d.gpu, *d.dev, batch * 2 * bytes);
+    d.input.reserve(d.gpu, *d.dev, batch * 769 * sizeof(float));
+    d.output.reserve(d.gpu, *d.dev, batch * (4096 + 768) * sizeof(float));
+    auto *buf = static_cast<uint8_t *>(d.staging.data);
+    auto *input = static_cast<float *>(d.input.data);
+    std::fill_n(out, rows * 768, 0.f);
+    for (int base = 0; base < count; base += batch) {
+        int n = std::min(batch, count - base);
+        auto route = [&](int i) { return routes ? routes[base+i] : base+i; };
+        int slot = -1;
+        for (int i = 0; i < n; ++i) {
+            int j = route(i), e = ids[j];
+            if (!i || e != ids[route(i-1)]) {
+                ++slot;
+                std::memcpy(buf + 2*slot*bytes, up + e*bytes, bytes);
+                std::memcpy(buf + (2*slot+1)*bytes, down + e*bytes, bytes);
+            }
+            input[i] = float(slot);
+            std::copy_n(x + j/topk*768, 768, input + n + i*768);
+        }
+        d.dispatch(d.staging, n, 0, n, false, true);
+        auto *parts = static_cast<float *>(d.output.data) + n*4096;
+        for (int i = 0; i < n; ++i) {
+            int j = route(i);
+            for (int k = 0; k < 768; ++k)
+                out[j/topk*768+k] += weights[j]*parts[i*768+k];
+        }
     }
 }

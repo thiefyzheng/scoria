@@ -11,6 +11,9 @@
 #include "glimmer_model.h"  // shared GPU top-64 reduction
 #include "kernels/nano.h"
 #include "nano_cpu.h"
+#ifdef SCORIA_VULKAN_MOE
+#include "vision/vulkan.h"
+#endif
 #include "nano_5060m.h"
 #include "gguf_loader.h"
 
@@ -78,6 +81,7 @@ struct PrefillStage {
 constexpr size_t kBatchOffset = 65536;
 static_assert(kBatchOffset + sizeof(PrefillStage) <= kNanoStageBytes);
 
+constexpr int kMaxVerify = 16;
 constexpr int kMaxCtx = 524288;
 constexpr size_t kMiB = 1024ull * 1024ull;
 
@@ -133,12 +137,16 @@ __device__ __forceinline__ float hip_dot_mxfp4_block_fdot2(uint4 c, uint8_t eb, 
     #pragma unroll
     for (int w = 0; w < 4; ++w) {
         const uint32_t word = ws[w];
+        // Look up all four magnitudes per nibble plane in parallel. Each
+        // FP16 value has a zero low byte. Interleave the signed high bytes
+        // with zero selectors while retaining the original dot order.
+        const uint32_t lo = __builtin_amdgcn_perm(kHi,kLo,word & 0x07070707u)
+                          ^ ((word & 0x08080808u) << 4);
+        const uint32_t hi = __builtin_amdgcn_perm(kHi,kLo,(word >> 4) & 0x07070707u)
+                          ^ (word & 0x80808080u);
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const uint32_t u = (word >> (8 * k)) & 0xffu;
-            const uint32_t sel = ((u & 0x07u) << 8) | ((u & 0x70u) << 20);
-            const uint32_t pk = __builtin_amdgcn_perm(kHi, kLo, sel)
-                              ^ (((u & 0x08u) << 12) | ((u & 0x80u) << 24));
+            const uint32_t pk = __builtin_amdgcn_perm(hi,lo,0x040c000cu + k*0x01000100u);
             h2_t q;
             __builtin_memcpy(&q, &pk, 4);
             acc = __builtin_amdgcn_fdot2(q, x2[4 * w + k], acc, false);
@@ -148,29 +156,32 @@ __device__ __forceinline__ float hip_dot_mxfp4_block_fdot2(uint4 c, uint8_t eb, 
 }
 
 // Coalesced int4 SoA Q8_0 GEMV: packed h2_t LDS + ld_nt_u4 + __builtin_amdgcn_fdot2.
-template <int LDS_HALVES, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT, int Tile=1>
-__global__ void __launch_bounds__(256) k_q8_gemv(
+template <int LDS_HALVES, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT, int Tile>
+__device__ __forceinline__ void q8_rows(int first_row,
     const int4* __restrict__ codes,
     const _Float16* __restrict__ scales,
     const float* __restrict__ x,
     int N, int K,
     const float* __restrict__ res,
     float* __restrict__ y,
-    float* __restrict__ y_copy, int stride = 0) {
-    __shared__ __align__(16) h2_t xs2[LDS_HALVES];
+    float* __restrict__ y_copy, int stride) {
+    // Scalar Q8 GEMV reads one block per lane. Skew adjacent blocks
+    // by one word to avoid 8-way LDS bank conflicts.
+    constexpr int pitch = Tile == 1 ? 9 : 8;
+    __shared__ __align__(16) h2_t xs2[LDS_HALVES/8*pitch];
     const int n_pairs = Tile * (K >> 1);
     const int first = blockIdx.y * Tile;
     x += first * K;
     const float2* xf2 = reinterpret_cast<const float2*>(x);
     for (int i = threadIdx.x; i < n_pairs; i += 256) {
         const float2 p = xf2[i];
-        xs2[i] = h2_t{(_Float16)p.x, (_Float16)p.y};
+        xs2[(i/8)*pitch + i%8] = h2_t{(_Float16)p.x, (_Float16)p.y};
     }
     __syncthreads();
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + warp;
+    const int row = first_row + warp;
     if (row >= N) return;
 
     const int n_half = K >> 4;
@@ -183,13 +194,13 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
     for (int h = lane; h < n_half; h += 32) {
         const uint4 v = ld_nt_u4(cr + h);
         const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
-        const h2_t* xp2 = xs2 + (h << 3);
+        const h2_t* xp2 = xs2 + h*pitch;
         float acc[Tile] = {};
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
             const uint32_t ux = ws[w] ^ 0x80808080u;
-            const uint32_t b0 = (ux & 0xffu) | ((ux & 0xff00u) << 8) | 0x64006400u;
-            const uint32_t b1 = ((ux >> 16) & 0xffu) | ((ux >> 8) & 0x00ff0000u) | 0x64006400u;
+            const uint32_t b0 = __builtin_amdgcn_perm(0x64646464u, ux, 0x04010400u);
+            const uint32_t b1 = __builtin_amdgcn_perm(0x64646464u, ux, 0x04030402u);
             h2_t q0, q1;
             __builtin_memcpy(&q0, &b0, 4);
             __builtin_memcpy(&q1, &b1, 4);
@@ -213,6 +224,49 @@ __global__ void __launch_bounds__(256) k_q8_gemv(
             y[idx] = v;
             if constexpr (COPY_OUT) y_copy[idx] = v;
         }
+    }
+}
+
+template <int LDS_HALVES, bool APPLY_ACT, bool ADD_RES, bool COPY_OUT, int Tile=1>
+__global__ void __launch_bounds__(256) k_q8_gemv(
+    const int4* __restrict__ codes,
+    const _Float16* __restrict__ scales,
+    const float* __restrict__ x,
+    int N, int K,
+    const float* __restrict__ res,
+    float* __restrict__ y,
+    float* __restrict__ y_copy, int stride = 0) {
+    q8_rows<LDS_HALVES,APPLY_ACT,ADD_RES,COPY_OUT,Tile>(
+        blockIdx.x*8,codes,scales,x,N,K,res,y,y_copy,stride);
+}
+
+// Each input projection consumes the same embedding. Dispatch one grid
+// per layer with a contiguous block range for each matrix. All widths
+// are multiples of eight, so a workgroup never crosses a matrix boundary.
+struct DecodeProjection {
+    const int4* codes;
+    const _Float16* scales;
+    float* dest;
+    int rows, stride;
+};
+
+template<int Count> struct ProjectionGroup {
+    DecodeProjection matrices[Count];
+};
+
+template<int Tile, int Count>
+__global__ void __launch_bounds__(256) k_decode_inputs(
+    const float* x, ProjectionGroup<Count> group) {
+    int row = blockIdx.x*8;
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        const auto m = group.matrices[i];
+        if (row < m.rows) {
+            q8_rows<Tile*kEmb/2,false,false,false,Tile>(
+                row,m.codes,m.scales,x,m.rows,kEmb,nullptr,m.dest,nullptr,m.stride);
+            return;
+        }
+        row -= m.rows;
     }
 }
 
@@ -369,7 +423,7 @@ __global__ void __launch_bounds__(256) k_moe_up_cached(
     const float* __restrict__ x_in,
     const int* __restrict__ slot_ids,
     float* __restrict__ h_out, const int* order = nullptr) {
-    __shared__ __align__(16) h2_t xs2[M][kHidden / 2];
+    __shared__ __align__(16) h2_t xs2[M][24 * 17];
     const int hit = blockIdx.y*M;
     const int slot = slot_ids[hit];
     #pragma unroll
@@ -378,7 +432,7 @@ __global__ void __launch_bounds__(256) k_moe_up_cached(
         for (int i = threadIdx.x; i < (kHidden / 2); i += 256) {
             const int b = i >> 4;
             const int j = i & 15;
-            xs2[r][i] = h2_t{(_Float16)x[b*32+j], (_Float16)x[b*32+16+j]};
+            xs2[r][17*b+j] = h2_t{(_Float16)x[b*32+j], (_Float16)x[b*32+16+j]};
         }
     }
     __syncthreads();
@@ -393,7 +447,7 @@ __global__ void __launch_bounds__(256) k_moe_up_cached(
         const auto scale = up_scales[base_blk + b];
         #pragma unroll
         for (int r = 0; r < M; ++r)
-            sum[r] += hip_dot_mxfp4_block_fdot2(codes, scale, xs2[r]+b*16);
+            sum[r] += hip_dot_mxfp4_block_fdot2(codes, scale, xs2[r]+b*17);
     }
     #pragma unroll
     for (int r = 0; r < M; ++r) {
@@ -413,7 +467,7 @@ __global__ void __launch_bounds__(256) k_moe_down_cached(
     const int* __restrict__ slot_ids,
     const float* __restrict__ hit_wts,
     float* __restrict__ out_parts, const int* order = nullptr) {
-    __shared__ __align__(16) h2_t hs2[M][kInter / 2];
+    __shared__ __align__(16) h2_t hs2[M][128 * 17];
     const int hit = blockIdx.y*M;
     const int slot = slot_ids[hit];
     #pragma unroll
@@ -422,7 +476,7 @@ __global__ void __launch_bounds__(256) k_moe_down_cached(
         for (int i = threadIdx.x; i < (kInter / 2); i += 256) {
             const int b = i >> 4;
             const int j = i & 15;
-            hs2[r][i] = h2_t{(_Float16)hp[b*32+j], (_Float16)hp[b*32+16+j]};
+            hs2[r][17*b+j] = h2_t{(_Float16)hp[b*32+j], (_Float16)hp[b*32+16+j]};
         }
     }
     __syncthreads();
@@ -442,7 +496,7 @@ __global__ void __launch_bounds__(256) k_moe_down_cached(
             const auto scale = down_scales[base_blk + b];
             #pragma unroll
             for (int r = 0; r < M; ++r)
-                sum[r] += hip_dot_mxfp4_block_fdot2(codes, scale, hs2[r]+b*16);
+                sum[r] += hip_dot_mxfp4_block_fdot2(codes, scale, hs2[r]+b*17);
         }
         #pragma unroll
         for (int r = 0; r < M; ++r) {
@@ -675,9 +729,13 @@ struct GlobalExpertCache {
     bool drain_req = false;
     std::thread worker;
 
+    std::vector<uint64_t> route_counts;
+
     ~GlobalExpertCache() { stop_promoter(); }
 
     void init(size_t requested_mib) {
+        if (const char* profile = std::getenv("SCORIA_NANO_PROFILE"); profile && string(profile) == "1")
+            route_counts.resize(kLayers * kExperts);
         slot_of.assign(kLayers * kExperts, -1);
         iter_of.assign(kLayers * kExperts, lru.end());
         misses.assign(kLayers * kExperts, 0);
@@ -876,6 +934,7 @@ struct GlobalExpertCache {
     }
 
     int lookup_and_touch(int layer, int expert) {
+        if (!route_counts.empty()) ++route_counts[layer * kExperts + expert];
         if (cap <= 0) return -1;
         int key = layer * kExperts + expert;
         int s = slot_of[key];
@@ -887,6 +946,10 @@ struct GlobalExpertCache {
         if (cap <= 0) return;
         int key = layer * kExperts + expert;
         if (misses[key] < 255) ++misses[key];
+    }
+
+    int demand(int layer, int expert) const {
+        return misses[layer * kExperts + expert];
     }
 
     bool should_promote(int layer, int expert) const {
@@ -1027,6 +1090,9 @@ struct NanoEngine {
     GlobalExpertCache cache;
 
     // CPU Tier-3 scratch
+#ifdef SCORIA_VULKAN_MOE
+    std::unique_ptr<VulkanVision> igpu;
+#endif
     int cpu_threads = 14;
     std::vector<float> cpu_scratch;
     std::vector<float> emb_tmp;
@@ -1043,6 +1109,7 @@ struct NanoEngine {
         return std::chrono::duration<double,std::milli>(clk::now()-t).count();
     }
     DevBuf proposal_conv, proposal_state;
+    DevBuf prefix_conv, prefix_state;
     bool trace_cache = false;
     double load_s = 0.0;
     uint64_t stat_hits = 0, stat_misses = 0, stat_5060m_calls = 0, stat_promos = 0;
@@ -1128,6 +1195,17 @@ struct NanoEngine {
         print_stats = std::getenv("SCORIA_NANO_STATS") != nullptr;
         fp16_5060m = std::getenv("SCORIA_NANO_FP16_5060M") && std::atoi(std::getenv("SCORIA_NANO_FP16_5060M")) != 0;
         cpu_threads = nano_cpu_default_threads();
+        if (const char* device = std::getenv("SCORIA_NANO_MISSES")) {
+            if (std::string(device) == "igpu") {
+#ifdef SCORIA_VULKAN_MOE
+                igpu = std::make_unique<VulkanVision>();
+                fprintf(stderr, "Nano expert misses on Vulkan iGPU\n");
+#else
+                throw std::runtime_error("Nano igpu misses require SCORIA_VULKAN_VISION=ON");
+#endif
+            } else if (std::string(device) != "cpu")
+                throw std::runtime_error("SCORIA_NANO_MISSES expects cpu or igpu");
+        }
         cpu_scratch.resize((size_t)kRoutes * (kInter+kHidden));
         emb_tmp.resize(kBatch*kEmb);
 
@@ -1313,6 +1391,8 @@ struct NanoEngine {
                 std::copy_n(draft_input.data()+kEmb,kEmb,draft_input.data()+i*kEmb);
         }
         cache.init(requested_mib);
+        if (const char* path = std::getenv("SCORIA_NANO_PRELOAD"); path && *path)
+            preload(path);
         reset_state();
         load_s = std::chrono::duration<double>(clk::now() - t0).count();
 
@@ -1330,7 +1410,46 @@ struct NanoEngine {
         }
     }
 
+    // Profiles contain only ranked model-local keys. Never load weight
+    // bytes from a profile. Leave at least half the LRU for new demand.
+    void preload(const char* path) {
+        std::ifstream file(path);
+        string header;
+        if (!(file >> header) || header != "nano-v1")
+            throw std::runtime_error("Invalid Nano preload profile");
+        std::vector<int> keys;
+        std::vector<bool> seen(kLayers*kExperts);
+        while (file >> std::ws && !file.eof()) {
+            int key;
+            if (!(file >> key) || key < 0 || key >= kLayers*kExperts ||
+                seen[key] || !L[key/kExperts].is_moe)
+                throw std::runtime_error("Bad expert key in Nano preload profile");
+            seen[key] = true;
+#ifdef SCORIA_CUDA
+            if (cu_slot_of_layer[key/kExperts] >= 0) continue;
+#endif
+            if ((int)keys.size() < cache.cap/2) keys.push_back(key);
+        }
+        if (!cache.async_enabled || keys.empty())
+            throw std::runtime_error("Nano preload needs an async cache and eligible experts");
+        const auto start = clk::now();
+        // Submit in reverse rank order so the hottest slots finish last.
+        uint32_t evictions = 0;
+        for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+            int layer = *it/kExperts;
+            const auto& lw = L[layer];
+            if (!cache.enqueue_async(layer,*it%kExperts,lw.up_exps_host,lw.down_exps_host,
+                                     nullptr,0,evictions,keys.size()))
+                throw std::runtime_error("Nano expert preload failed");
+        }
+        cache.drain_promotions();
+        fprintf(stderr, "Nano preloaded %zu experts in %.1f ms\n", keys.size(), since(start));
+    }
+
     ~NanoEngine() {
+        for (size_t key = 0; key < cache.route_counts.size(); ++key)
+            if (cache.route_counts[key])
+                fprintf(stderr, "nano_route %zu %llu\n", key, (unsigned long long)cache.route_counts[key]);
         cache.stop_promoter();
         if (st) (void)hipStreamSynchronize(st);
         if (stage_buf) {
@@ -1396,7 +1515,31 @@ struct NanoEngine {
         } else launch_q8(m, input, out);
     }
 
-    void project_gdn(const LayerWeights& lw, int rows) {
+    static DecodeProjection projection(const Q8Mat& m, DevBuf& dest, size_t offset=0, int stride=0) {
+        return {(const int4*)m.codes.p,(const _Float16*)m.scales.p,
+                (float*)dest.p + offset,m.N,stride};
+    }
+
+    template<int Count>
+    void decode_inputs(int rows, ProjectionGroup<Count> group) {
+        int total = 0;
+        for (auto& m : group.matrices) total += m.rows;
+        auto* x = (const float*)d_pair.p;
+        if (rows == 1) k_decode_inputs<1><<<total/8,256,0,st>>>(x,group);
+        else k_decode_inputs<4><<<dim3(total/8,rows/4),256,0,st>>>(x,group);
+    }
+
+    void project_gdn(const LayerWeights& lw, int rows, bool verifying) {
+        if (rows == 1 || verifying) {
+            decode_inputs(rows,ProjectionGroup<6>{{
+                projection(lw.attn_q,d_qkv,0,16896),
+                projection(lw.attn_k,d_qkv,3072,16896),
+                projection(lw.attn_v,d_qkv,12288,16896),
+                projection(lw.attn_gate,d_gate),
+                projection(lw.ssm_alpha,d_alpha),
+                projection(lw.ssm_beta,d_beta)}});
+            return;
+        }
         auto project = [&](const Q8Mat& m, DevBuf& dest, int offset=0, int stride=0) {
             project_inputs(m, (float*)dest.p + offset, rows, stride);
         };
@@ -1408,14 +1551,14 @@ struct NanoEngine {
         project(lw.ssm_beta, d_beta);
     }
 
-    void run_attn_or_gdn(const LayerWeights& lw, int row, int rows, bool proposal) {
+    void run_attn_or_gdn(const LayerWeights& lw, int row, int rows, bool proposal, bool verifying = false) {
         if (row == 0) {
             k_hc_read_norm<<<dim3(1,rows),256,0,st>>>(
                 (float*)d_streams.p, (float*)lw.hc_attn_read.data.p,
                 (float*)lw.attn_norm.data.p, (float*)d_pair.p);
         }
         if (lw.is_gdn) {
-            if (!row) project_gdn(lw, rows);
+            if (!row) project_gdn(lw, rows, verifying);
             float* qkv = (float*)d_qkv.p + row*16896;
             float* gate = (float*)d_gate.p + row*1536;
             float* conv_l = (float*)d_conv.p + (size_t)lw.gdn_idx * 3 * 16896;
@@ -1423,19 +1566,29 @@ struct NanoEngine {
             // Reuse Codex's verified HIP mixer kernels (src/kernels/nano.h).
             nano::conv<<<16896 / 128, 128, 0, st>>>(
                 qkv, conv_l, (const float*)lw.ssm_conv1d.data.p,
-                proposal ? (float*)proposal_conv.p + (size_t)lw.gdn_idx*3*16896 : nullptr, rows > 2 ? rows : 1);
+                proposal ? (float*)proposal_conv.p + (size_t)lw.gdn_idx*3*16896 : nullptr, rows > 2 ? rows : 1,
+                verifying ? (float*)prefix_conv.p + (size_t)lw.gdn_idx*3*16896 : nullptr,
+                d_conv.bytes/sizeof(float));
             nano::delta<<<384, 128, 0, st>>>(
                 qkv, state_l, gate,
                 (const float*)d_alpha.p+row*24, (const float*)d_beta.p+row*72,
                 (const float*)lw.ssm_dt.data.p, (const float*)lw.ssm_a.data.p,
-                proposal ? (float*)proposal_state.p + (size_t)lw.gdn_idx*24*64*128 : nullptr, rows > 2 ? rows : 1);
+                proposal ? (float*)proposal_state.p + (size_t)lw.gdn_idx*24*64*128 : nullptr, rows > 2 ? rows : 1,
+                verifying ? (float*)prefix_state.p + (size_t)lw.gdn_idx*24*64*128 : nullptr,
+                d_state.bytes/sizeof(float));
             nano::gate_norm<<<dim3(24, rows > 2 ? rows : 1), 32, 0, st>>>(
                 gate, (const float*)lw.ssm_norm.data.p);
             if (rows <= 2) launch_q8(lw.attn_output, gate, (float*)d_y.p);
         } else {
             float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * capacity * 256;
             float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * capacity * 256;
-            if (!row) {
+            if (!row && (rows == 1 || verifying)) {
+                const size_t offset = ((size_t)lw.attn_idx * capacity + pos) * 256;
+                decode_inputs(rows,ProjectionGroup<3>{{
+                    projection(lw.attn_q,d_q_attn),
+                    projection(lw.attn_k,d_kv_k,offset),
+                    projection(lw.attn_v,d_kv_v,offset)}});
+            } else if (!row) {
                 project_inputs(lw.attn_q, (float*)d_q_attn.p, rows);
                 project_inputs(lw.attn_k, kc + (size_t)pos * 256, rows);
                 project_inputs(lw.attn_v, vc + (size_t)pos * 256, rows);
@@ -1636,6 +1789,12 @@ struct NanoEngine {
 
                     // Run Tier-3 CPU misses concurrently with XTX GPU hit kernels!
                     if (n_miss > 0) {
+#ifdef SCORIA_VULKAN_MOE
+                        if (igpu)
+                            igpu->nano_moe(lw.up_exps_host, lw.down_exps_host, h_lat_f32,
+                                           miss_ids, miss_wts, nullptr, n_miss, 1, n_miss, h_cpu_out);
+                        else
+#endif
                         nano_cpu_moe_avx2(lw.up_exps_host, lw.down_exps_host, h_lat_f32,
                                           miss_ids, miss_wts, n_miss, cpu_threads,
                                           cpu_scratch.data(), h_cpu_out);
@@ -1656,6 +1815,17 @@ struct NanoEngine {
                     if (cache.cap > 0 && n_miss > 0) {
                         if (cache.async_enabled) {
                             const int max_p = (cache.n_used < cache.cap) ? 4 : 1;
+                            // Once full we can admit one expert. Break demand
+                            // ties by router order, after the weighted CPU sum.
+                            if (max_p == 1) {
+                                int best = -1;
+                                for (int j = 0; j < n_miss; ++j) {
+                                    if (!cache.should_promote(i, miss_ids[j])) continue;
+                                    if (best < 0 || cache.demand(i, miss_ids[j]) > cache.demand(i, miss_ids[best]))
+                                        best = j;
+                                }
+                                if (best > 0) std::swap(miss_ids[0], miss_ids[best]);
+                            }
                             int promoted = 0;
                             for (int j = 0; j < n_miss && promoted < max_p; ++j) {
                                 int e = miss_ids[j];
@@ -1711,10 +1881,46 @@ struct NanoEngine {
             (const float*)output_norm.data.p, dest);
     }
 
-    int propose(int id) {
-        gguf_dequant_row(emb_host + (size_t)3264*id,8,kEmb,draft_input.data());
-        launch_q8(lm_head,draft->propose(pos,draft_input.data()),(float*)d_logits.p);
-        return draft->select(id,(float*)d_logits.p);
+    bool propose(int id, int slot, int* guesses, int count) {
+        if (slot == 1) {
+            gguf_dequant_row(emb_host + (size_t)3264*id,8,kEmb,draft_input.data());
+            draft->propose(pos,draft_input.data());
+        }
+        float* masks = draft->mask(slot,count);
+        if (count == 1) launch_q8(lm_head,masks,(float*)d_logits.p);
+        else k_q8_gemv<4608,false,false,false,3><<<kVocab/8,256,0,st>>>(
+            (int4*)lm_head.codes.p, (_Float16*)lm_head.scales.p, masks, kVocab, kEmb,
+            nullptr, (float*)d_logits.p, nullptr);
+        return draft->select(id,(float*)d_logits.p,guesses,count);
+    }
+
+    // Consume an anchor and a causal block of guesses. Retain intermediate
+    // recurrent states so a partial acceptance never needs target replay.
+    void verify_block(const int* tokens, int rows, bool greedy, float* scores, int* ids) {
+        prefill(tokens,rows,true);
+        auto* x = (float*)d_x.p;
+        k_hc_read_norm<<<dim3(1,rows),256,0,st>>>(
+            (float*)d_streams.p,(float*)hc_head_read.data.p,(float*)output_norm.data.p,x);
+        batch_q8(lm_head,x,(float*)d_logits.p,rows);
+        if (greedy) {
+            for (int r = 0; r < rows; ++r) argmax_row(r);
+            HIPCK(hipMemcpyAsync(ids,d_arg_out.p,rows*sizeof(int),hipMemcpyDeviceToHost,st));
+        } else {
+            glimmer_top64((float*)d_logits.p,rows,kVocab,(float*)d_ffn_h.p,16384,scores,ids,st);
+        }
+        HIPCK(hipStreamSynchronize(st));
+    }
+
+    void commit_block(int rows, int keep) {
+        if (keep == rows) return;
+        // Attention, sparse index and draft KV past pos are overwritten
+        // causally. Only the recurrent tensors need explicit rollback.
+        auto restore = [&](DevBuf& dst, const DevBuf& prefixes) {
+            HIPCK(hipMemcpyAsync(dst.p,prefixes.p+(keep-1)*dst.bytes,dst.bytes,hipMemcpyDeviceToDevice,st));
+        };
+        restore(d_conv,prefix_conv);
+        restore(d_state,prefix_state);
+        pos -= rows-keep;
     }
 
     void run_head() {
@@ -1868,16 +2074,26 @@ static int sample_logits(const Vec& logits, float temp, float top_p, int k, std:
 }
 
 // Match the longest recent suffix. Never use a token beyond the consumed history.
-static int lookup_draft(const std::vector<int>& history) {
-    int n = (int)history.size(), best = 7, guess = -1;
+static int lookup_draft(const std::vector<int>& history, int* guesses, int limit) {
+    int n = (int)history.size(), best = 7, source = -1;
     for (int end = n-1; end >= std::max(8,n-8192); --end) {
         if (history[end] < 0 || history[end-1] != history.back()) continue;
         int len = 1;
         while (len < std::min(end,64) && history[end-1-len] == history[n-1-len]) ++len;
-        if (len > best) { best = len; guess = history[end]; }
+        if (len > best) { best = len; source = end; }
         if (best == 64) break;
     }
-    return guess;
+    if (source < 0) return 0;
+    // Spend more verification work only on longer suffixes.
+    limit = std::min(limit, best >= 24 ? 15 : best >= 16 ? 7 : best >= 12 ? 3 : 1);
+    int count = 0;
+    // Allow a matched phrase to repeat across the history boundary.
+    for (; count < limit; ++count) {
+        int token = history[source + count%(n-source)];
+        if (token < 0) break;
+        guesses[count] = token;
+    }
+    return count;
 }
 
 int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const char* adapter) try {
@@ -1903,12 +2119,32 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
     int batch = kBatch;
     if (const char* value = std::getenv("SCORIA_NANO_PREFILL_ROWS"))
         batch = std::min<size_t>(kBatch, parse_nonneg_env("SCORIA_NANO_PREFILL_ROWS", value));
-    if (!paired_prefill || model.draft || !model.hip_mapped || model.fp16_5060m ||
+    if (!paired_prefill || !model.hip_mapped || model.fp16_5060m ||
         (model.cache.cap && !model.cache.async_enabled)) batch = 0;
+    int verify_rows = kMaxVerify;
+    if (const char* value = std::getenv("SCORIA_NANO_VERIFY_ROWS")) {
+        verify_rows = parse_nonneg_env("SCORIA_NANO_VERIFY_ROWS",value);
+        if (verify_rows != 2 && verify_rows != 4 && verify_rows != 8 && verify_rows != 16)
+            throw std::runtime_error("SCORIA_NANO_VERIFY_ROWS expects 2, 4, 8 or 16");
+    }
+    if (!model.hip_mapped || model.fp16_5060m || model.trace_cache ||
+        (model.cache.cap && !model.cache.async_enabled)) verify_rows = 2;
     bool checkpoint_has_logits = false;
     if (lookup || model.draft) {
         model.proposal_conv = DevBuf(model.d_conv.bytes);
         model.proposal_state = DevBuf(model.d_state.bytes);
+        // Preserve room for the driver on constrained devices.
+        size_t free_bytes, total_bytes;
+        HIPCK(hipMemGetInfo(&free_bytes,&total_bytes));
+        const size_t snapshot = model.d_conv.bytes + model.d_state.bytes;
+        while (verify_rows > 2 && (verify_rows-1)*snapshot + 256*kMiB > free_bytes)
+            verify_rows /= 2;
+        if (verify_rows > 2) {
+            model.prefix_conv = DevBuf((verify_rows-1)*model.d_conv.bytes);
+            model.prefix_state = DevBuf((verify_rows-1)*model.d_state.bytes);
+            model.d_logits = DevBuf(verify_rows*kVocab*sizeof(float));
+            model.d_arg_out = DevBuf(verify_rows*sizeof(int));
+        }
     }
     std::cout << "READY " << ctx << std::endl;
     auto copy_state = [&](bool restore) {
@@ -2035,14 +2271,14 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         // existing matching snapshot or save the full prompt instead.
         const bool retry = checkpoint_has_logits && checkpoint.size() == prompt.size() &&
                            extends(checkpoint, checkpoint_images) &&
-                           (!model.draft || model.pos - n < glimmer::rewind_guard);
+                           (!model.draft || model.pos - n + verify_rows-1 <= glimmer::rewind_guard);
         if (retry) {
             copy_state(true);
             model.pos = n;
             HIPCK(hipMemcpyAsync(model.d_logits.p, saved_logits.p, saved_logits.bytes,
                                  hipMemcpyDeviceToDevice, model.st));
         } else if (live.size() == prompt.size() || !extends(live, live_images)) {
-            if (checkpoint.size() < prompt.size() && extends(checkpoint, checkpoint_images) && (!model.draft || model.pos - (int)checkpoint.size() < glimmer::rewind_guard)) {
+            if (checkpoint.size() < prompt.size() && extends(checkpoint, checkpoint_images) && (!model.draft || model.pos - (int)checkpoint.size() + verify_rows-1 <= glimmer::rewind_guard)) {
                 copy_state(true);
                 model.pos = (int)checkpoint.size();
             } else {
@@ -2071,7 +2307,8 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
             // requested recurrent-state snapshot, even for an odd prefix.
             const int limit = i < boundary ? std::min(boundary, n-1) : n-1;
             const int tile = model.cache.n_used < model.cache.cap/2 ? std::min(batch, 16) : batch;
-            const int rows = std::min(tile, limit-i) / 4 * 4;
+            const int rows = model.draft ? (std::min(tile, limit-i) >= NanoDraft::B ? NanoDraft::B : 0)
+                                         : std::min(tile, limit-i) / 4 * 4;
             if (rows >= 4) {
                 model.prefill(prompt.data()+i, rows);
                 i += rows-1;
@@ -2115,13 +2352,14 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         }
         double pf_ms = elapsed(start);
         if (model.print_stats && model.wait_ms > 0) {
-            fprintf(stderr, "Nano batch host time: waits %.1f ms, CPU experts %.1f ms, RTX %.1f ms\n",
+            fprintf(stderr, "Nano batch host time: waits %.1f ms, miss experts %.1f ms, RTX %.1f ms\n",
                     model.wait_ms, model.cpu_ms, model.cuda_ms);
             model.wait_ms = model.cpu_ms = model.cuda_ms = 0;
         }
         std::cout << "R " << reused << " " << n - reused << " " << pf_ms << std::endl;
         start = clk::now();
         std::mt19937_64 rng(seed);
+        int draft_slot = 1, consecutive_rejections = 0, neural_pause = 0;
         int generated = 0, drafted = 0, accepted = 0, cooldown = 0;
         const int budget = std::min(limit,ctx-n);
         const bool speculate = (lookup || model.draft) && (temp <= 0 || compact);
@@ -2139,33 +2377,65 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
             stopped = std::find(stop.begin(),stop.end(),id) != stop.end();
             if (stopped || generated == budget || (cancelled = cancel())) break;
             if (reuse || speculate) live.push_back(id);
-            int guess = -1;
+            int tokens[kMaxVerify] = {id};
+            int count = 0;
+            const int remaining = budget-generated;
+            bool neural = false;
+            if (neural_pause) --neural_pause;
             if (cooldown) --cooldown;
-            else if (speculate && generated+1 < budget) guess = model.draft ? model.propose(id) : lookup_draft(live);
-            if (guess >= 0 && std::find(stop.begin(),stop.end(),guess) == stop.end()) {
-                ++drafted;
-                float scores[128];
-                int ids[128];
-                model.verify_pair(id,guess,temp<=0,scores,ids);
+            else if (speculate && remaining >= 2) {
+                int width = std::min(verify_rows,remaining);
+                if (lookup || verify_rows > 2)
+                    count = lookup_draft(live,tokens+1,width-1);
+                if (!count && model.draft && !neural_pause) {
+                    neural = true;
+                    count = width >= 4 ? 3 : 1;
+                    if (!model.propose(id,draft_slot,tokens+1,count)) count = 0;
+                }
+                for (int j = 1; j <= count; ++j)
+                    if (std::find(stop.begin(),stop.end(),tokens[j]) != stop.end()) {
+                        count = j-1;
+                        break;
+                    }
+            }
+            if (count) {
+                int rows = count >= 15 ? 16 : count >= 7 ? 8 : count >= 3 ? 4 : 2;
+                drafted += rows-1;
+                float scores[kMaxVerify*64];
+                int ids[kMaxVerify*64];
+                if (rows == 2) model.verify_pair(id,tokens[1],temp<=0,scores,ids);
+                else model.verify_block(tokens,rows,temp<=0,scores,ids);
                 auto verified = [&](int row) {
                     if (temp <= 0) return ids[row];
                     logits.assign(scores+64*row,scores+64*(row+1));
                     return ids[64*row+sample_logits(logits,temp,p,k,rng,true)];
                 };
+                int keep = 1;
                 id = verified(0);
-                if (id == guess) {
-                    std::swap(model.d_conv, model.proposal_conv);
-                    std::swap(model.d_state, model.proposal_state);
+                while (keep < rows && id == tokens[keep]) {
                     ++accepted;
                     ++generated;
                     live.push_back(id);
                     std::cout << "T " << id << std::endl;
-                    id = verified(1);
-                } else {
-                    --model.pos;
-                    cooldown = model.draft ? 0 : 8;
+                    id = verified(keep++);
+                }
+                if (rows > 2) model.commit_block(rows,keep);
+                else if (keep == 2) {
+                    std::swap(model.d_conv, model.proposal_conv);
+                    std::swap(model.d_state, model.proposal_state);
+                } else --model.pos;
+                draft_slot = neural && rows == 2 && keep == 2 && draft_slot == 1 ? 3 : 1;
+                if (!neural) {
+                    if (keep < rows) cooldown = 8;
+                } else if (keep == rows) {
+                    consecutive_rejections = 0;
+                } else if (++consecutive_rejections >= 2) {
+                    // Lookup can still predict repeats while the neural
+                    // drafter is paused on a low-acceptance passage.
+                    neural_pause = consecutive_rejections == 2 ? 17 : 65;
                 }
             } else {
+                draft_slot = 1;
                 if (temp <= 0) next_greedy = model.step_greedy_only(id,true);
                 else model.step_sampled(id,logits,compact);
                 id = draw();

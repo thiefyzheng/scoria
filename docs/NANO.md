@@ -208,20 +208,142 @@ prompt exercised the sparse transition. The full-length synthetic GPU tests
 check selection against CPU sorting and gather the final 2,048 positions at
 both capacities. End-to-end prompt quality at 256K and 512K is unverified.
 
-Enable **Prompt lookup** in the Nano model dialog or add `--nano-lookup`
-to `scoria serve`. The engine looks for a repeated suffix of 8 to 64 tokens
-in the last 8,192 positions and proposes one continuation token. It computes
-the target distribution and a bonus distribution in one output projection.
-The second row writes to separate recurrent buffers. Acceptance swaps
-those buffers into the live state. Rejection discards the bonus and pauses
-lookup proposals for eight tokens. Attention rows beyond the restored
-position are overwritten on the next step. Greedy and top-k 1–64 sampling
-are supported. Other sampling settings use standard decoding. This mode
-does not load a separate neural draft model. It is most useful on repetitive
-inputs and can slow down generation when predictions miss.
+### Decode performance
 
-Run `build/test_nano` for kernel checks and
-`python3 bench/nano_lookup.py "$model"` for the seeded token comparison.
+Select **Prompt lookup** in the Nano model dialog or add `--nano-lookup`
+to `scoria serve` for repeated text and code. Plain decode remains the
+default. It groups the six GDN input projections and three attention
+projections into one GPU dispatch per layer. Q8 and MXFP4 kernels use
+byte permutations and padded shared memory for the decode dot products.
+
+The table reports generated tokens per second, excluding the token from
+prompt processing. Each mode starts a new process and runs the same four
+cases in order with prefix reuse disabled. The France prompt runs twice
+with 48 outputs, followed by a repeated phrase with 96 outputs and a
+128-token Python review prompt with 128 outputs. Hardware was a 7900 XTX,
+four RTX 5060M layers and 14 CPU threads, 4096 context, UD-Q4_K_XL. These
+are single runs. Rates vary with cache residency and system load.
+
+| Mode | France first | France repeat | Repeated phrase | Code |
+| --- | ---: | ---: | ---: | ---: |
+| Previous plain | 37.00 | 54.10 | 53.05 | 50.13 |
+| Plain | 41.37 | 63.21 | 58.99 | 55.47 |
+| Previous lookup | 37.08 | 51.78 | 64.19 | 50.27 |
+| Lookup | 42.00 | 61.33 | 177.14 | 56.89 |
+| Previous DFlash2 | 29.81 | 48.81 | 48.18 | 37.25 |
+| DFlash2 with lookup | 32.15 | 61.94 | 180.81 | 53.66 |
+
+Both new speculative modes accepted 86/86 guesses on the repeated phrase.
+Those guesses came from lookup. The short France prompt had no lookup
+matches. On the code case lookup accepted 5/7 guesses and the hybrid
+accepted 6/19. The earlier DFlash2 code continuation differed, so its
+timing compares different token streams. CPU and cached GPU experts use
+different precision and close token decisions can change across runs.
+In a second run both speculative modes first diverged from plain decoding
+at code token 124. With XTX expert caching disabled all three modes matched
+on all 128 code tokens. The separate 32-token greedy and seeded tests matched
+all 320 IDs per speculative mode, including partial rejections.
+
+```bash
+python3 bench/nano_decode.py "$model" --dflash /path/to/Nano-DFlash2
+SCORIA_NANO_CACHE_MIB=0 python3 bench/nano_decode.py "$model" --code-only --dflash /path/to/Nano-DFlash2
+python3 bench/nano_lookup.py "$model" --tokens 32
+python3 bench/nano_lookup.py "$model" --tokens 32 --dflash /path/to/Nano-DFlash2
+build/test_nano
+```
+
+Lookup searches the last 8192 tokens for a suffix up to 64 tokens long.
+Matches of at least 8, 12, 16 or 24 tokens permit 1, 3, 7 or 15 guesses
+respectively. The target evaluates the current token and guesses together,
+sampling in order through the first mismatch or the bonus distribution.
+The engine retains the corresponding convolution and GDN state and overwrites
+rejected KV and index rows on subsequent steps. A failed lookup pauses
+proposals for eight decode steps. Greedy and top-k 1–64 sampling are
+supported. Other sampling settings use standard decoding.
+
+`SCORIA_NANO_VERIFY_ROWS` caps the block at 2, 4, 8 or 16 rows, including
+the current token. The default is 16. Wider blocks reserve one recurrent
+snapshot per speculative token (about 30 MiB per snapshot on this model).
+The engine reduces the width when memory is tight. Cache tracing, small
+synchronous caches, unmapped host memory and FP16 RTX staging use pairs.
+
+### Preloading frequently used experts
+
+By default the expert cache starts empty. If a server can start before
+the first request arrives, calibrate on representative public text. The
+example uses one source file for calibration and another for measurement.
+
+```bash
+SCORIA_NANO_PROFILE=1 python3 bench/nano_code.py "$model" --layers 4 --length 256 --tokens 32 \
+  --source src/nano_cpu.cpp 2>build/nano-routes.log
+python3 bench/nano_profile.py build/nano-routes.log --limit 2500 >build/nano-hot2500.txt
+SCORIA_NANO_PRELOAD=build/nano-hot2500.txt python3 bench/nano_code.py "$model" --layers 4
+SCORIA_NANO_PRELOAD=build/nano-hot2500.txt bin/scoria serve "$model" --ctx 8192
+```
+
+With profiling enabled, the engine emits aggregate route counts to stderr
+on clean shutdown. The ranking tool accepts multiple logs. Use the same
+model and RTX layout for calibration and serving. The profile contains a
+`nano-v1` header and ranked integer keys (layer × 512 + expert). The engine
+reads weights from the current GGUF, skips RTX layers, and fills at most
+half the asynchronous cache before reporting ready. Omit the environment
+variable to disable preload. Cache tracing in `bench/nano_compare.py`
+disables prompt reuse and measures a separate serial prefill path.
+
+On the 7900 XTX plus four RTX layers, 8192 context, 16 GiB cache and a
+512-token Python prompt, the following first-pass results include 64
+greedy outputs. The XTX hit fraction covers prefill and decode together.
+Decode timing excludes the first token. These are individual runs.
+
+| Preloaded pairs | Added startup | Hit rate | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 ms | 72.3% | 143.48 | 50.52 |
+| 1024 | 547 ms | 77.0% | 154.61 | 50.25 |
+| 2500 | 1357 ms | 80.6% | 177.00 | 53.57 |
+
+Preloading 2500 pairs saved 676 ms of prompt processing. Starting the
+process on demand still took longer overall. The 0 and 2500 runs matched
+all 64 generated IDs. The 1024 run diverged. Residency changes can alter
+rounding because CPU misses and XTX hits use different arithmetic.
+
+### Integrated GPU expert misses
+
+CPU execution remains the default. To free CPU cores during text generation,
+build the Vulkan backend and select the iGPU for both prefill and decode.
+The main HIP device and optional RTX layers still handle their usual work.
+
+```bash
+cmake -S . -B build -DSCORIA_VULKAN_VISION=ON
+cmake --build build --target scoria-serve test_nano_igpu -j4
+build/test_nano_igpu
+bin/scoria serve "$model" --nano-misses igpu
+```
+
+For the native binaries and benchmarks set `SCORIA_NANO_MISSES=igpu` or
+`cpu`. An explicit server flag takes precedence. Selection fails if the
+build or device lacks support. `SCORIA_IGPU_NAME` filters Vulkan devices.
+`SCORIA_IGPU_PORTABLE=1` forces the portable shader on Intel. The NPU
+vision backend does not execute text experts.
+
+The CPU stages raw MXFP4 blocks in a 102 MiB buffer and combines weighted
+results. Up to 32 routes share a dispatch, with one copy per adjacent group
+of identical experts. Intel SIMD8 subgroups compute each output row on the
+tested device. The portable shader uses workgroup reduction. Both paths
+produced relative RMS error below 0.000002 against AVX2 in the scalar and
+multi-dispatch tests. Different reduction orders can change generated IDs.
+
+A single 64-token code prompt with 16 greedy outputs, 8192 context, 16 GiB
+XTX cache and four RTX layers gave the following results on the 255H.
+CPU time sums user and system time across threads for the entire process,
+including startup. Decode excludes the first token.
+
+| Miss device | CPU seconds | Wall seconds | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| AVX2, 14 threads | 18.52 | 4.36 | 74.06 | 34.69 |
+| Intel Graphics ARL | 12.13 | 9.09 | 12.48 | 19.21 |
+
+All 16 IDs matched. CPU time fell, but the job ran longer. Energy consumption
+and interactive latency under load were not measured.
 
 ### Batched prefill and grouped experts
 
@@ -234,7 +356,9 @@ head, and tiles stop at recurrent checkpoints. Above position 2047, sparse
 selection still runs separately per row.
 
 Set `SCORIA_NANO_PREFILL_ROWS=0` for the older paired path, or use multiples
-of four through 64 to limit tile size. Draft adapters, unavailable mapped
+of four through 64 to limit tile size. DFlash2 uses complete 16-row tiles
+for target readout and KV injection, then pairs or single rows for the tail.
+Limits below 16 disable batched adapter prefill. Unavailable mapped
 host memory, tiny synchronous expert caches and optional FP16 RTX staging
 use the paired path. Per-step cache tracing forces serial execution.
 `SCORIA_NANO_STATS=1` reports host wait and expert timings.
@@ -281,7 +405,7 @@ the same 126-token input from a saved six-token prefix, seeded sampling
 diverged from full replay before the first exact retry. Greedy IDs matched.
 Use `SCORIA_NANO_REUSE=0` for full-replay comparisons.
 
-With 64 outputs each on ten deliberately repetitive prompts, lookup reduced
+In an earlier paired test with 64 outputs on ten repetitive prompts, lookup reduced
 total decode time from 10.98 s to 8.33 s. All 640 generated IDs matched.
 This workload favors lookup and excludes prefill.
 
@@ -296,18 +420,36 @@ scoria serve "$model" --ctx 4096 --dflash /path/to/Nano-DFlash2
 python3 bench/nano_lookup.py "$model" --tokens 16 --dflash /path/to/Nano-DFlash2
 ```
 
-This opt-in path uses the output head's stream weights for all five target
-readouts. It runs the 16-slot draft block and verifies just the first
-candidate. The draft has its own KV storage and reduces space for experts.
-Do not enable prompt lookup simultaneously. The test above matched all
-160 IDs including greedy and seeded sampling on repetitive prompts. The
-readout interpretation still needs validation against a reference implementation.
+The adapter uses the output head's stream weights for all five target
+readouts. It scores up to three consecutive masks in one vocabulary pass.
+Each selector uses the previous candidate. The target verifies all guesses.
+Two consecutive incomplete neural blocks pause neural proposals for 16
+steps. Another failure extends the pause to 64 steps. A fully accepted
+neural block resets the counter.
 
-On the six-token France prompt above, XTX only with a 4096-token context,
+When wide verification is available, the adapter tries prompt lookup
+first, including during neural pauses. Pass only `--dflash` to enable this
+hybrid mode. With `SCORIA_NANO_VERIFY_ROWS=2` the adapter uses a single
+guess and can reuse mask three after an accepted pair. The draft's KV
+storage reduces space for experts. The target readout interpretation
+still needs validation against an independent adapter implementation.
+
+In an earlier single-candidate test on a 128-token code prompt with 16 outputs, four RTX layers and an 8192
+context, adapter prefill rose from 38.67 to 71.64 tok/s and decode from
+18.20 to 24.56 tok/s. All IDs matched. The revised path accepted zero of
+four guesses on that run. Reduced drafting work accounted for the decode
+gain. This compares two adapter versions. Keep DFlash2 opt-in.
+
+```bash
+python3 bench/nano_code.py "$model" --layers 4 --length 128 --tokens 16
+python3 bench/nano_code.py "$model" --layers 4 --length 128 --tokens 16 --dflash /path/to/Nano-DFlash2
+```
+
+In an earlier single-mask experiment on the six-token France prompt above,
+XTX only with a 4096-token context,
 the neural drafter accepted 18 of 28 proposals per run. All 48 output IDs
 matched. First and repeat decode times increased from 1398/831 ms to
-1758/1020 ms. Keep neural drafting off for speed until verification can
-amortize the draft across more than one candidate.
+1758/1020 ms.
 
 ## Coding agents
 

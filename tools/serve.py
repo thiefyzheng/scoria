@@ -53,6 +53,8 @@ def build_parser():
                          "ram32 (32 GiB host RAM: no PLE mlock + VRAM-only 65K INT8 KV)")
     ap.add_argument("--ctx", type=int, default=None,
                     help="max context length (default 65536, or 262144 with --profile iq5|q5-stream|q5k-max|desktop)")
+    ap.add_argument("--nano-misses", choices=("cpu", "igpu"),
+                    help="Nano expert cache misses (default SCORIA_NANO_MISSES or cpu, igpu requires Vulkan)")
     ap.add_argument("--nano-lookup", action="store_true", help="experimental Nano prompt-lookup speculation")
     ap.add_argument("--kv", type=int, default=0, help="KV cache precision in bits (8, 16, or 0 for auto)")
     ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
@@ -511,7 +513,10 @@ class Engine:
             raise RuntimeError("No model selected; use the WebUI model loader")
         self.set_phase("loading")
         t0 = time.monotonic()
-        p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        env = None
+        if getattr(A, "nano_misses", None):
+            env = dict(os.environ, SCORIA_NANO_MISSES=A.nano_misses)
+        p = subprocess.Popen(self.cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         line = p.stdout.readline()
         if not line.startswith("READY"):
             self.set_phase("unloaded")

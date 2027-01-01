@@ -8,7 +8,8 @@ import tempfile
 
 
 def measure(binary, model, mib, prompt, tokens):
-    env = dict(os.environ, SCORIA_NANO_CACHE_MIB=str(mib), SCORIA_NANO_CACHE_STATS="1")
+    env = dict(os.environ, SCORIA_NANO_CACHE_MIB=str(mib), SCORIA_NANO_CACHE_STATS="1",
+               SCORIA_NANO_REUSE="0")
     with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
         [binary, model, "--ctx", "2048"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=log, text=True,

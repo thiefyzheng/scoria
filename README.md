@@ -50,7 +50,10 @@ HIP runs the dense backbone (SoA Q8_0 + F32), Codex's verified mixer kernels
 SoA `uint4` MXFP4 expert cache. Shortcut-MoE dispatches routing and latent
 projections before attention/GDN + shared FFN to overlap host dispatch. Tier-3
 cache misses execute on the CPU with AVX2 `vpshufb` (`src/nano_cpu.cpp`, 14T
-default) while GPU cache hits run concurrently. When built with
+default) while GPU cache hits run concurrently. With Vulkan enabled,
+`--nano-misses igpu` moves the two miss projections to an integrated GPU.
+See [CPU use and throughput](docs/NANO.md#integrated-gpu-expert-misses).
+When built with
 `-DSCORIA_CUDA=ON`, up to 4 full MoE layers stay resident in an optional static
 RTX 5060M vault (`src/nano_5060m.cpp`). Use a host with at least 64 GiB RAM for
 the memory-mapped checkpoint. The server reuses matching prefixes and batches pairs of input tokens.

@@ -6,6 +6,8 @@ struct VulkanVision {
     std::unique_ptr<Impl> impl;
     VulkanVision();
     ~VulkanVision();
+    void nano_moe(const uint8_t *up, const uint8_t *down, const float *x, const int *ids,
+                  const float *weights, const int *routes, int count, int rows, int topk, float *out);
     bool attention(const float *q, const float *k, const float *v, float *out, int tokens, int heads,
                    int dim);
     // Weight address identifies an immutable matrix for the encoder lifetime.

@@ -204,7 +204,15 @@ if(SCORIA_VULKAN_VISION)
   add_custom_command(OUTPUT portable.inc
     COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/portable.comp -o portable.inc
     DEPENDS src/vision/portable.comp)
-  add_library(scoria_igpu_vision SHARED src/vision/vulkan.cpp intel.inc portable.inc attention.inc)
+  add_custom_command(OUTPUT nano_moe_intel.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.3 -DINTEL_SIMD8 -O -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/nano_moe.comp -o nano_moe_intel.inc
+    DEPENDS src/vision/nano_moe.comp)
+  add_custom_command(OUTPUT nano_moe.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/nano_moe.comp -o nano_moe.inc
+    DEPENDS src/vision/nano_moe.comp)
+  target_link_libraries(scoria_core PRIVATE scoria_igpu_vision)
+  set_property(SOURCE src/nano.cpp APPEND PROPERTY COMPILE_DEFINITIONS SCORIA_VULKAN_MOE)
+  add_library(scoria_igpu_vision SHARED src/vision/vulkan.cpp nano_moe_intel.inc nano_moe.inc intel.inc portable.inc attention.inc)
   target_include_directories(scoria_igpu_vision PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
   target_compile_features(scoria_igpu_vision PRIVATE cxx_std_20)
   target_compile_options(scoria_igpu_vision PRIVATE -O3 -march=native)
@@ -216,6 +224,9 @@ if(SCORIA_VULKAN_VISION)
   add_library(scoria_glimmer_vision_igpu SHARED src/vision/glimmer.cpp)
   target_compile_options(scoria_glimmer_vision_igpu PRIVATE -O3 -march=native -fopenmp -fno-math-errno)
   target_link_libraries(scoria_glimmer_vision_igpu PRIVATE scoria_igpu_vision gomp)
+  add_executable(test_nano_igpu tests/test_nano_igpu.cpp src/nano_cpu.cpp)
+  target_include_directories(test_nano_igpu PRIVATE src)
+  target_link_libraries(test_nano_igpu PRIVATE scoria_igpu_vision gomp)
   add_executable(test_igpu tests/test_igpu.cpp)
   target_include_directories(test_igpu PRIVATE src)
   target_link_libraries(test_igpu PRIVATE scoria_igpu_vision)

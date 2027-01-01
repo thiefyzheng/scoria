@@ -165,6 +165,10 @@ inline void expert_strip(const uint8_t* matrix, const float* input, float* outpu
         n -= 4;
         routes += 4;
     }
+    if (n == 3) {
+        group_strip<3,Up>(matrix,input,output,routes,topk,start);
+        return;
+    }
     if (n >= 2) {
         group_strip<2,Up>(matrix,input,output,routes,topk,start);
         n -= 2;
@@ -239,7 +243,7 @@ void nano_cpu_moe_avx2(const uint8_t* up_bank,
 
     #pragma omp parallel
     {
-        #pragma omp for schedule(guided, 4) nowait
+        #pragma omp for schedule(dynamic, 2) nowait
         for (int task = 0; task < k_exp * kUpChunksPerSlot; ++task) {
             int s = task / kUpChunksPerSlot;
             int c = task % kUpChunksPerSlot;
@@ -263,7 +267,7 @@ void nano_cpu_moe_avx2(const uint8_t* up_bank,
 
         #pragma omp barrier
 
-        #pragma omp for schedule(guided, 4)
+        #pragma omp for schedule(dynamic, 2)
         for (int pair = 0; pair < kDownRowPairs; ++pair) {
             int r = pair * 2;
             float acc0 = 0.f, acc1 = 0.f;

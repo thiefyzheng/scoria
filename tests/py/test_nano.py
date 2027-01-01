@@ -290,3 +290,41 @@ def test_nano_prefill_tiles(tmp_path):
         return ids
 
     assert run(64) == run(0)
+
+
+@pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
+def test_nano_decode_boundaries():
+    """Clip a wide proposal at the context limit, a stop ID and an odd budget."""
+    prompt = [1] + [2599, 9056, 1398, 10188, 1460, 13125, 1452] * 8
+    cmd = [BUILD / "scoria-serve", os.environ["SCORIA_NANO_GGUF"],
+           "--ctx", str(len(prompt) + 19), "--nano-lookup"]
+    env = dict(os.environ, SCORIA_NANO_REUSE="1", SCORIA_NANO_VERIFY_ROWS="16",
+               SCORIA_NANO_CACHE_STATS="0")
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+        def request(limit, stops=()):
+            print("G", limit, 0, 1, 0, 42, len(stops), *stops, len(prompt), *prompt,
+                  file=proc.stdin, flush=True)
+            ids = []
+            for line in proc.stdout:
+                f = line.split()
+                if f[0] == "T":
+                    ids.extend(map(int, f[1:]))
+                elif f[0] == "D":
+                    assert len(ids) == int(f[2]) == int(f[4]) + int(f[6])
+                    return ids, f[1], int(f[6])
+                elif f[0] != "R":
+                    pytest.fail(line)
+            pytest.fail("worker exited early")
+
+        try:
+            assert proc.stdout.readline().startswith("READY")
+            ids, reason, accepted = request(128)
+            assert reason == "length" and len(ids) == 19 and accepted >= 15
+            stop = ids[5]
+            stopped, reason, _ = request(19, [stop])
+            assert reason == "stop" and stopped == ids[:ids.index(stop)+1]
+            assert request(7)[0] == ids[:7]
+            assert request(19)[0] == ids
+        finally:
+            if proc.poll() is None:
+                print("Q", file=proc.stdin, flush=True)

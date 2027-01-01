@@ -100,7 +100,10 @@ void prefill_experts(int layer, int rows, PrefillStage* host, PrefillStage* dev)
             int candidates[kExperts], n = 0;
             for (int e = 0; e < kExperts; ++e)
                 if (freq[e] && cache.should_promote(layer,e)) candidates[n++] = e;
-            std::sort(candidates,candidates+n,[&](int a, int b){ return freq[a] > freq[b]; });
+            std::sort(candidates,candidates+n,[&](int a, int b){
+                if (freq[a] != freq[b] || cache.n_used < cache.cap) return freq[a] > freq[b];
+                return cache.demand(layer,a) > cache.demand(layer,b);
+            });
             for (int j = 0; j < n; ++j) {
                 if (!cache.enqueue_async(layer,candidates[j],lw.up_exps_host,lw.down_exps_host,
                                          host->hits.slots,nh,step_evictions,cache.n_used < cache.cap ? 24 : 8)) break;
@@ -108,6 +111,12 @@ void prefill_experts(int layer, int rows, PrefillStage* host, PrefillStage* dev)
             }
         }
         t = clk::now();
+#ifdef SCORIA_VULKAN_MOE
+        if (igpu)
+            igpu->nano_moe(lw.up_exps_host,lw.down_exps_host,host->latent,host->ids,
+                           host->weights,misses,nm,rows,kTopK,host->partial);
+        else
+#endif
         nano_cpu_prefill(lw.up_exps_host,lw.down_exps_host,host->latent,host->ids,
                          host->weights,misses,nm,rows,kTopK,cpu_threads,
                          cpu_scratch.data(),host->partial);
@@ -118,7 +127,7 @@ void prefill_experts(int layer, int rows, PrefillStage* host, PrefillStage* dev)
         (float*)lw.ffn_routed_norm.data.p, (float*)d_routed.p);
 }
 
-void prefill(const int* tokens, int rows) {
+void prefill(const int* tokens, int rows, bool verifying = false) {
     if (rows < 4 || rows > kBatch || rows%4 || pos+rows > capacity)
         throw std::runtime_error("invalid Nano prefill tile");
     const int base = pos;
@@ -163,11 +172,14 @@ void prefill(const int* tokens, int rows) {
         const int steps = !lw.is_gdn && base+rows > 2048 ? rows : 1;
         for (int r = 0; r < steps; ++r) {
             pos = base+r;
-            run_attn_or_gdn(lw,r,rows,false);
+            run_attn_or_gdn(lw,r,rows,false,verifying);
         }
         batch_q8(lw.attn_output,(float*)(lw.is_gdn ? d_gate.p : d_y_attn.p),y,rows);
         mix(lw.hc_attn_write,lw.hc_attn_mix);
-        if (!lw.has_ffn) continue;
+        if (!lw.has_ffn) {
+            if (draft) draft->capture(i,0,streams,(float*)hc_head_read.data.p,rows);
+            continue;
+        }
         read(lw.hc_ffn_read,lw.ffn_norm,x);
         auto* hidden = (float*)d_ffn_h.p;
         if (lw.is_moe) {
@@ -180,6 +192,8 @@ void prefill(const int* tokens, int rows) {
             batch_q8(lw.ffn_down,hidden,y,rows);
         }
         mix(lw.hc_ffn_write,lw.hc_ffn_mix);
+        if (draft) draft->capture(i,0,streams,(float*)hc_head_read.data.p,rows);
     }
+    if (draft) draft->inject(base,rows);
     pos = base+rows;
 }

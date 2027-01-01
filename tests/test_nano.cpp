@@ -181,14 +181,22 @@ void tile_test() {
     Device dx(x), sx(x), dh(history), sh(history), ds(state), ss(state), dg(gates), sg(gates);
     Device filter(random_data(4*16896)), norm(random_data(1536)), alpha(random_data(n*24));
     Device beta(random_data(n*72)), dt(random_data(24)), decay(Vec(24,-.25f));
+    // Every partial speculative acceptance must restore the same state
+    // as stopping the scalar target at that exact prefix.
+    Device prefixes_h(Vec((n-1)*history.size())), prefixes_s(Vec((n-1)*state.size()));
+    Vec serial_h((n-1)*history.size()), serial_s((n-1)*state.size());
     for (int i = 0; i < n; ++i) {
         conv<<<132,128>>>(sx.p+i*16896, sh.p, filter.p);
         delta<<<384,128>>>(sx.p+i*16896, ss.p, sg.p+i*1536, alpha.p+i*24, beta.p+i*72, dt.p, decay.p);
+        if (i < n-1) {
+            check(hipMemcpy(serial_h.data()+i*history.size(), sh.p, history.size()*sizeof(float), hipMemcpyDeviceToHost));
+            check(hipMemcpy(serial_s.data()+i*state.size(), ss.p, state.size()*sizeof(float), hipMemcpyDeviceToHost));
+        }
         gate_norm<<<24,32>>>(sg.p+i*1536, norm.p);
         attention<<<16,256>>>(q.p+i*4096, k.p, v.p, 2049-n+i, expected.p+i*4096);
     }
-    conv<<<132,128>>>(dx.p, dh.p, filter.p, nullptr, n);
-    delta<<<384,128>>>(dx.p, ds.p, dg.p, alpha.p, beta.p, dt.p, decay.p, nullptr, n);
+    conv<<<132,128>>>(dx.p, dh.p, filter.p, nullptr, n, prefixes_h.p, history.size());
+    delta<<<384,128>>>(dx.p, ds.p, dg.p, alpha.p, beta.p, dt.p, decay.p, nullptr, n, prefixes_s.p, state.size());
     gate_norm<<<dim3(24,n),32>>>(dg.p, norm.p);
     attention<<<dim3(16,n),256>>>(q.p, k.p, v.p, 2049-n, y.p);
     check(hipGetLastError());
@@ -197,6 +205,8 @@ void tile_test() {
         check(hipMemcpy(ref.data(), serial.p, count*sizeof(float), hipMemcpyDeviceToHost));
         actual.compare(ref);
     };
+    prefixes_h.compare(serial_h);
+    prefixes_s.compare(serial_s);
     compare(dx,sx,x.size());
     compare(dh,sh,history.size());
     compare(ds,ss,state.size());
