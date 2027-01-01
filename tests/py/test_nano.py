@@ -7,6 +7,7 @@ import sys
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+BUILD = Path(os.environ.get("SCORIA_NANO_BUILD", ROOT / "build"))
 sys.path.insert(0, str(ROOT / "tools"))
 import serve
 
@@ -27,7 +28,7 @@ def test_nano_reasoning(monkeypatch):
 @pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
 def test_nano_greedy():
     # rdna-boosts-latest 236bc7c, temperature zero, same split checkpoint.
-    cmd = [str(ROOT / "build/scoria-run"), os.environ["SCORIA_NANO_GGUF"], "--ids", "1,1000,2000"]
+    cmd = [str(BUILD / "scoria-run"), os.environ["SCORIA_NANO_GGUF"], "--ids", "1,1000,2000"]
     result = subprocess.run(cmd + ["--gen", "6"], check=True, capture_output=True, text=True)
     assert "generated: 1032 1049 1046 1390 18135 55960" in result.stdout
     scores = result.stdout.split("top5")[-1].splitlines()[0].split()
@@ -48,7 +49,7 @@ def test_nano_expert_cache(tmp_path):
 
     vocab = 262144
     n_pos = 9
-    cmd = [str(ROOT / "build/scoria-run"), os.environ["SCORIA_NANO_GGUF"],
+    cmd = [str(BUILD / "scoria-run"), os.environ["SCORIA_NANO_GGUF"],
            "--ids", "1,1000,2000,1032,1049,1046,1390,18135,55960", "--quiet"]
 
     def read_logits(path):
@@ -249,3 +250,43 @@ def test_nano_call_boundaries(monkeypatch):
     assert events[0][0] == "tool_call"
     assert events[0][1]["function"] == {"name": "read", "arguments": '{"file":"a"}'}
     assert st.finish() == [("content", "[TOOL_CALLS]read[ARGS]{")]
+
+
+@pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
+def test_nano_prefill_tiles(tmp_path):
+    """Check mixed image/text rows, an odd checkpoint and a short final tile."""
+    from array import array
+
+    image = tmp_path / "image.f32"
+    image.write_bytes((array("f", [0.25, -0.5]) * 3072).tobytes())
+    prefix = ([1, 2599, 9056, 1398, 10188, 1460] * 11)[:65]
+    prefix[3:5] = [-1, -2]
+    prompts = [prefix + [2599, 9056, 1398, 10188, 1460],
+               prefix + [9056, 2599, 10188, 1460, 1398, 2599]]
+
+    def run(rows):
+        # Hold expert arithmetic constant. Cache migrations switch between
+        # CPU FP32 and XTX FP16 and can change near-tied token decisions.
+        env = dict(os.environ, SCORIA_NANO_PREFILL_ROWS=str(rows), SCORIA_NANO_5060M="0",
+                   SCORIA_NANO_CACHE_MIB="0", SCORIA_NANO_CACHE_STATS="0",
+                   SCORIA_NANO_STATS="1", SCORIA_NANO_PAIR_PREFILL="1", SCORIA_NANO_REUSE="1")
+        lines = []
+        for prompt in prompts:
+            lines.extend(["P 1 65", f"V {image} 2:test", "G 4 0 1 0 42 0 " +
+                          " ".join(map(str, [len(prompt), *prompt]))])
+        binary = str(BUILD / "scoria-serve")
+        # A closed pipe signals cancellation to the engine during prefill.
+        commands = tmp_path / "commands"
+        commands.write_text("\n".join([*lines, "Q", ""]))
+        with commands.open() as stream:
+            result = subprocess.run([binary, os.environ["SCORIA_NANO_GGUF"], "--ctx", "4096"],
+                                    stdin=stream, env=env, text=True,
+                                    capture_output=True, check=True, timeout=180)
+        fields = [line.split() for line in result.stdout.splitlines()]
+        assert [f[1:3] for f in fields if f[0] == "R"] == [["0", "70"], ["65", "6"]]
+        assert ("Nano batch host time" in result.stderr) == bool(rows)
+        ids = [int(x) for f in fields if f[0] == "T" for x in f[1:]]
+        assert len(ids) == 8
+        return ids
+
+    assert run(64) == run(0)

@@ -4,6 +4,8 @@
 #include <immintrin.h>
 #include <omp.h>
 
+#include <algorithm>
+#include <vector>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -109,6 +111,79 @@ inline void dot_mxfp4_2rows_avx2(const uint8_t* row0, const uint8_t* row1,
     out1 = hsum256_ps(_mm256_add_ps(acc1_a, acc1_b));
 }
 
+// One decoded block feeds up to four prompt rows. Keep the two partial
+// sums per row in the same order as dot_mxfp4_2rows_avx2.
+template<int M, bool Up>
+inline void group_strip(const uint8_t* matrix, const float* input, float* output,
+                        const int* routes, int topk, int start) {
+    constexpr int blocks = Up ? kUpBlocksPerRow : kDownBlocksPerRow;
+    constexpr int height = Up ? 16 : 8;
+    const auto lut = mxfp4_lut_2x();
+    const auto mask = _mm_set1_epi8(15);
+    const float* x[M];
+    float* y[M];
+    for (int j = 0; j < M; ++j) {
+        x[j] = input + (Up ? routes[j]/topk*kHidden : routes[j]*kInter);
+        y[j] = output + routes[j]*(Up ? kInter : kHidden);
+    }
+    for (int r = start; r < start+height; ++r) {
+        __m256 lo[M] = {}, hi[M] = {};
+        const auto* p = matrix + r*blocks*kBlockBytes;
+        for (int b = 0; b < blocks; ++b, p += kBlockBytes) {
+            const auto scale = _mm256_set1_ps(0.5f*e8m0_to_f32(*p));
+            const auto raw = _mm_loadu_si128((const __m128i*)(p+1));
+            const auto q = _mm256_shuffle_epi8(lut, _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(raw,4),mask), _mm_and_si128(raw,mask)));
+            const auto a = _mm256_castsi256_si128(q);
+            const auto c = _mm256_extracti128_si256(q,1);
+            const auto w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(a));
+            const auto w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(a,8)));
+            const auto w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c));
+            const auto w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c,8)));
+            for (int j = 0; j < M; ++j) {
+                const float* v = x[j]+32*b;
+                auto l = _mm256_mul_ps(w0,_mm256_loadu_ps(v));
+                auto h = _mm256_mul_ps(w2,_mm256_loadu_ps(v+16));
+                l = _mm256_fmadd_ps(w1,_mm256_loadu_ps(v+8),l);
+                h = _mm256_fmadd_ps(w3,_mm256_loadu_ps(v+24),h);
+                lo[j] = _mm256_fmadd_ps(l,scale,lo[j]);
+                hi[j] = _mm256_fmadd_ps(h,scale,hi[j]);
+            }
+        }
+        for (int j = 0; j < M; ++j) {
+            const float dot = hsum256_ps(_mm256_add_ps(lo[j],hi[j]));
+            y[j][r] = Up ? act_sq_tanh_relu(dot) : dot;
+        }
+    }
+}
+
+template<bool Up>
+inline void expert_strip(const uint8_t* matrix, const float* input, float* output,
+                         const int* routes, int n, int topk, int start) {
+    while (n >= 4) {
+        group_strip<4,Up>(matrix,input,output,routes,topk,start);
+        n -= 4;
+        routes += 4;
+    }
+    if (n >= 2) {
+        group_strip<2,Up>(matrix,input,output,routes,topk,start);
+        n -= 2;
+        routes += 2;
+    }
+    if (n) {
+        constexpr int blocks = Up ? kUpBlocksPerRow : kDownBlocksPerRow;
+        const float* x = input + (Up ? *routes/topk*kHidden : *routes*kInter);
+        float* y = output + *routes*(Up ? kInter : kHidden);
+        for (int r = start; r < start+(Up ? 16 : 8); r += 2) {
+            const auto* a = matrix + r*blocks*kBlockBytes;
+            float v0, v1;
+            dot_mxfp4_2rows_avx2(a,a+blocks*kBlockBytes,blocks,x,v0,v1);
+            y[r] = Up ? act_sq_tanh_relu(v0) : v0;
+            y[r+1] = Up ? act_sq_tanh_relu(v1) : v1;
+        }
+    }
+}
+
 }  // namespace
 
 int nano_cpu_default_threads() {
@@ -206,6 +281,50 @@ void nano_cpu_moe_avx2(const uint8_t* up_bank,
             }
             out[r] = acc0;
             out[r + 1] = acc1;
+        }
+    }
+}
+
+// Routes use token-major indices. The caller sorts only the work list,
+// preserving the router's accumulation order for each token.
+void nano_cpu_prefill(const uint8_t* up_bank, const uint8_t* down_bank,
+                      const float* latent, const int* ids, const float* weights,
+                      const int* routes, int count, int rows, int topk, int threads,
+                      float* scratch, float* out) {
+    const int width = rows * topk;
+    float* parts = scratch + (size_t)width*kInter;
+    std::vector<int> groups;
+    std::vector<unsigned char> missed(width);
+    for (int j = 0; j < count; ++j) {
+        if (!j || ids[routes[j]] != ids[routes[j-1]]) groups.push_back(j);
+        missed[routes[j]] = 1;
+    }
+    const int n = (int)groups.size();
+    groups.push_back(count);
+    #pragma omp parallel num_threads(threads)
+    {
+        // Reuse the same 16-row strip of an expert for all of its tokens.
+        #pragma omp for schedule(dynamic, 8)
+        for (int task = 0; task < n*256; ++task) {
+            const int g = task/256, start = (task%256)*16;
+            const auto* up = up_bank + (size_t)ids[routes[groups[g]]]*kUpBytesPerExp;
+            expert_strip<true>(up,latent,scratch,routes+groups[g],groups[g+1]-groups[g],topk,start);
+        }
+        #pragma omp for schedule(dynamic, 8)
+        for (int task = 0; task < n*96; ++task) {
+            const int g = task/96, start = (task%96)*8;
+            const auto* down = down_bank + (size_t)ids[routes[groups[g]]]*kDownBytesPerExp;
+            expert_strip<false>(down,scratch,parts,routes+groups[g],groups[g+1]-groups[g],topk,start);
+        }
+        #pragma omp for schedule(static)
+        for (int i = 0; i < rows; ++i) {
+            float* dst = out+i*kHidden;
+            std::fill_n(dst, kHidden, 0.f);
+            for (int j = i*topk; j < (i+1)*topk; ++j) {
+                if (!missed[j]) continue;
+                for (size_t r = 0; r < kHidden; ++r)
+                    dst[r] += weights[j]*parts[j*kHidden+r];
+            }
         }
     }
 }

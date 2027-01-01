@@ -61,9 +61,9 @@ extern "C" __global__ void moe_up_act_v2(
     const float* __restrict__ x_in,
     const int* __restrict__ expert_ids,
     int k_exp,
-    float* __restrict__ h_out) {
+    float* __restrict__ h_out, const int* order) {
     __shared__ __align__(16) float xs[768];
-    const int slot = blockIdx.y;
+    const int slot = order ? order[blockIdx.y] : blockIdx.y;
     const int tok = slot / k_exp;
     const int e = expert_ids[slot];
     const float* x = x_in + (size_t)tok * 768;
@@ -96,9 +96,9 @@ extern "C" __global__ void moe_down_combine_v2(
     const int* __restrict__ expert_ids,
     const float* __restrict__ expert_wts,
     int k_exp,
-    float* __restrict__ d_out) {
+    float* __restrict__ d_out, const int* order) {
     __shared__ __align__(16) float hs[4096];
-    const int slot = blockIdx.y;
+    const int slot = order ? order[blockIdx.y] : blockIdx.y;
     const int tok = slot / k_exp;
     const int e = expert_ids[slot];
     const float w = expert_wts[slot];
@@ -127,9 +127,19 @@ extern "C" __global__ void moe_down_combine_v2(
         sum += __shfl_xor_sync(0xffffffffu, sum, 2, 32);
         sum += __shfl_xor_sync(0xffffffffu, sum, 1, 32);
         if (lane == 0) {
-            atomicAdd(&d_out[(size_t)tok * 768 + row], sum * w);
+            if (order) d_out[(size_t)slot * 768 + row] = sum * w;
+            else atomicAdd(&d_out[(size_t)tok * 768 + row], sum * w);
         }
     }
+}
+
+// Restore the router order after grouping the batch by expert.
+extern "C" __global__ void combine_routes(const float* parts, float* out, int k) {
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int token = blockIdx.y;
+    float sum = 0;
+    for (int j = 0; j < k; ++j) sum += parts[(token*k+j)*768+d];
+    out[token*768+d] = sum;
 }
 
 extern "C" __global__ void copy_f32(const float* __restrict__ in, float* __restrict__ out, int n) {
@@ -178,6 +188,7 @@ struct State {
     CUmodule mod = nullptr;
     CUfunction fn_up = nullptr;
     CUfunction fn_down = nullptr;
+    CUfunction fn_combine = nullptr;
     CUfunction fn_copy_f32 = nullptr;
     CUfunction fn_f16_to_f32 = nullptr;
     CUfunction fn_f32_to_f16 = nullptr;
@@ -195,6 +206,7 @@ struct State {
     float* d_out = nullptr;
     float* d_x = nullptr;
     int* d_ids = nullptr;
+    int* d_order = nullptr;
     float* d_wts = nullptr;
 
     void* h_base = nullptr;
@@ -208,6 +220,7 @@ struct State {
     void enqueue(int slot, bool fp16_io) {
         int n = 768;
         int k_exp = kKexp;
+        int* order = nullptr;
         CUCK(cudaMemsetAsync(d_out, 0, (size_t)n * sizeof(float), st));
         float* x_ptr = d_x;
         int* ids_ptr = d_ids;
@@ -231,11 +244,11 @@ struct State {
             CUCK(cudaMemcpyAsync(d_x, host + kNanoOffLatF32, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, st));
         }
         {
-            void* args[] = {&d_up_c[slot], &d_up_s[slot], &x_ptr, &ids_ptr, &k_exp, &d_h};
+            void* args[] = {&d_up_c[slot], &d_up_s[slot], &x_ptr, &ids_ptr, &k_exp, &d_h, &order};
             DRCK(cuLaunchKernel(fn_up, 4096 / 32, k_exp, 1, 256, 1, 1, 0, (CUstream)st, args, nullptr));
         }
         {
-            void* args[] = {&d_dn_c[slot], &d_dn_s[slot], &d_h, &ids_ptr, &wts_ptr, &k_exp, &d_out};
+            void* args[] = {&d_dn_c[slot], &d_dn_s[slot], &d_h, &ids_ptr, &wts_ptr, &k_exp, &d_out, &order};
             DRCK(cuLaunchKernel(fn_down, 768 / 16, k_exp, 1, 256, 1, 1, 0, (CUstream)st, args, nullptr));
         }
         if (mapped_ok) {
@@ -285,17 +298,19 @@ Nano5060m::Nano5060m() {
     if (cuModuleLoadDataEx(&s->mod, ptx.c_str(), 2, jopts, jvals) != CUDA_SUCCESS)
         throw std::runtime_error(std::string("cuModuleLoadDataEx failed: ") + err);
 
+    DRCK(cuModuleGetFunction(&s->fn_combine, s->mod, "combine_routes"));
     DRCK(cuModuleGetFunction(&s->fn_up, s->mod, "moe_up_act_v2"));
     DRCK(cuModuleGetFunction(&s->fn_down, s->mod, "moe_down_combine_v2"));
     DRCK(cuModuleGetFunction(&s->fn_copy_f32, s->mod, "copy_f32"));
     DRCK(cuModuleGetFunction(&s->fn_f16_to_f32, s->mod, "f16_to_f32"));
     DRCK(cuModuleGetFunction(&s->fn_f32_to_f16, s->mod, "f32_to_f16"));
 
-    CUCK(cudaMalloc(&s->d_h, (size_t)kKexp * 4096 * sizeof(float)));
-    CUCK(cudaMalloc(&s->d_out, 768 * sizeof(float)));
-    CUCK(cudaMalloc(&s->d_x, 768 * sizeof(float)));
-    CUCK(cudaMalloc(&s->d_ids, kKexp * sizeof(int)));
-    CUCK(cudaMalloc(&s->d_wts, kKexp * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_h, kNanoPrefillRows * (size_t)kKexp * 4096 * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_out, kNanoPrefillRows * kKexp * 768 * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_x, kNanoPrefillRows * 768 * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_order, kNanoPrefillRows * kKexp * sizeof(int)));
+    CUCK(cudaMalloc(&s->d_ids, kNanoPrefillRows * kKexp * sizeof(int)));
+    CUCK(cudaMalloc(&s->d_wts, kNanoPrefillRows * kKexp * sizeof(float)));
     state_ = s;
 }
 
@@ -320,6 +335,7 @@ Nano5060m::~Nano5060m() {
     if (s->d_h) (void)cudaFree(s->d_h);
     if (s->d_out) (void)cudaFree(s->d_out);
     if (s->d_x) (void)cudaFree(s->d_x);
+    if (s->d_order) (void)cudaFree(s->d_order);
     if (s->d_ids) (void)cudaFree(s->d_ids);
     if (s->d_wts) (void)cudaFree(s->d_wts);
     if (s->st) (void)cudaStreamDestroy(s->st);
@@ -404,6 +420,28 @@ void Nano5060m::launch_layer(int slot, bool fp16_io) {
     auto* s = (State*)state_;
     CUCK(cudaSetDevice(0));
     CUCK(cudaGraphLaunch(s->execs[slot][fp16_io ? 1 : 0], s->st));
+}
+
+// Both CUDA kernels already index their inputs by token. Copy the full
+// contiguous tile once instead of reading host-mapped activations per CTA.
+void Nano5060m::launch_batch(int slot, int rows, const float* latent, const int* ids,
+                             const float* weights, const int* order, float* output) {
+    auto* s = (State*)state_;
+    CUCK(cudaSetDevice(0));
+    int k = kKexp;
+    const int routes = rows*k;
+    const size_t bytes = rows*768*sizeof(float);
+    CUCK(cudaMemcpyAsync(s->d_x, latent, bytes, cudaMemcpyHostToDevice, s->st));
+    CUCK(cudaMemcpyAsync(s->d_ids, ids, routes*sizeof(int), cudaMemcpyHostToDevice, s->st));
+    CUCK(cudaMemcpyAsync(s->d_wts, weights, routes*sizeof(float), cudaMemcpyHostToDevice, s->st));
+    CUCK(cudaMemcpyAsync(s->d_order, order, routes*sizeof(int), cudaMemcpyHostToDevice, s->st));
+    void* up[] = {&s->d_up_c[slot], &s->d_up_s[slot], &s->d_x, &s->d_ids, &k, &s->d_h, &s->d_order};
+    DRCK(cuLaunchKernel(s->fn_up, 128, routes, 1, 256, 1, 1, 0, (CUstream)s->st, up, nullptr));
+    void* down[] = {&s->d_dn_c[slot], &s->d_dn_s[slot], &s->d_h, &s->d_ids, &s->d_wts, &k, &s->d_out, &s->d_order};
+    DRCK(cuLaunchKernel(s->fn_down, 48, routes, 1, 256, 1, 1, 0, (CUstream)s->st, down, nullptr));
+    void* reduce[] = {&s->d_out, &s->d_x, &k};
+    DRCK(cuLaunchKernel(s->fn_combine, 3, rows, 1, 256, 1, 1, 0, (CUstream)s->st, reduce, nullptr));
+    CUCK(cudaMemcpyAsync(output, s->d_x, bytes, cudaMemcpyDeviceToHost, s->st));
 }
 
 void Nano5060m::sync() {

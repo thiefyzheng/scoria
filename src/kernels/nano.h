@@ -11,57 +11,72 @@ __device__ inline float wave_sum(float x) {
 __device__ inline float logistic(float x) { return 1.f / (1.f + expf(-x)); }
 
 // History is time-major so adjacent channels load adjacent floats.
-__global__ void conv(float* qkv, float* hist, const float* filter, float* output = nullptr) {
+__global__ void conv(float* qkv, float* hist, const float* filter, float* output = nullptr, int rows = 1) {
     if (!output) output = hist;
     constexpr int n = 16896;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    float x = qkv[i];
-    float y = hist[i]*filter[4*i] + hist[i+n]*filter[4*i+1]
-            + hist[i+2*n]*filter[4*i+2] + x*filter[4*i+3];
-    output[i] = hist[i+n];
-    output[i+n] = hist[i+2*n];
-    output[i+2*n] = x;
-    qkv[i] = y * logistic(y);
+    float a = hist[i], b = hist[i+n], c = hist[i+2*n];
+    for (int t = 0; t < rows; ++t) {
+        float x = qkv[i+t*n];
+        float y = a*filter[4*i] + b*filter[4*i+1] + c*filter[4*i+2] + x*filter[4*i+3];
+        qkv[i+t*n] = y * logistic(y);
+        a = b;
+        b = c;
+        c = x;
+    }
+    output[i] = a;
+    output[i+n] = b;
+    output[i+2*n] = c;
 }
 
 // A wave owns a full state row and keeps it in registers for all three updates.
 __global__ void delta(const float* qkv, float* state, float* gate, const float* alpha,
-                      const float* beta, const float* dt, const float* a, float* output = nullptr) {
+                      const float* beta, const float* dt, const float* a, float* output = nullptr, int rows = 1) {
     if (!output) output = state;
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int lane = threadIdx.x % 32, h = row / 64;
-    float u = alpha[h] + dt[h];
-    float decay = expf(a[h] * (fmaxf(u, 0.f) + log1pf(expf(-fabsf(u)))));
     float s[4];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) s[i] = state[row*128 + lane + 32*i] * decay;
-    // The last pass reads the query instead of updating the state.
-    #pragma unroll
-    for (int r = 0; r <= 3; ++r) {
-        int j = r*24 + h;
-        const float* p = qkv + (r == 3 ? h : 24+j)*128;
-        float k[4], ss = 0, dot = 0;
+    for (int i = 0; i < 4; ++i) s[i] = state[row*128 + lane + 32*i];
+    // Carry recurrent state in registers between consecutive prompt rows.
+    for (int t = 0; t < rows; ++t) {
+        float u = alpha[h] + dt[h];
+        float decay = expf(a[h] * (fmaxf(u, 0.f) + log1pf(expf(-fabsf(u)))));
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            k[i] = p[lane + 32*i];
-            ss += k[i]*k[i];
-            dot += s[i]*k[i];
-        }
-        float scale = 1.f / fmaxf(sqrtf(wave_sum(ss)), 1e-6f);
-        dot = wave_sum(dot) * scale;
-        if (r == 3) {
-            if (!lane) gate[row] *= logistic(gate[row]) * dot / sqrtf(128.f);
-        } else {
-            float d = logistic(beta[j]) * (qkv[12288+j*64+row%64]-dot) * scale;
+        for (int i = 0; i < 4; ++i) s[i] *= decay;
+        // The last pass reads the query instead of updating the state.
+        #pragma unroll
+        for (int r = 0; r <= 3; ++r) {
+            int j = r*24 + h;
+            const float* p = qkv + (r == 3 ? h : 24+j)*128;
+            float k[4], ss = 0, dot = 0;
             #pragma unroll
-            for (int i = 0; i < 4; ++i) s[i] += k[i]*d;
+            for (int i = 0; i < 4; ++i) {
+                k[i] = p[lane + 32*i];
+                ss += k[i]*k[i];
+                dot += s[i]*k[i];
+            }
+            float scale = 1.f / fmaxf(sqrtf(wave_sum(ss)), 1e-6f);
+            dot = wave_sum(dot) * scale;
+            if (r == 3) {
+                if (!lane) gate[row] *= logistic(gate[row]) * dot / sqrtf(128.f);
+            } else {
+                float d = logistic(beta[j]) * (qkv[12288+j*64+row%64]-dot) * scale;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) s[i] += k[i]*d;
+            }
         }
+        qkv += 16896;
+        alpha += 24;
+        beta += 72;
+        gate += 1536;
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) output[row*128 + lane + 32*i] = s[i];
 }
 
 __global__ void gate_norm(float* gate, const float* norm) {
+    gate += blockIdx.y*1536;
     int i = blockIdx.x * 64 + threadIdx.x;
     float a = gate[i], b = gate[i+32];
     float scale = rsqrtf(wave_sum(a*a + b*b)/64.f + 1e-5f);
@@ -73,6 +88,8 @@ __global__ void gate_norm(float* gate, const float* norm) {
 // The indexer uses affine layer normalization (including mean and bias).
 template<int D>
 __global__ void index_norm(const float* x, const float* scale, const float* bias, float* out) {
+    x += blockIdx.y*D;
+    out += blockIdx.y*D;
     __shared__ float sums[8], squares[8];
     int t = threadIdx.x;
     float a = 0, b = 0;
@@ -175,6 +192,9 @@ inline void select_positions(unsigned* keys, int n, unsigned* scratch, int* ids,
 
 
 __global__ void attention(const float* q, const float* k, const float* v, int n, float* y, const int* ids=nullptr) {
+    q += blockIdx.y*4096;
+    y += blockIdx.y*4096;
+    n += blockIdx.y; // Each prompt row sees exactly one more causal key.
     __shared__ float scores[2048], tmp[8];
     int tid = threadIdx.x, wave = tid/32, lane = tid%32;
     int base = blockIdx.x*256;

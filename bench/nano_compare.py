@@ -40,7 +40,7 @@ def llama(args, binary, prompt):
         sock.bind(("127.0.0.1", args.port))
     runs = []
     cmd = [binary, "-m", args.model, "--host", "127.0.0.1", "--port", str(args.port),
-           "-np", "1", "-c", "2048", "--fit-target", "1536", *args.extra]
+           "-np", "1", "-c", str(getattr(args, "ctx", 2048)), "--fit-target", "1536", *args.extra]
     with tempfile.TemporaryFile(mode="w+") as log, subprocess.Popen(
             cmd, stdout=log, stderr=log) as proc:
         try:

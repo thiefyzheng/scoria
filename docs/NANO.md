@@ -200,7 +200,7 @@ The server accepts `--ctx 262144` (256K) or `--ctx 524288` (512K).
 The limit includes output tokens. FP32 KV and index keys reserve 5 or
 10 GiB respectively before the expert cache is sized. On a 24 GiB XTX the
 test runs left about 12.7 and 7.7 GiB for experts. Larger contexts can reduce
-expert hit rates. Prefill processes up to two tokens per step and can still take hours.
+expert hit rates. Prefill processes up to 64 tokens per tile. Processing a full 512K prompt can still take hours.
 Use the smallest capacity that fits the conversation.
 
 Both sizes were allocated with the UD-Q4_K_XL weights. A 2,052-token
@@ -222,6 +222,45 @@ inputs and can slow down generation when predictions miss.
 
 Run `build/test_nano` for kernel checks and
 `python3 bench/nano_lookup.py "$model"` for the seeded token comparison.
+
+### Batched prefill and grouped experts
+
+The default HIP server processes up to 64 prompt rows per layer. During
+expert cache warm-up it limits tiles to 16 rows until half the cache is
+occupied. XTX kernels share MXFP4 weights across same-expert pairs. AVX2
+workers group misses by expert and reuse decoded weights across up to four
+rows. GDN updates stay ordered. The final prompt token uses the scalar
+head, and tiles stop at recurrent checkpoints. Above position 2047, sparse
+selection still runs separately per row.
+
+Set `SCORIA_NANO_PREFILL_ROWS=0` for the older paired path, or use multiples
+of four through 64 to limit tile size. Draft adapters, unavailable mapped
+host memory, tiny synchronous expert caches and optional FP16 RTX staging
+use the paired path. Per-step cache tracing forces serial execution.
+`SCORIA_NANO_STATS=1` reports host wait and expert timings.
+
+On the 7900 XTX alone with the Core Ultra 7 255H, UD-Q4_K_XL, 524288 context
+capacity and a 512-token code prompt, full prefill measured as follows.
+Each run generated 64 greedy tokens. Repeats disabled prefix reuse.
+
+| Path | CPU threads | First tok/s | Repeat tok/s |
+| --- | ---: | ---: | ---: |
+| Paired | 8 | 40.9 | 42.1 |
+| Batched | 8 | 108.6 | 124.8 |
+| Batched | 14 | 130.4 | 155.4 |
+
+These are single runs at a large allocation limit. The benchmark does
+not measure speed at 512K occupied positions. Changing cache residency
+can change output IDs because XTX hits and CPU misses use different
+activation precision. For strict replay tests fix placement with
+`SCORIA_NANO_CACHE_MIB=0 SCORIA_NANO_5060M=0`.
+
+```bash
+export OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=8
+SCORIA_NANO_PREFILL_ROWS=0 python bench/nano_code.py "$model" --ctx 524288
+python bench/nano_code.py "$model" --ctx 524288
+SCORIA_NANO_THREADS=14 python bench/nano_code.py "$model" --ctx 524288
+```
 
 ### Paired prefill and verification
 

@@ -14,6 +14,7 @@ constexpr size_t kNanoOffOutF16   = 0x05000;  // uint16_t[768]
 constexpr size_t kNanoOffSlotIds  = 0x06000;  // int[10] (XTX Tier-1 cache hit slots)
 constexpr size_t kNanoOffHitWts   = 0x06080;  // float[10]
 constexpr size_t kNanoOffCpuOut   = 0x08000;  // float[768] (Tier-3 CPU partial)
+constexpr int kNanoPrefillRows = 64;
 constexpr size_t kNanoStageBytes  = 1u << 20;
 
 #ifdef SCORIA_CUDA
@@ -33,6 +34,8 @@ public:
     void capture_graphs();
 
     void launch_layer(int slot, bool fp16_io);
+    void launch_batch(int slot, int rows, const float* latent, const int* ids,
+                      const float* weights, const int* order, float* output);
     void sync();
 
     int n_layers() const;

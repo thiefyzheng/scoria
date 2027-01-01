@@ -1,4 +1,4 @@
-"""Compare paired and serial prefill using identical token IDs and greedy generation."""
+"""Compare batched, paired and serial prefill using identical token IDs and greedy generation."""
 import argparse
 import os
 from pathlib import Path
@@ -6,8 +6,10 @@ import statistics
 import subprocess
 
 
-def run(args, paired):
+def run(args, paired, rows=0):
     env = dict(os.environ, SCORIA_NANO_REUSE="0", SCORIA_NANO_5060M=args.vault)
+    env["SCORIA_NANO_PREFILL_ROWS"] = str(rows)
+    env["SCORIA_NANO_CACHE_STATS"] = "0"
     if paired:
         env["SCORIA_NANO_PAIR_PREFILL"] = "1"
     else:
@@ -35,7 +37,7 @@ def run(args, paired):
                         raise RuntimeError(line)
                 else:
                     raise RuntimeError("worker died")
-                print(paired, n, ms[-1], ids[:4],flush=True)
+                print("batch" if rows else "pair" if paired else "serial", n, ms[-1], ids[:4],flush=True)
             print("warm median ms",statistics.median(ms[1:]),flush=True)
             return results
         finally:
@@ -49,7 +51,13 @@ if __name__ == "__main__":
     p.add_argument("--binary",default=Path(__file__).resolve().parents[1]/"build/scoria-serve")
     p.add_argument("--length",type=int,default=128)
     p.add_argument("--vault",default="0")
+    p.add_argument("--rows", type=int, default=64)
     args = p.parse_args()
-    if run(args,False) != run(args,True):
-        raise SystemExit("output mismatch")
+    if not 4 <= args.rows <= 64 or args.rows % 4:
+        p.error("--rows must be a multiple of 4 from 4 to 64")
+    reference = run(args, False)
+    if reference != run(args, True):
+        raise SystemExit("paired output mismatch")
+    if reference != run(args, True, args.rows):
+        raise SystemExit("batched output mismatch")
     print("All IDs match")

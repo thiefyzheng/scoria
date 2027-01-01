@@ -1,5 +1,6 @@
 // Device math regression independent of a model download.
 #include "kernels/nano.h"
+#include "nano_cpu.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -168,7 +169,76 @@ void sparse_test(int n) {
     check(hipFree(values));
 }
 
+// Compare multi-row launches with serial causal execution including the
+// state carried into the next tile. Use a nonzero prefix and odd row count.
+void tile_test() {
+    using namespace scoria::nano;
+    constexpr int n = 17;
+    Device q(random_data(n*4096)), k(random_data(2048*256)), v(random_data(2048*256));
+    Device y(Vec(n*4096)), expected(Vec(n*4096));
+    Vec x = random_data(n*16896), history = random_data(3*16896);
+    Vec state = random_data(24*64*128), gates = random_data(n*1536);
+    Device dx(x), sx(x), dh(history), sh(history), ds(state), ss(state), dg(gates), sg(gates);
+    Device filter(random_data(4*16896)), norm(random_data(1536)), alpha(random_data(n*24));
+    Device beta(random_data(n*72)), dt(random_data(24)), decay(Vec(24,-.25f));
+    for (int i = 0; i < n; ++i) {
+        conv<<<132,128>>>(sx.p+i*16896, sh.p, filter.p);
+        delta<<<384,128>>>(sx.p+i*16896, ss.p, sg.p+i*1536, alpha.p+i*24, beta.p+i*72, dt.p, decay.p);
+        gate_norm<<<24,32>>>(sg.p+i*1536, norm.p);
+        attention<<<16,256>>>(q.p+i*4096, k.p, v.p, 2049-n+i, expected.p+i*4096);
+    }
+    conv<<<132,128>>>(dx.p, dh.p, filter.p, nullptr, n);
+    delta<<<384,128>>>(dx.p, ds.p, dg.p, alpha.p, beta.p, dt.p, decay.p, nullptr, n);
+    gate_norm<<<dim3(24,n),32>>>(dg.p, norm.p);
+    attention<<<dim3(16,n),256>>>(q.p, k.p, v.p, 2049-n, y.p);
+    check(hipGetLastError());
+    auto compare = [](Device& actual, Device& serial, size_t count) {
+        Vec ref(count);
+        check(hipMemcpy(ref.data(), serial.p, count*sizeof(float), hipMemcpyDeviceToHost));
+        actual.compare(ref);
+    };
+    compare(dx,sx,x.size());
+    compare(dh,sh,history.size());
+    compare(ds,ss,state.size());
+    compare(dg,sg,gates.size());
+    compare(y,expected,n*4096);
+}
+
+// Exercise singleton, pair, four-row and uneven expert groups, including
+// a token with no CPU work. Inputs are in token order, jobs in expert order.
+void grouped_expert_test() {
+    constexpr int n = 9, topk = 3, width = n*topk, hidden = 768, inter = 4096;
+    constexpr int bytes = hidden*inter/32*17;
+    std::vector<uint8_t> bank(3*bytes);
+    std::mt19937 gen(111);
+    for (size_t i = 0; i < bank.size(); ++i)
+        bank[i] = i%17 ? gen() : 120 + gen()%3;
+    Vec latent = random_data(n*hidden), weights = random_data(width);
+    Vec scratch(width*(inter+hidden)), reference(n*hidden), actual(n*hidden,-1);
+    std::vector<int> ids(width), routes;
+    for (int i = 0; i < n; ++i) {
+        const int count = i == 0 ? 0 : i == 1 ? 3 : i <= 3 ? 2 : 1;
+        for (int j = 0; j < count; ++j) {
+            ids[i*topk+j] = count-1-j;
+            routes.push_back(i*topk+j);
+        }
+        scoria::nano_cpu_moe_avx2(bank.data(),bank.data(),latent.data()+i*hidden,
+            ids.data()+i*topk,weights.data()+i*topk,count,4,scratch.data(),reference.data()+i*hidden);
+    }
+    std::sort(routes.begin(),routes.end(),[&](int a, int b){ return ids[a] < ids[b]; });
+    scoria::nano_cpu_prefill(bank.data(),bank.data(),latent.data(),ids.data(),weights.data(),
+        routes.data(),routes.size(),n,topk,4,scratch.data(),actual.data());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (!std::isfinite(actual[i]) ||
+            std::abs(actual[i]-reference[i]) > 1e-5f*(1+std::abs(reference[i])))
+            throw std::runtime_error("grouped CPU expert mismatch");
+    }
+    printf("grouped CPU experts matched scalar routing\n");
+}
+
 int main() {
+    grouped_expert_test();
+    tile_test();
     sparse_test(262144);
     sparse_test(524288);
     index_test();

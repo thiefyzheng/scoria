@@ -20,4 +20,11 @@ void nano_cpu_moe_avx2(const uint8_t* up_bank,
                        float* scratch_h,
                        float* out);
 
+// Routes use token-major indices. The caller sorts only the work list,
+// preserving the router's accumulation order for each token.
+void nano_cpu_prefill(const uint8_t* up_bank, const uint8_t* down_bank,
+                      const float* latent, const int* ids, const float* weights,
+                      const int* routes, int count, int rows, int topk, int threads,
+                      float* scratch, float* out);
+
 }  // namespace scoria
