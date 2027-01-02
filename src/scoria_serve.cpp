@@ -928,7 +928,7 @@ struct PrefixCache {
 static void print_usage(FILE* f) {
     fprintf(f,
             "usage: scoria-serve PACK [--profile iq5|q5-stream|q5k-max|desktop|ram32] [--ctx N] [--kv 8|16]\n"
-            "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
+            "                    [--kv-stream | --no-kv-stream] [--kv-cache-g N] [--kvbits FILE]\n"
             "                    [--mtp K] [--dflash DIR] [--draft-vocab FILE]\n"
             "                    [--cache-mb N] [--cache-ttl SEC] [--cache-dir DIR]\n"
             "                    [--no-lock] [-h|--help]\n");
@@ -1324,6 +1324,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--kv-stream")) kv_stream_arg = 1;
         else if (!strcmp(argv[i], "--no-kv-stream")) kv_stream_arg = 0;
         else if (!strcmp(argv[i], "--kv-cache-g")) { opt.kv_cache_g = atoi(need_arg(i, "--kv-cache-g")); cache_g_set = true; }
+        else if (!strcmp(argv[i], "--kvbits")) opt.kvbits_path = need_arg(i, "--kvbits");
         else if (!strcmp(argv[i], "--profile")) profile = need_arg(i, "--profile");
         else if (!strcmp(argv[i], "--mtp")) kmax = atoi(need_arg(i, "--mtp"));
         else if (!strcmp(argv[i], "--nano-lookup")) nano_lookup = true;
@@ -1369,13 +1370,17 @@ int main(int argc, char** argv) {
         opt.mtp = kmax > 0;
         opt.spec_max = kmax > 0 ? kmax + 1 : 0;
     }
+    if (!opt.kvbits_path.empty() || (getenv("SCORIA_KVBITS") && getenv("SCORIA_KVBITS")[0])) {
+        cache.budget_bytes = 0;
+        fprintf(stderr, "scoria-serve: KVBits enabled — host/SSD PrefixCache disabled (GPU slot-0 reuse stays active)\n");
+    }
     scoria::Model m(pack, opt);
-    if (!cache_dir.empty()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
+    if (!cache_dir.empty() && cache.enabled()) cache.init_disk(cache_dir, pack, m.kv_int8(), opt.mtp);
     scoria::Generator gen(m, kmax);
     m.warmup();
     m.prefill_max();   // allocate the prefill buffers now, not on the first request
     fprintf(stderr, "scoria-serve: loaded, ctx %d, K/V %s, prefix cache %zu MiB (%s, ttl %d s)\n",
-            opt.max_ctx, m.kv_int8() ? "int8" : "fp16", cache.budget_bytes >> 20,
+            opt.max_ctx, m.kvbits() ? "kvbits" : (m.kv_int8() ? "int8" : "fp16"), cache.budget_bytes >> 20,
             cache.disk_mode() ? cache.dir.c_str() : "RAM", cache.ttl_sec);
     printf("READY %d\n", opt.max_ctx);
     fflush(stdout);

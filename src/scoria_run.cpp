@@ -23,7 +23,7 @@ static void print_usage(FILE* f) {
     fprintf(f,
             "usage: scoria-run PACK (--ids a,b,c | --ids-file FILE) [--gen N] [--dump FILE]\n"
             "                  [--ctx N] [--kv 8|16] [--profile iq5|q5-stream|q5k-max|desktop|ram32]\n"
-            "                  [--kv-stream | --no-kv-stream] [--kv-cache-g N]\n"
+            "                  [--kv-stream | --no-kv-stream] [--kv-cache-g N] [--kvbits FILE]\n"
             "                  [--prefill [C]] [--batch M] [--seek N] [--quiet] [-h|--help]\n");
 }
 
@@ -44,6 +44,8 @@ int main(int argc, char** argv) {
     std::vector<int> ids;
     int gen = 0, ctx = 8192;
     const char* dump = nullptr;
+    const char* dump_kv = nullptr;
+    const char* kvbits_path = nullptr;
     int seek = 0;
     bool quiet = false;
     int batch = 0;   // --batch M: feed the ids M per step_batch
@@ -65,6 +67,8 @@ int main(int argc, char** argv) {
             for (char* p = strtok(need_arg(i, "--ids"), ","); p; p = strtok(nullptr, ",")) ids.push_back(atoi(p));
         } else if (!strcmp(argv[i], "--gen")) gen = atoi(need_arg(i, "--gen"));
         else if (!strcmp(argv[i], "--dump")) dump = need_arg(i, "--dump");
+        else if (!strcmp(argv[i], "--dump-kv")) dump_kv = need_arg(i, "--dump-kv");
+        else if (!strcmp(argv[i], "--kvbits")) kvbits_path = need_arg(i, "--kvbits");
         else if (!strcmp(argv[i], "--seek")) seek = atoi(need_arg(i, "--seek"));
         else if (!strcmp(argv[i], "--quiet")) quiet = true;
         else if (!strcmp(argv[i], "--kv")) { kvb = atoi(need_arg(i, "--kv")); kv_set = true; }
@@ -250,6 +254,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (kv_stream >= 0) opt.kv_stream = kv_stream;
+    if (kvbits_path) opt.kvbits_path = kvbits_path;
     const bool keep = getenv("SCORIA_KEEP") != nullptr;   // --batch through step_verify + commit (all kept)
     if (keep) opt.spec_max = scoria::Model::MMAX;
     if (getenv("SCORIA_MTP")) { opt.mtp = true; opt.draft_vocab = getenv("SCORIA_MTP"); }
@@ -259,7 +264,7 @@ int main(int argc, char** argv) {
     (void)hipMemGetInfo(&vfree, &vtot);
     printf("loaded in %.1f s (upload %.1f s); K/V %s; VRAM used %.2f GiB of %.2f GiB\n",
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.upload_seconds(),
-           m.kv_int8() ? "int8" : "fp16", (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
+           m.kvbits() ? "kvbits" : (m.kv_int8() ? "int8" : "fp16"), (vtot - vfree) / 1073741824.0, vtot / 1073741824.0);
     FILE* df = dump ? fopen(dump, "wb") : nullptr;
     int pos = seek, next = -1;
     if (seek) m.seek(seek);
@@ -280,6 +285,10 @@ int main(int argc, char** argv) {
             const auto& lg = m.logits();
             fwrite(lg.data(), 4, lg.size(), df);
             fclose(df);
+        }
+        if (dump_kv) {
+            m.dump_qsa_kv(dump_kv);
+            return 0;
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         printf("prefilled %zu tokens in %zu chunks (C=%d) in %.3f s = %.1f tok/s, %.3f ms/chunk\n",

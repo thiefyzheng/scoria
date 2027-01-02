@@ -132,6 +132,226 @@ static void test_encode_pack() {
     HC(hipFree(d_zraw)); HC(hipFree(d_codes)); HC(hipFree(d_alpha));
 }
 
+static void test_encode_layer_accum_and_batched_chunk() {
+    constexpr int M = 4;
+    constexpr int CHUNK_POS0 = 3980;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> uf(-0.3f, 0.3f);
+    std::uniform_real_distribution<float> uw(-0.03f, 0.03f);
+    std::uniform_int_distribution<int> ui4(-7, 7);
+
+    // 1. Test kvbits_encode_layer_accum + kvbits_quant_pack_pos == kvbits_encode_proj + kvbits_quant_pack
+    std::vector<__half> h_kv((size_t)M * NL * KV_DIM_LAYER);
+    std::vector<__half> h_Wenc((size_t)NL * R_LAYER * KV_DIM_LAYER);
+    std::vector<float>  h_muK((size_t)NL * NKV * HD), h_muV((size_t)NL * NKV * HD);
+    for (auto& x : h_kv)   x = __float2half(uf(rng));
+    for (auto& x : h_Wenc) x = __float2half(uw(rng));
+    for (auto& x : h_muK)  x = uf(rng) * 0.2f;
+    for (auto& x : h_muV)  x = uf(rng) * 0.2f;
+
+    std::vector<int> h_pos(M);
+    for (int m = 0; m < M; ++m) h_pos[m] = CHUNK_POS0 + m;
+
+    // Split h_kv into per-layer chunk_K/V arrays and run layer-incremental accum
+    __half* d_Wenc = dcopy(h_Wenc);
+    float*  d_muK  = dcopy(h_muK);
+    float*  d_muV  = dcopy(h_muV);
+    __half* d_kv   = dcopy(h_kv);
+    int*    d_pos  = dcopy(h_pos);
+    float*  d_zref = dalloc<float>((size_t)M * C);
+    float*  d_zacc = dalloc<float>((size_t)M * C);
+    uint32_t* d_c0 = dalloc<uint32_t>((size_t)(CHUNK_POS0 + M) * CW);
+    uint32_t* d_c1 = dalloc<uint32_t>((size_t)(CHUNK_POS0 + M) * CW);
+    __half*   d_a0 = dalloc<__half>(CHUNK_POS0 + M);
+    __half*   d_a1 = dalloc<__half>(CHUNK_POS0 + M);
+    HC(hipMemset(d_zacc, 0, (size_t)M * C * sizeof(float)));
+
+    kvbits_encode_proj<<<dim3(C / 8, M), 256>>>(d_kv, d_Wenc, d_muK, d_muV, d_zref);
+    kvbits_quant_pack<<<M, 256>>>(d_zref, d_c0, d_a0, CHUNK_POS0);
+
+    std::vector<__half> h_ck((size_t)M * NKV * HD), h_cv((size_t)M * NKV * HD);
+    __half* d_ck = dalloc<__half>((size_t)M * NKV * HD);
+    __half* d_cv = dalloc<__half>((size_t)M * NKV * HD);
+    CodeCache CC_tmp{d_c1, d_a1, nullptr, nullptr};
+    for (int l = 0; l < NL; ++l) {
+        for (int m = 0; m < M; ++m) {
+            const __half* src = h_kv.data() + ((size_t)m * NL + l) * KV_DIM_LAYER;
+            std::copy(src, src + NKV * HD, h_ck.data() + (size_t)m * NKV * HD);
+            std::copy(src + NKV * HD, src + KV_DIM_LAYER, h_cv.data() + (size_t)m * NKV * HD);
+        }
+        HC(hipMemcpy(d_ck, h_ck.data(), h_ck.size() * sizeof(__half), hipMemcpyHostToDevice));
+        HC(hipMemcpy(d_cv, h_cv.data(), h_cv.size() * sizeof(__half), hipMemcpyHostToDevice));
+        kvbits_encode_layer_accum<<<dim3(R_LAYER / 8, M), 256>>>(
+            CC_tmp, l,
+            d_Wenc + (size_t)l * R_LAYER * KV_DIM_LAYER,
+            d_muK + (size_t)l * NKV * HD,
+            d_muV + (size_t)l * NKV * HD,
+            d_pos, d_zacc, 0, d_ck, d_cv, CHUNK_POS0);
+    }
+    kvbits_quant_pack_pos<<<M, 256>>>(d_zacc, d_c1, d_a1, d_pos);
+    HC(hipDeviceSynchronize());
+
+    std::vector<float> z0((size_t)M * C), z1((size_t)M * C);
+    HC(hipMemcpy(z0.data(), d_zref, z0.size() * 4, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(z1.data(), d_zacc, z1.size() * 4, hipMemcpyDeviceToHost));
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < z0.size(); ++i) {
+        double df = (double)z0[i] - z1[i];
+        num += df * df; den += (double)z0[i] * z0[i];
+    }
+    double rel = std::sqrt(num / std::max(den, 1e-30));
+    std::vector<uint32_t> c0((size_t)M * CW), c1((size_t)M * CW);
+    HC(hipMemcpy(c0.data(), d_c0 + (size_t)CHUNK_POS0 * CW, c0.size() * 4, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(c1.data(), d_c1 + (size_t)CHUNK_POS0 * CW, c1.size() * 4, hipMemcpyDeviceToHost));
+    int diff_w = 0;
+    for (size_t i = 0; i < c0.size(); ++i) if (c0[i] != c1[i]) ++diff_w;
+    printf("kvbits_encode_layer_accum + quant_pack_pos (M=%d): z_rel=%.2e word_diffs=%d %s\n",
+           M, rel, diff_w, (rel < 1e-5 && diff_w == 0) ? "PASS" : "FAIL");
+    if (!(rel < 1e-5 && diff_w == 0)) exit(1);
+
+    HC(hipFree(d_Wenc)); HC(hipFree(d_muK)); HC(hipFree(d_muV)); HC(hipFree(d_kv));
+    HC(hipFree(d_pos)); HC(hipFree(d_zref)); HC(hipFree(d_zacc));
+    HC(hipFree(d_c0)); HC(hipFree(d_c1)); HC(hipFree(d_a0)); HC(hipFree(d_a1));
+    HC(hipFree(d_ck)); HC(hipFree(d_cv));
+
+    // 2. Test batched M=4 attention with chunk_K/V exact branch + non-default output stride
+    constexpr int T = 4096, S = 4, NSEL = 16, OS = NH * HD + 256;
+    constexpr int LAYER = 8; // cyclic wrap-around
+    std::vector<uint32_t> h_codes((size_t)T * CW);
+    std::vector<__half> h_alpha(T);
+    for (int tok = 0; tok < T; ++tok) {
+        h_alpha[tok] = __float2half(0.05f + 0.1f * std::fabs(uf(rng)));
+        for (int w = 0; w < CW; ++w) {
+            uint32_t p = 0u;
+            for (int i = 0; i < 8; ++i) p |= (uint32_t)(ui4(rng) + 8) << (4 * i);
+            h_codes[(size_t)tok * CW + w] = p;
+        }
+    }
+    std::vector<__half> h_exK((size_t)NL * EXACT_CAP * NKV * HD), h_exV((size_t)NL * EXACT_CAP * NKV * HD);
+    for (auto& x : h_exK) x = __float2half(uf(rng));
+    for (auto& x : h_exV) x = __float2half(uf(rng));
+    std::vector<__half> h_chK((size_t)M * NKV * HD), h_chV((size_t)M * NKV * HD);
+    for (auto& x : h_chK) x = __float2half(uf(rng));
+    for (auto& x : h_chV) x = __float2half(uf(rng));
+    std::vector<__half> h_WdK((size_t)NKV * HD * R_LAYER), h_WdV((size_t)NKV * HD * R_LAYER);
+    std::vector<float>  h_bmK((size_t)NKV * HD), h_bmV((size_t)NKV * HD);
+    for (auto& x : h_WdK) x = __float2half(uw(rng));
+    for (auto& x : h_WdV) x = __float2half(uw(rng));
+    for (auto& x : h_bmK) x = uf(rng) * 0.2f;
+    for (auto& x : h_bmV) x = uf(rng) * 0.2f;
+
+    std::vector<float> h_q((size_t)M * NH * HD), h_gate((size_t)M * NH * HD);
+    for (auto& x : h_q) x = uf(rng);
+    for (auto& x : h_gate) x = uf(rng);
+    std::vector<int> h_nsel(M, NSEL), h_sel((size_t)M * BUDGET_G, 0);
+    for (int m = 0; m < M; ++m) {
+        h_sel[(size_t)m * BUDGET_G + 0] = 0; // sink
+        h_sel[(size_t)m * BUDGET_G + 1] = 1; // compressed
+        for (int g = 2; g < NSEL; ++g) h_sel[(size_t)m * BUDGET_G + g] = 10 + (g * 19 + m * 5) % 900;
+    }
+
+    uint32_t* dc = dcopy(h_codes); __half* da = dcopy(h_alpha);
+    __half* dek = dcopy(h_exK); __half* dev = dcopy(h_exV);
+    __half* dck = dcopy(h_chK); __half* dcv = dcopy(h_chV);
+    __half* dwk = dcopy(h_WdK); __half* dwv = dcopy(h_WdV);
+    float* dmk = dcopy(h_bmK); float* dmv = dcopy(h_bmV);
+    float* dq = dcopy(h_q); float* dg = dcopy(h_gate);
+    int* dp = dcopy(h_pos); int* dns = dcopy(h_nsel); int* ds = dcopy(h_sel);
+
+    float* dqz = dalloc<float>((size_t)M * NH * R_LAYER);
+    float* dqb = dalloc<float>((size_t)M * NH);
+    float* dpm = dalloc<float>((size_t)M * S * NH);
+    float* dplt = dalloc<float>((size_t)M * S * NH);
+    float* dplc = dalloc<float>((size_t)M * S * NH);
+    float* dpaz = dalloc<float>((size_t)M * S * NH * R_LAYER);
+    float* dpav = dalloc<float>((size_t)M * S * NH * HD);
+    float* dlt = dalloc<float>((size_t)M * NH);
+    float* dlc = dalloc<float>((size_t)M * NH);
+    float* daz = dalloc<float>((size_t)M * NH * R_LAYER);
+    float* dav = dalloc<float>((size_t)M * NH * HD);
+    float* dout = dalloc<float>((size_t)M * OS);
+    HC(hipMemset(dout, 0, (size_t)M * OS * 4));
+
+    CodecLayer L{dwk, dwv, dmk, dmv, LAYER};
+    CodeCache CC{dc, da, dek, dev};
+    kvbits_project_q<<<dim3(NH, R_LAYER / 256, M), 256>>>(dq, L, dqz, dqb);
+    kvbits_qsa_attn_partial<<<dim3(NH / 4, S, M), 192>>>(
+        dq, dqz, dqb, L, CC, ds, dns, dp, dpm, dplt, dplc, dpaz, dpav, dck, dcv, CHUNK_POS0);
+    kvbits_combine_splits<<<dim3(NH, R_LAYER / 256, M), 256>>>(dpm, dplt, dplc, dpaz, dpav, S, dlt, dlc, daz, dav);
+    kvbits_decode_v<<<dim3(NH, HD / 8, M), 256>>>(daz, dav, dlt, dlc, dg, L, dout, OS);
+    HC(hipDeviceSynchronize());
+
+    std::vector<float> hout((size_t)M * OS);
+    HC(hipMemcpy(hout.data(), dout, hout.size() * 4, hipMemcpyDeviceToHost));
+
+    double worst = 0.0;
+    for (int m = 0; m < M; ++m) {
+        int pos = h_pos[m], n_tok = pos + 1, ng = n_tok / GS;
+        int n_sel_tok = NSEL * GS, n_tail = n_tok - ng * GS, tot = n_sel_tok + n_tail;
+        int win_start = std::max(SINK, n_tok - WINDOW);
+        std::vector<double> matK((size_t)tot * NKV * HD), matV((size_t)tot * NKV * HD), zl(R_LAYER);
+        for (int j = 0; j < tot; ++j) {
+            int tok = (j < n_sel_tok) ? (h_sel[(size_t)m * BUDGET_G + (j >> 2)] * GS + (j & 3)) : (ng * GS + (j - n_sel_tok));
+            bool uc = tok >= CHUNK_POS0;
+            if (!uc && tok >= SINK && tok < win_start) {
+                double al = __half2float(h_alpha[tok]);
+                for (int lw = 0; lw < LW; ++lw) {
+                    uint32_t w = h_codes[(size_t)tok * CW + sector_word_idx(LAYER, lw)];
+                    for (int i = 0; i < 8; ++i) zl[lw * 8 + i] = al * (double)unpack_i4(w, i);
+                }
+                for (int kvh = 0; kvh < NKV; ++kvh) for (int d = 0; d < HD; ++d) {
+                    const __half* wk = h_WdK.data() + ((size_t)kvh * HD + d) * R_LAYER;
+                    const __half* wv = h_WdV.data() + ((size_t)kvh * HD + d) * R_LAYER;
+                    double sk = h_bmK[(size_t)kvh * HD + d], sv = h_bmV[(size_t)kvh * HD + d];
+                    for (int r = 0; r < R_LAYER; ++r) { sk += __half2float(wk[r]) * zl[r]; sv += __half2float(wv[r]) * zl[r]; }
+                    matK[((size_t)j * NKV + kvh) * HD + d] = sk;
+                    matV[((size_t)j * NKV + kvh) * HD + d] = sv;
+                }
+            } else {
+                for (int kvh = 0; kvh < NKV; ++kvh) {
+                    const __half* sk = uc ? (h_chK.data() + ((size_t)(tok - CHUNK_POS0) * NKV + kvh) * HD)
+                                          : (h_exK.data() + ((size_t)(LAYER * EXACT_CAP + exact_slot(tok)) * NKV + kvh) * HD);
+                    const __half* sv = uc ? (h_chV.data() + ((size_t)(tok - CHUNK_POS0) * NKV + kvh) * HD)
+                                          : (h_exV.data() + ((size_t)(LAYER * EXACT_CAP + exact_slot(tok)) * NKV + kvh) * HD);
+                    for (int d = 0; d < HD; ++d) {
+                        matK[((size_t)j * NKV + kvh) * HD + d] = __half2float(sk[d]);
+                        matV[((size_t)j * NKV + kvh) * HD + d] = __half2float(sv[d]);
+                    }
+                }
+            }
+        }
+        double n2 = 0.0, d2 = 0.0;
+        for (int gh = 0; gh < NH; ++gh) {
+            int kvh = gh / QH;
+            std::vector<double> sc(tot); double mx = -1e300;
+            for (int j = 0; j < tot; ++j) {
+                double d = 0.0;
+                for (int i = 0; i < HD; ++i) d += h_q[((size_t)m * NH + gh) * HD + i] * (1.0/16.0) * matK[((size_t)j * NKV + kvh) * HD + i];
+                sc[j] = d; mx = std::max(mx, d);
+            }
+            double ls = 0.0; std::vector<double> ac(HD, 0.0);
+            for (int j = 0; j < tot; ++j) { double p = std::exp(sc[j] - mx); ls += p; for (int i = 0; i < HD; ++i) ac[i] += p * matV[((size_t)j * NKV + kvh) * HD + i]; }
+            for (int i = 0; i < HD; ++i) {
+                double r = (ac[i] / ls) / (1.0 + std::exp(-h_gate[((size_t)m * NH + gh) * HD + i]));
+                double df = hout[(size_t)m * OS + gh * HD + i] - r;
+                n2 += df * df; d2 += r * r;
+            }
+        }
+        worst = std::max(worst, std::sqrt(n2 / std::max(d2, 1e-30)));
+    }
+    printf("kvbits batched+chunk (M=%d, layer=%d, os=%d): worst_rel_err=%.2e %s\n",
+           M, LAYER, OS, worst, worst < 1e-3 ? "PASS" : "FAIL");
+    if (worst >= 1e-3) exit(1);
+
+    HC(hipFree(dc)); HC(hipFree(da)); HC(hipFree(dek)); HC(hipFree(dev));
+    HC(hipFree(dck)); HC(hipFree(dcv)); HC(hipFree(dwk)); HC(hipFree(dwv));
+    HC(hipFree(dmk)); HC(hipFree(dmv)); HC(hipFree(dq)); HC(hipFree(dg));
+    HC(hipFree(dp)); HC(hipFree(dns)); HC(hipFree(ds));
+    HC(hipFree(dqz)); HC(hipFree(dqb)); HC(hipFree(dpm)); HC(hipFree(dplt)); HC(hipFree(dplc));
+    HC(hipFree(dpaz)); HC(hipFree(dpav)); HC(hipFree(dlt)); HC(hipFree(dlc));
+    HC(hipFree(daz)); HC(hipFree(dav)); HC(hipFree(dout));
+}
+
 static void test_attention_all_layers() {
     constexpr int T = 4096;
     constexpr int POS = 4093; // n_tok = 4094, ng = 1023, tail = 2, win_start = 3966
@@ -459,6 +679,7 @@ static void bench_ctx(int T, int S = 16, int iters = 200) {
 
 int main() {
     test_encode_pack();
+    test_encode_layer_accum_and_batched_chunk();
     test_attention_all_layers();
     bench_ctx(262144, 16, 200);
     bench_ctx(524288, 16, 200);

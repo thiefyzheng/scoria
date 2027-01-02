@@ -62,6 +62,7 @@ def build_parser():
     ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
                     help="enable or disable Host-RAM QSA KV streaming (default: profile/engine auto)")
     ap.add_argument("--kv-cache-g", type=int, default=0, help="GPU hot-group cache per QSA layer (power of 2 >= 512)")
+    ap.add_argument("--kvbits", default="", help="experimental KVBits (.kvbits) cross-layer INT4 KV codec path")
     ap.add_argument("--mtp", type=int, default=None, help="speculative decoding MTP draft depth K")
     ap.add_argument("--dflash", default="", help="Glimmer draft GGUF or experimental Nano DFlash2 directory")
     ap.add_argument("--draft-vocab", default=os.path.join(ROOT, "data", "draft-vocab", "qwen4-mtp.txt"),
@@ -332,6 +333,8 @@ class Engine:
             cmd += ["--no-kv-stream"]
         if args.kv_cache_g:
             cmd += ["--kv-cache-g", str(args.kv_cache_g)]
+        if args.kvbits:
+            cmd += ["--kvbits", args.kvbits]
         extra = shlex.split(args.engine_args)
         if args.mtp is not None and "--mtp" not in extra:
             cmd += ["--mtp", str(args.mtp)]

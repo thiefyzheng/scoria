@@ -29,6 +29,7 @@ struct ModelOptions {
     int spec_max = 0;          // largest verify window (1 + drafts) that keeps per-token states, <= MMAX
     std::string draft_vocab;   // MTP / DFlash2 draft vocabulary file (Basalt format); empty = whole head
     std::string dflash_dir;    // optional DFlash2 safetensors directory (runs on RTX 5060M when SCORIA_CUDA=1)
+    std::string kvbits_path;   // optional KVBits (.kvbits) cross-layer INT4 KV codec path (env SCORIA_KVBITS)
     bool lock_ple = false;     // after upload: page out the gpu-resident parts of the mmap and mlock the PLE table
                                // (decode looks up 16 random table rows per token; a page fault there costs ms)
 };
@@ -127,7 +128,9 @@ public:
     int vocab() const { return vocab_; }
     bool kv_int8() const { return kv8_; }
     bool kv_stream() const { return kv_stream_; }
+    bool kvbits() const { return kvbits_active_; }
     void reset();
+    void dump_qsa_kv(const std::string& path, int max_tok = -1) const;
     int pos() const { return (int)tokens_.size(); }
     const std::vector<int>& tokens() const { return tokens_; }
     // Recurrent-state checkpoint (GDN state + conv, PLE conv state; ~67 MB of device copies). The attention caches
@@ -211,6 +214,7 @@ private:
     struct Batch;
     void alloc_batch(Batch& B);
     struct PrefillBuf;
+    struct KVBitsState;
     void alloc_prefill();
     void gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int M);
     void hc_mix_pf(int M, bool& pending, const int8_t* dc, const __half* ds, const Mat& up, const float* g, int r0 = 0);
@@ -278,6 +282,8 @@ private:
     FILE* ids_dump_ = nullptr;
     int* ids_pin_ = nullptr;
     bool kv8_ = true;
+    bool kvbits_active_ = false;
+    std::unique_ptr<KVBitsState> kb_;
     bool kv_stream_ = false;
     int kv_cache_g_ = 8192;   // GPU hot-group cache per QSA layer (power of 2; 8192 = 32K tokens)
     int* route_cnt_ = nullptr;
@@ -295,6 +301,11 @@ private:
     int pgate_ = 0;
     std::vector<float> logits_h_;
     bool logits_valid_ = false;
+    bool dump_q_enabled_ = false;
+    int dump_q_cap_ = 1024;
+    int dump_q_pos0_ = 0;
+    int dump_q_n_ = 0;
+    std::vector<__half> dump_q_buf_; // [dump_q_cap_][10][16][256] when SCORIA_DUMP_KV_Q=1
     // batch step state (per-token slices; token m at base + m * stride)
     struct Batch {
         bool ok = false;
@@ -363,6 +374,7 @@ private:
         std::vector<float*> bufs, tails;   // recurrent state; QSA/MTP tail per attention layer
         float* res = nullptr;              // b_.res[0] (hc::HD floats), when b_ is allocated
         bool has_res = false;
+        __half *exact_k = nullptr, *exact_v = nullptr; // KVBits exact sink/window ring backup (~3.2 MiB)
     };
     std::vector<Snap> snaps_;
     std::vector<std::pair<float*, size_t>> state_bufs() const;   // every recurrent buffer and its float count

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include "kernels/kvbits.h"
 #include "model.h"
 #ifdef SCORIA_CUDA
 #include "cuda_stage.h"
@@ -85,7 +86,111 @@ float* dupload(const std::vector<float>& v) {
 }
 }  // namespace
 
+struct Model::KVBitsState {
+    static constexpr int MAX_PF = 1024;
+    static constexpr int MB = 32;
+    static constexpr int S_DEC = 16;
+    static constexpr int S_PF = 4;
+    static constexpr int MAX_SPLITS = 128; // >= max(MMAX*S_DEC, MB*S_PF)
+
+    int T = 0;
+    __half *W_enc = nullptr, *W_dec_K = nullptr, *W_dec_V = nullptr;
+    float *mu_K = nullptr, *mu_V = nullptr;
+    kvbits::CodeCache cc{};
+    // Workspace
+    float *z_raw = nullptr;
+    __half *chunk_K = nullptr, *chunk_V = nullptr;
+    float *q_z = nullptr, *q_bias = nullptr;
+    float *pm = nullptr, *pl_tot = nullptr, *pl_comp = nullptr;
+    float *pacc_z = nullptr, *pacc_v = nullptr;
+    float *l_tot = nullptr, *l_comp = nullptr;
+    float *acc_z = nullptr, *acc_v = nullptr;
+
+    kvbits::CodecLayer layer(int qsa_l) const {
+        using namespace kvbits;
+        return CodecLayer{
+            W_dec_K + (size_t)qsa_l * NKV * HD * R_LAYER,
+            W_dec_V + (size_t)qsa_l * NKV * HD * R_LAYER,
+            mu_K    + (size_t)qsa_l * NKV * HD,
+            mu_V    + (size_t)qsa_l * NKV * HD,
+            qsa_l,
+        };
+    }
+
+    ~KVBitsState() {
+        auto hf = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+        hf(W_enc); hf(W_dec_K); hf(W_dec_V); hf(mu_K); hf(mu_V);
+        hf(cc.codes); hf(cc.alpha); hf(cc.exact_K); hf(cc.exact_V);
+        hf(z_raw); hf(chunk_K); hf(chunk_V);
+        hf(q_z); hf(q_bias);
+        hf(pm); hf(pl_tot); hf(pl_comp); hf(pacc_z); hf(pacc_v);
+        hf(l_tot); hf(l_comp); hf(acc_z); hf(acc_v);
+    }
+
+    static std::unique_ptr<KVBitsState> load(const std::string& path, int max_ctx) {
+        using namespace kvbits;
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) throw std::runtime_error("kvbits: cannot open " + path);
+        char magic[4] = {};
+        uint32_t hdr[9] = {};
+        if (fread(magic, 1, 4, f) != 4 || fread(hdr, 4, 9, f) != 9 || std::memcmp(magic, "KVBT", 4) != 0) {
+            fclose(f);
+            throw std::runtime_error("kvbits: invalid header in " + path);
+        }
+        if (hdr[0] != 1 || hdr[1] != NL || hdr[2] != NKV || hdr[3] != HD ||
+            hdr[4] != C || hdr[5] != G_SHARED || hdr[6] != B_SECTOR || hdr[7] != SINK || hdr[8] != WINDOW) {
+            fclose(f);
+            throw std::runtime_error("kvbits: incompatible codec dims in " + path);
+        }
+        auto read_up = [&](auto*& dst, size_t count) {
+            using Elem = std::remove_reference_t<decltype(*dst)>;
+            std::vector<Elem> host(count);
+            if (fread(host.data(), sizeof(Elem), count, f) != count) {
+                fclose(f);
+                throw std::runtime_error("kvbits: truncated codec file " + path);
+            }
+            dst = dalloc<Elem>(count);
+            HIPCHECK(hipMemcpy(dst, host.data(), count * sizeof(Elem), hipMemcpyHostToDevice));
+        };
+        auto st = std::make_unique<KVBitsState>();
+        st->T = max_ctx;
+        read_up(st->mu_K, (size_t)NL * NKV * HD);
+        read_up(st->mu_V, (size_t)NL * NKV * HD);
+        read_up(st->W_enc, (size_t)NL * R_LAYER * KV_DIM_LAYER);
+        read_up(st->W_dec_K, (size_t)NL * NKV * HD * R_LAYER);
+        read_up(st->W_dec_V, (size_t)NL * NKV * HD * R_LAYER);
+        fclose(f);
+
+        auto zalloc = [&](auto*& dst, size_t count) {
+            using Elem = std::remove_reference_t<decltype(*dst)>;
+            dst = dalloc<Elem>(count);
+            HIPCHECK(hipMemset(dst, 0, count * sizeof(Elem)));
+        };
+        zalloc(st->cc.codes, (size_t)max_ctx * CW);
+        zalloc(st->cc.alpha, (size_t)max_ctx);
+        zalloc(st->cc.exact_K, (size_t)NL * EXACT_CAP * NKV * HD);
+        zalloc(st->cc.exact_V, (size_t)NL * EXACT_CAP * NKV * HD);
+
+        st->z_raw = dalloc<float>((size_t)MAX_PF * C);
+        st->chunk_K = dalloc<__half>((size_t)MAX_PF * NKV * HD);
+        st->chunk_V = dalloc<__half>((size_t)MAX_PF * NKV * HD);
+        st->q_z = dalloc<float>((size_t)MB * NH * R_LAYER);
+        st->q_bias = dalloc<float>((size_t)MB * NH);
+        st->pm = dalloc<float>((size_t)MAX_SPLITS * NH);
+        st->pl_tot = dalloc<float>((size_t)MAX_SPLITS * NH);
+        st->pl_comp = dalloc<float>((size_t)MAX_SPLITS * NH);
+        st->pacc_z = dalloc<float>((size_t)MAX_SPLITS * NH * R_LAYER);
+        st->pacc_v = dalloc<float>((size_t)MAX_SPLITS * NH * HD);
+        st->l_tot = dalloc<float>((size_t)MB * NH);
+        st->l_comp = dalloc<float>((size_t)MB * NH);
+        st->acc_z = dalloc<float>((size_t)MB * NH * R_LAYER);
+        st->acc_v = dalloc<float>((size_t)MB * NH * HD);
+        return st;
+    }
+};
+
 struct Model::LayerW {
+    int qsa_idx = -1; // 0..9 for main QSA layers (-1 for GDN and MTP)
     bool gdn = false, ple = false;
     // hyper-connections
     const int8_t *ad_c, *md_c;
@@ -242,11 +347,23 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     } else {
         kv8_ = opt_.kv_bits == 8;
     }
-    if (kv_stream_)
+    if (const char* ek = getenv("SCORIA_KVBITS"); ek && ek[0]) opt_.kvbits_path = ek;
+    if (!opt_.kvbits_path.empty()) {
+        kb_ = KVBitsState::load(opt_.kvbits_path, T);
+        kvbits_active_ = true;
+        use_graph_ = false;
+        const double codes_mb = (double)T * kvbits::CW * 4 / 1048576.0;
+        const double exact_mb = (double)kvbits::NL * kvbits::EXACT_CAP * kvbits::NKV * kvbits::HD * 4 / 1048576.0;
+        const double codec_mb = (double)kvbits::NL * ((double)kvbits::R_LAYER * kvbits::KV_DIM_LAYER * 2 +
+                                 2.0 * kvbits::NKV * kvbits::HD * kvbits::R_LAYER * 2 + 2.0 * kvbits::NKV * kvbits::HD * 4) / 1048576.0;
+        fprintf(stderr, "KVBits enabled: %d ctx (%s), codes=%.0f MiB + exact=%.1f MiB + codec=%.1f MiB (100%% VRAM)\n",
+                T, opt_.kvbits_path.c_str(), codes_mb, exact_mb, codec_mb);
+    }
+    if (kv_stream_ && !kvbits_active_)
         fprintf(stderr, "K/V streaming enabled: %d ctx (%s) in mapped host RAM + %d-group (%d tok) GPU cache per layer\n",
                 T, kv8_ ? "int8" : "fp16", kv_cache_g_, kv_cache_g_ * qsa::GS);
-    else if (getenv("SCORIA_VERBOSE")) fprintf(stderr, "K/V cache: %s\n", kv8_ ? "int8" : "fp16");
-    auto make_layer = [&](const std::string& P, bool is_gdn) -> LayerW* {
+    else if (getenv("SCORIA_VERBOSE") && !kvbits_active_) fprintf(stderr, "K/V cache: %s\n", kv8_ ? "int8" : "fp16");
+    auto make_layer = [&](const std::string& P, bool is_gdn, bool is_mtp = false) -> LayerW* {
         auto* w = new LayerW();
         w->gdn = is_gdn;
         for (int h = 0; h < 2; ++h) {
@@ -289,7 +406,10 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             w->qkvi = fmat({A + "q_proj.weight", A + "k_proj.weight", A + "v_proj.weight", A + "indexer.index_qk_proj.weight"});
             w->qp = qsa::Params{f32(A + "q_norm.weight"), f32(A + "k_norm.weight"), f32(A + "indexer.q_layernorm.weight"),
                                 f32(A + "indexer.k_layernorm.weight"), nullptr};
-            if (kv_stream_) {
+            const bool skip_kv = kvbits_active_ && !is_mtp;
+            if (skip_kv) {
+                w->qc.K = w->qc.V = nullptr;
+            } else if (kv_stream_) {
                 const int CT = kv_cache_g_ * qsa::GS;
                 w->qc.tag = dalloc<int>(kv_cache_g_);
                 HIPCHECK(hipMemset(w->qc.tag, -1, (size_t)kv_cache_g_ * 4));
@@ -401,8 +521,15 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         }
         return w;
     };
-    for (int l = 0; l < n_layers_; ++l)
+    if (const char* dq = getenv("SCORIA_DUMP_KV_Q"); dq && atoi(dq) != 0) {
+        dump_q_enabled_ = true;
+        dump_q_buf_.assign((size_t)dump_q_cap_ * 10 * qsa::NH * qsa::HD, __float2half(0.f));
+    }
+    int qsa_ord = 0;
+    for (int l = 0; l < n_layers_; ++l) {
         L_.push_back(make_layer("layers." + std::to_string(l) + ".", layer_types_[l] == "linear_attention"));
+        if (!L_.back()->gdn) L_.back()->qsa_idx = qsa_ord++;
+    }
 
     std::vector<float> inv(32);
     for (int j = 0; j < 32; ++j) inv[j] = 1.0f / powf(1e7f, (float)(2 * j) / 64.0f);
@@ -442,7 +569,7 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     }
     for (int l = 0, gi = 0; l < n_layers_; ++l) gdn_index_.push_back(L_[l]->gdn ? gi++ : -1);
     if (opt_.mtp) {
-        mtp_ = make_layer("mtp.layers.0.", false);
+        mtp_ = make_layer("mtp.layers.0.", false, true);
         {   // the MTP routed experts' VRAM (contiguous in the upload arena): lent to long prefills (alloc_prefill)
             std::vector<std::pair<uint8_t*, size_t>> parts;
             for (const char* nm : {"experts.gate_up_proj", "experts.gate_proj", "experts.up_proj", "experts.down_proj"}) {
@@ -800,6 +927,51 @@ void Model::seek(int pos) {
     tokens_.resize(pos, 0);
 }
 
+void Model::dump_qsa_kv(const std::string& path, int max_tok) const {
+    join_commit();
+    std::vector<const LayerW*> qsa_layers;
+    for (const auto* w : L_) if (!w->gdn) qsa_layers.push_back(w);
+    const uint32_t nl = (uint32_t)qsa_layers.size();
+    const uint32_t nkv = qsa::NKV, hd = qsa::HD, nh = qsa::NH;
+    const uint32_t n = (uint32_t)(max_tok > 0 ? std::min<int>(max_tok, (int)tokens_.size()) : (int)tokens_.size());
+    if (kv8_) throw std::runtime_error("dump_qsa_kv requires FP16 KV (--kv 16)");
+    const uint32_t nq = (dump_q_enabled_ && dump_q_n_ > 0) ? (uint32_t)dump_q_n_ : 0u;
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error("dump_qsa_kv: cannot open " + path);
+    const char magic[4] = {'Q', 'K', 'V', 'D'};
+    fwrite(magic, 1, 4, f);
+    fwrite(&n, 4, 1, f);
+    fwrite(&nl, 4, 1, f);
+    fwrite(&nkv, 4, 1, f);
+    fwrite(&hd, 4, 1, f);
+    fwrite(&nq, 4, 1, f);
+    fwrite(&nh, 4, 1, f);
+    // Read each layer's K [n][NKV*HD] and V [n][NKV*HD] into token-major [n][nl][NKV*2*HD] FP16
+    constexpr size_t KV_HALF = (size_t)qsa::NKV * qsa::HD;
+    constexpr size_t KV_FULL = 2 * KV_HALF;
+    std::vector<__half> lk((size_t)n * KV_HALF), lv((size_t)n * KV_HALF);
+    std::vector<__half> out((size_t)n * nl * KV_FULL);
+    for (uint32_t l = 0; l < nl; ++l) {
+        const LayerW* w = qsa_layers[l];
+        if (kv_stream_) {
+            std::memcpy(lk.data(), w->hK, (size_t)n * KV_HALF * 2);
+            std::memcpy(lv.data(), w->hV, (size_t)n * KV_HALF * 2);
+        } else {
+            HIPCHECK(hipMemcpy(lk.data(), w->qc.K, (size_t)n * KV_HALF * 2, hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(lv.data(), w->qc.V, (size_t)n * KV_HALF * 2, hipMemcpyDeviceToHost));
+        }
+        for (uint32_t t = 0; t < n; ++t) {
+            __half* dst = out.data() + ((size_t)t * nl + l) * KV_FULL;
+            std::memcpy(dst, lk.data() + (size_t)t * KV_HALF, KV_HALF * 2);
+            std::memcpy(dst + KV_HALF, lv.data() + (size_t)t * KV_HALF, KV_HALF * 2);
+        }
+    }
+    fwrite(out.data(), 2, out.size(), f);
+    if (nq > 0) fwrite(dump_q_buf_.data(), 2, (size_t)nq * nl * nh * hd, f);
+    fclose(f);
+    fprintf(stderr, "dump_qsa_kv: wrote %u tokens (nq=%u) x %u layers to %s\n", n, nq, nl, path.c_str());
+}
+
 void Model::reset() {
     join_commit();
     bor_wait();
@@ -810,9 +982,15 @@ void Model::reset() {
             HIPCHECK(hipMemset(w->conv[0], 0, gdn::CONV * 3 * 4));
             HIPCHECK(hipMemset(w->conv[1], 0, gdn::CONV * 3 * 4));
             HIPCHECK(hipMemset(w->rec, 0, (size_t)gdn::NV * gdn::D * gdn::D * 4));
-        } else if (kv_stream_) {
+        } else if (kv_stream_ && !kvbits_active_) {
             HIPCHECK(hipMemset(w->qc.tag, -1, (size_t)kv_cache_g_ * 4));
         }
+    if (kvbits_active_) {
+        const size_t ex_bytes = (size_t)kvbits::NL * kvbits::EXACT_CAP * kvbits::NKV * kvbits::HD * sizeof(__half);
+        HIPCHECK(hipMemset(kb_->cc.exact_K, 0, ex_bytes));
+        HIPCHECK(hipMemset(kb_->cc.exact_V, 0, ex_bytes));
+        HIPCHECK(hipMemset(kb_->cc.alpha, 0, (size_t)opt_.max_ctx * sizeof(__half)));
+    }
     if (mtp_ && kv_stream_) HIPCHECK(hipMemset(mtp_->qc.tag, -1, (size_t)kv_cache_g_ * 4));
     HIPCHECK(hipMemset(ple_state_, 0, (size_t)hc::HD * ple::ST * 4));
     tokens_.clear();
@@ -932,6 +1110,13 @@ void Model::snapshot(int slot) {
         if (!s.res) s.res = dalloc<float>(hc::HD);
         HIPCHECK(hipMemcpyAsync(s.res, b_.res, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
     }
+    if (kvbits_active_) {
+        const size_t ex_n = (size_t)kvbits::NL * kvbits::EXACT_CAP * kvbits::NKV * kvbits::HD;
+        if (!s.exact_k) s.exact_k = dalloc<__half>(ex_n);
+        if (!s.exact_v) s.exact_v = dalloc<__half>(ex_n);
+        HIPCHECK(hipMemcpyAsync(s.exact_k, kb_->cc.exact_K, ex_n * 2, hipMemcpyDeviceToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(s.exact_v, kb_->cc.exact_V, ex_n * 2, hipMemcpyDeviceToDevice, st_));
+    }
     HIPCHECK(hipStreamSynchronize(st_));
     s.pos = (int)tokens_.size();
     s.rope_delta = rope_delta_;
@@ -944,6 +1129,11 @@ void Model::restore(int slot) {
     const auto bufs = state_bufs();
     for (size_t i = 0; i < bufs.size(); ++i)
         HIPCHECK(hipMemcpyAsync(bufs[i].first, s.bufs[i], bufs[i].second * 4, hipMemcpyDeviceToDevice, st_));
+    if (kvbits_active_ && s.exact_k && s.exact_v) {
+        const size_t ex_n = (size_t)kvbits::NL * kvbits::EXACT_CAP * kvbits::NKV * kvbits::HD;
+        HIPCHECK(hipMemcpyAsync(kb_->cc.exact_K, s.exact_k, ex_n * 2, hipMemcpyDeviceToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(kb_->cc.exact_V, s.exact_v, ex_n * 2, hipMemcpyDeviceToDevice, st_));
+    }
     HIPCHECK(hipStreamSynchronize(st_));
     tokens_.resize(s.pos);
     logits_valid_ = false;
@@ -1022,7 +1212,7 @@ HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int
         for (size_t li = 0; li < qsa_layers.size(); ++li) {
             const LayerW* w = qsa_layers[li];
             if (kv8_) {
-                if (kv_stream_) {
+    if (kv_stream_) {
                     host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K8 + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
                     host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V8 + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
                     host_jobs.push_back({dst, (const uint8_t*)w->qc.H_Ks + t0 * sc_tok, blk_s_sz}); dst += blk_s_sz;
@@ -1034,7 +1224,7 @@ HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int
                     HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Vs + t0 * sc_tok, blk_s_sz, hipMemcpyDeviceToHost, st_)); dst += blk_s_sz;
                 }
             } else {
-                if (kv_stream_) {
+    if (kv_stream_) {
                     host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
                     host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
                 } else {
@@ -1057,7 +1247,7 @@ HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int
             const LayerW* w = qsa_layers[li];
             if (rem) {
                 if (kv8_) {
-                    if (kv_stream_) {
+        if (kv_stream_) {
                         host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K8 + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
                         host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V8 + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
                         host_jobs.push_back({dst, (const uint8_t*)w->qc.H_Ks + t0 * sc_tok, rem_s_sz}); dst += rem_s_sz;
@@ -1069,7 +1259,7 @@ HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int
                         HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Vs + t0 * sc_tok, rem_s_sz, hipMemcpyDeviceToHost, st_)); dst += rem_s_sz;
                     }
                 } else {
-                    if (kv_stream_) {
+        if (kv_stream_) {
                         host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
                         host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
                     } else {
@@ -1174,7 +1364,7 @@ void Model::restore_host(const HostSnapshot& snap, int skip_kv_blocks) {
         for (size_t li = 0; li < qsa_layers.size(); ++li) {
             LayerW* w = qsa_layers[li];
             if (kv8_) {
-                if (kv_stream_) {
+    if (kv_stream_) {
                     host_jobs.push_back({(uint8_t*)w->qc.H_K8 + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
                     host_jobs.push_back({(uint8_t*)w->qc.H_V8 + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
                     host_jobs.push_back({(uint8_t*)w->qc.H_Ks + t0 * sc_tok, src, blk_s_sz}); src += blk_s_sz;
@@ -1186,7 +1376,7 @@ void Model::restore_host(const HostSnapshot& snap, int skip_kv_blocks) {
                     HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Vs + t0 * sc_tok, src, blk_s_sz, hipMemcpyHostToDevice, st_)); src += blk_s_sz;
                 }
             } else {
-                if (kv_stream_) {
+    if (kv_stream_) {
                     host_jobs.push_back({(uint8_t*)w->qc.H_K + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
                     host_jobs.push_back({(uint8_t*)w->qc.H_V + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
                 } else {
@@ -1207,7 +1397,7 @@ void Model::restore_host(const HostSnapshot& snap, int skip_kv_blocks) {
             LayerW* w = qsa_layers[li];
             if (rem) {
                 if (kv8_) {
-                    if (kv_stream_) {
+        if (kv_stream_) {
                         host_jobs.push_back({(uint8_t*)w->qc.H_K8 + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
                         host_jobs.push_back({(uint8_t*)w->qc.H_V8 + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
                         host_jobs.push_back({(uint8_t*)w->qc.H_Ks + t0 * sc_tok, src, rem_s_sz}); src += rem_s_sz;
@@ -1219,7 +1409,7 @@ void Model::restore_host(const HostSnapshot& snap, int skip_kv_blocks) {
                         HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Vs + t0 * sc_tok, src, rem_s_sz, hipMemcpyHostToDevice, st_)); src += rem_s_sz;
                     }
                 } else {
-                    if (kv_stream_) {
+        if (kv_stream_) {
                         host_jobs.push_back({(uint8_t*)w->qc.H_K + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
                         host_jobs.push_back({(uint8_t*)w->qc.H_V + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
                     } else {
@@ -1488,6 +1678,8 @@ void Model::enqueue(int parity) {
         if (!prof_) return;
         spin_gate<<<1, 64, 0, st_>>>(pflag_, ++pgate_);
     };
+    if (kvbits_active_)
+        HIPCHECK(hipMemsetAsync(kb_->z_raw, 0, kvbits::C * 4, st_));
     for (int l = 0; l < n_layers_; ++l) {
         gate_close();
         LayerW* w = L_[l];
@@ -1517,17 +1709,45 @@ void Model::enqueue(int parity) {
             if (!skip("qkvi")) gemv(w->qkvi, mixed_, q);
             mark("qsa qkvi gemv");
             if (!skip("qsaattn")) {
-            qsa::prep_all<<<qsa::NH + 2 * qsa::NKV + qsa::IH + 1, 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pos_d_, qf_, qgate_, iq_, 0, nullptr, rope_delta_d_);
-            mark("qsa prep+prep_index");
-            qsa::index_scores_persist_m<1><<<std::min(score_blocks, 512), 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_, 0);
-            mark("qsa index_scores");
-            qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, 1, score_, pos_d_, selg_, nsel_, 0, st_);
-            if (kv_stream_) qsa::cache_fetch<<<dim3(qsa::BUDGET_G, 1), 256, 0, st_>>>(w->qc, selg_, nsel_);
-            mark("qsa select");
-            if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
-            else qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
-            qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
-            mark("qsa attn");
+                if (kvbits_active_ && w->qsa_idx >= 0) {
+                    const int ql = w->qsa_idx;
+                    const kvbits::CodecLayer kl = kb_->layer(ql);
+                    kvbits::kvbits_prep_all<true><<<qsa::NH + 2 * qsa::NKV + qsa::IH + 1, 256, 0, st_>>>(
+                        q, k, v, ix, w->qp, w->qc, kb_->cc, ql, pos_d_, qf_, qgate_, iq_, 0,
+                        nullptr, nullptr, 0, nullptr, rope_delta_d_);
+                    mark("qsa prep+prep_index");
+                    qsa::index_scores_persist_m<1><<<std::min(score_blocks, 512), 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_, 0);
+                    mark("qsa index_scores");
+                    qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, 1, score_, pos_d_, selg_, nsel_, 0, st_);
+                    mark("qsa select");
+                    kvbits::kvbits_encode_layer_accum<<<dim3(kvbits::R_LAYER / 8, 1), 256, 0, st_>>>(
+                        kb_->cc, ql, kb_->W_enc + (size_t)ql * kvbits::R_LAYER * kvbits::KV_DIM_LAYER,
+                        kb_->mu_K + (size_t)ql * kvbits::NKV * kvbits::HD,
+                        kb_->mu_V + (size_t)ql * kvbits::NKV * kvbits::HD, pos_d_, kb_->z_raw, 0);
+                    kvbits::kvbits_project_q<<<dim3(qsa::NH, kvbits::R_LAYER / 256, 1), 256, 0, st_>>>(
+                        qf_, kl, kb_->q_z, kb_->q_bias);
+                    kvbits::kvbits_qsa_attn_partial<<<dim3(qsa::NH / 4, KVBitsState::S_DEC, 1), 192, 0, st_>>>(
+                        qf_, kb_->q_z, kb_->q_bias, kl, kb_->cc, selg_, nsel_, pos_d_,
+                        kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v);
+                    kvbits::kvbits_combine_splits<<<dim3(qsa::NH, kvbits::R_LAYER / 256, 1), 256, 0, st_>>>(
+                        kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v, KVBitsState::S_DEC,
+                        kb_->l_tot, kb_->l_comp, kb_->acc_z, kb_->acc_v);
+                    kvbits::kvbits_decode_v<<<dim3(qsa::NH, qsa::HD / 8, 1), 256, 0, st_>>>(
+                        kb_->acc_z, kb_->acc_v, kb_->l_tot, kb_->l_comp, qgate_, kl, att);
+                    mark("qsa attn");
+                } else {
+                    qsa::prep_all<<<qsa::NH + 2 * qsa::NKV + qsa::IH + 1, 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pos_d_, qf_, qgate_, iq_, 0, nullptr, rope_delta_d_);
+                    mark("qsa prep+prep_index");
+                    qsa::index_scores_persist_m<1><<<std::min(score_blocks, 512), 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_, 0);
+                    mark("qsa index_scores");
+                    qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, 1, score_, pos_d_, selg_, nsel_, 0, st_);
+                    if (kv_stream_) qsa::cache_fetch<<<dim3(qsa::BUDGET_G, 1), 256, 0, st_>>>(w->qc, selg_, nsel_);
+                    mark("qsa select");
+                    if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
+                    else qsa::attn_partial<<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
+                    qsa::attn_combine<<<qsa::NH, 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, att);
+                    mark("qsa attn");
+                }
             }
             if (!skip("qsao")) gemv(w->o, att, blk_);
             mark("qsa o gemv");
@@ -1591,6 +1811,8 @@ void Model::enqueue(int parity) {
         gate_open();
     }
     gate_close();
+    if (kvbits_active_)
+        kvbits::kvbits_quant_pack_pos<<<1, 256, 0, st_>>>(kb_->z_raw, kb_->cc.codes, kb_->cc.alpha, pos_d_);
     {   // final hyper-connection mixer (no inject) + head
         if (mix_i != n_mix) throw std::runtime_error("hc mix count");
         const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
@@ -1884,28 +2106,67 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             float *q = TMP(0), *k = q + 8192, *v = k + 512, *ix = v + 512;
             const int* pp = B.pos;
             const int ss = opt_.max_ctx / qsa::GS + 1;
-            qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, M), 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pp, qf_, qgate_, iq_, TS, nullptr, rope_delta_d_);
-            mark("qsa prep");
-            if (!skip("qsascore")) {
-                const int pblk = std::min(score_blocks, 512);
-                switch (M) {
-                case 1: qsa::index_scores_persist_m<1><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                case 2: qsa::index_scores_persist_m<2><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                case 3: qsa::index_scores_persist_m<3><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                case 4: qsa::index_scores_persist_m<4><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                case 5: qsa::index_scores_persist_m<5><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                case 6: qsa::index_scores_persist_m<6><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                case 7: qsa::index_scores_persist_m<7><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
-                default: qsa::index_scores_persist_m<8><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+            if (kvbits_active_ && w->qsa_idx >= 0) {
+                const int ql = w->qsa_idx;
+                const kvbits::CodecLayer kl = kb_->layer(ql);
+                kvbits::kvbits_prep_all<true><<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, M), 256, 0, st_>>>(
+                    q, k, v, ix, w->qp, w->qc, kb_->cc, ql, pp, qf_, qgate_, iq_, TS,
+                    nullptr, nullptr, 0, nullptr, rope_delta_d_);
+                mark("qsa prep");
+                if (!skip("qsascore")) {
+                    const int pblk = std::min(score_blocks, 512);
+                    switch (M) {
+                    case 1: qsa::index_scores_persist_m<1><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 2: qsa::index_scores_persist_m<2><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 3: qsa::index_scores_persist_m<3><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 4: qsa::index_scores_persist_m<4><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 5: qsa::index_scores_persist_m<5><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 6: qsa::index_scores_persist_m<6><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 7: qsa::index_scores_persist_m<7><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    default: qsa::index_scores_persist_m<8><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    }
                 }
+                mark("qsa score");
+                if (!skip("qsatopk")) qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, M, score_, pp, selg_, nsel_, ss, st_);
+                mark("qsa topk");
+                kvbits::kvbits_encode_layer_accum<<<dim3(kvbits::R_LAYER / 8, M), 256, 0, st_>>>(
+                    kb_->cc, ql, kb_->W_enc + (size_t)ql * kvbits::R_LAYER * kvbits::KV_DIM_LAYER,
+                    kb_->mu_K + (size_t)ql * kvbits::NKV * kvbits::HD,
+                    kb_->mu_V + (size_t)ql * kvbits::NKV * kvbits::HD, pp, kb_->z_raw, 0);
+                kvbits::kvbits_project_q<<<dim3(qsa::NH, kvbits::R_LAYER / 256, M), 256, 0, st_>>>(
+                    qf_, kl, kb_->q_z, kb_->q_bias);
+                kvbits::kvbits_qsa_attn_partial<<<dim3(qsa::NH / 4, KVBitsState::S_DEC, M), 192, 0, st_>>>(
+                    qf_, kb_->q_z, kb_->q_bias, kl, kb_->cc, selg_, nsel_, pp,
+                    kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v);
+                kvbits::kvbits_combine_splits<<<dim3(qsa::NH, kvbits::R_LAYER / 256, M), 256, 0, st_>>>(
+                    kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v, KVBitsState::S_DEC,
+                    kb_->l_tot, kb_->l_comp, kb_->acc_z, kb_->acc_v);
+                kvbits::kvbits_decode_v<<<dim3(qsa::NH, qsa::HD / 8, M), 256, 0, st_>>>(
+                    kb_->acc_z, kb_->acc_v, kb_->l_tot, kb_->l_comp, qgate_, kl, TMP2(0), TS);
+            } else {
+                qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, M), 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pp, qf_, qgate_, iq_, TS, nullptr, rope_delta_d_);
+                mark("qsa prep");
+                if (!skip("qsascore")) {
+                    const int pblk = std::min(score_blocks, 512);
+                    switch (M) {
+                    case 1: qsa::index_scores_persist_m<1><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 2: qsa::index_scores_persist_m<2><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 3: qsa::index_scores_persist_m<3><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 4: qsa::index_scores_persist_m<4><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 5: qsa::index_scores_persist_m<5><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 6: qsa::index_scores_persist_m<6><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    case 7: qsa::index_scores_persist_m<7><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    default: qsa::index_scores_persist_m<8><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                    }
+                }
+                mark("qsa score");
+                if (!skip("qsatopk")) qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, M, score_, pp, selg_, nsel_, ss, st_);
+                if (kv_stream_) qsa::cache_fetch<<<dim3(qsa::BUDGET_G, M), 256, 0, st_>>>(w->qc, selg_, nsel_);
+                mark("qsa topk");
+                if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
+                else qsa::attn_partial<<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
+                qsa::attn_combine<<<dim3(qsa::NH, M), 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, TMP2(0), TS);
             }
-            mark("qsa score");
-            if (!skip("qsatopk")) qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, M, score_, pp, selg_, nsel_, ss, st_);
-            if (kv_stream_) qsa::cache_fetch<<<dim3(qsa::BUDGET_G, M), 256, 0, st_>>>(w->qc, selg_, nsel_);
-            mark("qsa topk");
-            if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
-            else qsa::attn_partial<<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
-            qsa::attn_combine<<<dim3(qsa::NH, M), 256, 0, st_>>>(pm_, pl_, pacc_, 16, qgate_, TMP2(0), TS);
         }
         mark("qsa attn");
         gemv_m(w->o, TMP2(0), TS, BLK(0), hc::NE, M);
@@ -1985,7 +2246,11 @@ void Model::enqueue_batch(int M, int parity0, bool keep) {
     if (has_ple_) HIPCHECK(hipMemcpyAsync(B.ple_dev, B.ple_pin, (size_t)M * hc::NE * 4, hipMemcpyHostToDevice, st_));
     for (int t = 0; t < M; ++t) bcast4<<<hc::HD / 256, 256, 0, st_>>>(B.emb + (size_t)t * hc::NE, B.res + (size_t)t * hc::HD);
     mark("io/embed");
+    if (kvbits_active_)
+        HIPCHECK(hipMemsetAsync(kb_->z_raw, 0, (size_t)M * kvbits::C * 4, st_));
     for (int l = 0; l < n_layers_; ++l) layer_b(L_[l], B, M, parity0, n_mix, mix_i, pending, keep, gdn_index_[l], df_tap_map_[l]);
+    if (kvbits_active_)
+        kvbits::kvbits_quant_pack_pos<<<M, 256, 0, st_>>>(kb_->z_raw, kb_->cc.codes, kb_->cc.alpha, B.pos);
     if (mix_i != n_mix) throw std::runtime_error("hc mix count");
     const Mat up = hcup("hyper_connection_mixer.input_mix_weight_up.weight");
     if (hc_old() || M > 1) {
@@ -2277,8 +2542,8 @@ int Model::prefill_max(int prompt_len, int from) {
     p->use(p->big_on ? p->big : p->own);
     if (p->stage_only) { p->stK = p->big.stK; p->stV = p->big.stV; p->stKs = p->big.stKs; p->stVs = p->big.stVs; }
     // the 5060M two-stage pipeline (cold prompts up to cuda_max_ctx_) takes sub-chunk-sized calls
-    if (pipe) return p->sub;
-    return p->cap;
+    if (pipe) return kvbits_active_ ? std::min(p->sub, KVBitsState::MAX_PF) : p->sub;
+    return kvbits_active_ ? std::min(p->cap, KVBitsState::MAX_PF) : p->cap;
 }
 
 void Model::bor_restore_async() {
@@ -2378,7 +2643,7 @@ void Model::alloc_prefill() {
     const size_t reserve = std::max<size_t>(64ull << 20, snap + (8ull << 20));
     // long-context KV staging buffer: budgeted before growing U past S
     size_t stage_b = 0, kv_b = 0, sc_b = 0;
-    const bool want_stage = kv_stream_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0);
+    const bool want_stage = kv_stream_ && !kvbits_active_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0);
     if (want_stage) {
         const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
         kv_b = align256(rows * qsa::HD * eb);
@@ -2396,6 +2661,7 @@ void Model::alloc_prefill() {
     // macro batch: the largest U = S * 2^k <= UMAX that fits with the KV staging buffer
     int umax = 8192;
     if (const char* e = getenv("SCORIA_PF_UB"); e && atoi(e) > 0) umax = atoi(e);
+    if (kvbits_active_) umax = std::min(umax, KVBitsState::MAX_PF);
     int U = S;
     for (int u = S * 2; u <= umax; u *= 2) {
         if (need(S, u) + stage_b > vfree) break;
@@ -2711,8 +2977,10 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     // (on p->cs, for the next QSA layer as soon as the previous one's attention is done, overlapping the GDN layers
     // in between), each sub-chunk's own rows written there by its prep_all (or staged after it).
     const int tot_end = pos0 + n;
-    const bool stage_call = kv_stream_ && p->stK && tot_end > kv_cache_g_ * qsa::GS &&
+    const bool stage_call = kv_stream_ && !kvbits_active_ && p->stK && tot_end > kv_cache_g_ * qsa::GS &&
                             (int64_t)n * std::min(tot_end, qsa::BUDGET_G * qsa::GS) > (int64_t)tot_end;
+    if (kvbits_active_)
+        HIPCHECK(hipMemsetAsync(kb_->z_raw, 0, (size_t)n * kvbits::C * 4, st_));
     auto next_qsa = [&](int l) { while (l < end_layer && L_[l]->gdn) ++l; return l; };
     auto stage_prefetch = [&](int lq) {   // rows [0, pos0) of QSA layer lq -> staging buffer, on p->cs
         if (!stage_call || pos0 == 0 || lq >= end_layer) return;
@@ -2736,7 +3004,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
         // of byte-wise into mapped host RAM (1.15 ms -> 0.1 ms per 1024 tokens), then one SDMA copy per sub-chunk
         // takes them to the host store
         qsa::Cache pqc{};
-        const bool spill = kv_stream_ && p->stK && !w->gdn;
+        const bool spill = kv_stream_ && !kvbits_active_ && p->stK && !w->gdn;
         auto spill_rows = [&](int r0, int r1) {
             kv_copy_rows(w->hK, w->hV, w->hKs, w->hVs, p->stK, p->stV, p->stKs, p->stVs, kv8_, r0, r1,
                          hipMemcpyDeviceToHost, st_);
@@ -2855,11 +3123,84 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                 float* qgate = p->xn + (size_t)m * qsa::NH * qsa::HD;
                 float* att = p->tmp2;
 
+                const bool use_kvb = kvbits_active_ && w->qsa_idx >= 0;
+                if (use_kvb) {
+                    const int ql = w->qsa_idx;
+                    const kvbits::CodecLayer kl = kb_->layer(ql);
+                    kvbits::kvbits_prep_all<false><<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(
+                        q, k, v, ix, w->qp, w->qc, kb_->cc, ql, pos_s, qf, qgate, p->iq, TS,
+                        kb_->chunk_K, kb_->chunk_V, pos0,
+                        use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
+                    qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(
+                        ix, w->qp, w->qc, pos_s, m, TS, use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
+                    qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, w->qc, pos_s, m, TS);
+                    mark("pf qsa prep");
+                    kvbits::kvbits_encode_layer_accum<<<dim3(kvbits::R_LAYER / 8, m), 256, 0, st_>>>(
+                        kb_->cc, ql, kb_->W_enc + (size_t)ql * kvbits::R_LAYER * kvbits::KV_DIM_LAYER,
+                        kb_->mu_K + (size_t)ql * kvbits::NKV * kvbits::HD,
+                        kb_->mu_V + (size_t)ql * kvbits::NKV * kvbits::HD,
+                        pos_s, kb_->z_raw, s0, kb_->chunk_K, kb_->chunk_V, pos0);
+                    const int max_ng = (sp0 + m) / qsa::GS;
+                    const int ss = max_ng + 1;
+                    const int sb = std::max(1, std::min(m, (int)(PrefillBuf::SCRATCH_FLOATS / std::max(1, ss))));
+                    for (int off = 0; off < m; off += sb) {
+                        const int m_sub = std::min(sb, m - off);
+                        if (max_ng > qsa::BUDGET_G) {
+                            const int sblk = (max_ng + 7) / 8;
+                            qsa::index_scores_multiq<4><<<dim3(sblk, (m_sub + 3) / 4), 256, 0, st_>>>(
+                                p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, pos_s + off, p->scratch, m_sub, ss);
+                        }
+                        qsa::launch_select_topk2(max_ng, m_sub, p->scratch, pos_s + off,
+                                                 p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss, st_);
+                    }
+                    mark("pf qsa select");
+                    for (int qb = 0; qb < m; qb += KVBitsState::MB) {
+                        const int mb = std::min(KVBitsState::MB, m - qb);
+                        const float* q_mb = qf + (size_t)qb * qsa::NH * qsa::HD;
+                        const float* g_mb = qgate + (size_t)qb * qsa::NH * qsa::HD;
+                        kvbits::kvbits_project_q<<<dim3(qsa::NH, kvbits::R_LAYER / 256, mb), 256, 0, st_>>>(
+                            q_mb, kl, kb_->q_z, kb_->q_bias);
+                        kvbits::kvbits_qsa_attn_partial<<<dim3(qsa::NH / 4, KVBitsState::S_PF, mb), 192, 0, st_>>>(
+                            q_mb, kb_->q_z, kb_->q_bias, kl, kb_->cc,
+                            p->selg + (size_t)qb * qsa::BUDGET_G, p->nsel + qb, pos_s + qb,
+                            kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v,
+                            kb_->chunk_K, kb_->chunk_V, pos0);
+                        kvbits::kvbits_combine_splits<<<dim3(qsa::NH, kvbits::R_LAYER / 256, mb), 256, 0, st_>>>(
+                            kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v, KVBitsState::S_PF,
+                            kb_->l_tot, kb_->l_comp, kb_->acc_z, kb_->acc_v);
+                        kvbits::kvbits_decode_v<<<dim3(qsa::NH, qsa::HD / 8, mb), 256, 0, st_>>>(
+                            kb_->acc_z, kb_->acc_v, kb_->l_tot, kb_->l_comp, g_mb, kl,
+                            att + (size_t)qb * qsa::NH * qsa::HD);
+                    }
+                    mark("pf qsa attn");
+                    gemm_pf(w->o, att, qsa::NH * qsa::HD, blk_s, hc::NE, m);
+                    mark("pf qsa out");
+                } else {
                 qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(q, k, v, ix, w->qp, pqc, pos_s, qf, qgate, p->iq, TS,
                                                                                           use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
                 qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(
                     ix, w->qp, w->qc, pos_s, m, TS, use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
                 qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, w->qc, pos_s, m, TS);
+                if (dump_q_enabled_ && w->qsa_idx >= 0 && w->qsa_idx < 10) {
+                    const int plen = prompt_len > 0 ? prompt_len : (pos0 + n);
+                    const int keep_from = std::max(0, plen - dump_q_cap_);
+                    const int r_lo = std::max(sp0, keep_from);
+                    const int r_hi = sp0 + m;
+                    if (r_hi > r_lo) {
+                        const int cnt = r_hi - r_lo;
+                        const size_t qd = (size_t)qsa::NH * qsa::HD;
+                        std::vector<float> qtmp((size_t)cnt * qd);
+                        HIPCHECK(hipMemcpyAsync(qtmp.data(), qf + (size_t)(r_lo - sp0) * qd, qtmp.size() * 4, hipMemcpyDeviceToHost, st_));
+                        HIPCHECK(hipStreamSynchronize(st_));
+                        dump_q_pos0_ = keep_from;
+                        for (int r = 0; r < cnt; ++r) {
+                            const int dr = (r_lo + r) - keep_from;
+                            __half* dst = dump_q_buf_.data() + ((size_t)dr * 10 + w->qsa_idx) * qd;
+                            for (size_t i = 0; i < qd; ++i) dst[i] = __float2half(qtmp[(size_t)r * qd + i]);
+                        }
+                        dump_q_n_ = std::max(dump_q_n_, r_hi - keep_from);
+                    }
+                }
                 mark("pf qsa prep");
                 if (spill) {   // the host store: for decode, and for this sub-chunk's cache fetch / unstaged attention
                     spill_rows(sp0, sp0 + m);
@@ -2920,6 +3261,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
 
                 gemm_pf(w->o, att, qsa::NH * qsa::HD, blk_s, hc::NE, m);
                 mark("pf qsa out");
+                } // end !use_kvb
             }
             pend_s = true;
 
@@ -2943,7 +3285,9 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             mark("pf shexp");
         }
         pending = true;
-        if (!w->gdn) stage_prefetch(next_qsa(l + 1));
+        if (kvbits_active_ && !w->gdn && w->qsa_idx >= 0)
+            kvbits::kvbits_commit_exact<<<n, 256, 0, st_>>>(kb_->cc, w->qsa_idx, kb_->chunk_K, kb_->chunk_V, pos0, n);
+        if (!w->gdn && !kvbits_active_) stage_prefetch(next_qsa(l + 1));
 
         // Routed experts: one grouped WMMA GEMM over all n tokens (128-token tiles from ~64 tokens per expert)
         const bool t128 = n >= moe_t128_;
@@ -2978,6 +3322,8 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     }
 
     // Apply final pending residual combine for all n tokens (so pf_.res holds final h for MTP)
+    if (kvbits_active_)
+        kvbits::kvbits_quant_pack_pos<<<n, 256, 0, st_>>>(kb_->z_raw, kb_->cc.codes, kb_->cc.alpha, p->pos);
     if (pending) {
         pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
         pending = false;
@@ -3037,7 +3383,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                 h_V.resize((size_t)total_pos * qsa::NKV * qsa::HD);
                 h_Ik.resize((size_t)(total_pos / qsa::GS + 1) * qsa::ID);
                 cuda_->export_qsa_cache(l, total_pos, h_K.data(), h_V.data(), h_Ik.data(), h_tail.data());
-                if (kv_stream_) {
+    if (kv_stream_) {
                     if (!kv8_) {
                         std::memcpy(w->qc.H_K, h_K.data(), h_K.size() * 2);
                         std::memcpy(w->qc.H_V, h_V.data(), h_V.size() * 2);
