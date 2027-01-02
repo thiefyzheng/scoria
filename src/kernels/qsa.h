@@ -326,11 +326,51 @@ __global__ void __launch_bounds__(256) prep_all(const float* __restrict__ qp, co
     }
 }
 
+// KV-only form of prep_all for MTP KV-cache prefill: grid (2 * NKV, M) = (4, M), block 256.
+//   blocks 0..1: k heads (norm + rope -> K cache)
+//   blocks 2..3: v heads (-> V cache)
+// When spill_pos0 >= 0 (compact spill mode), the primary store targets local row (pos - spill_pos0) * NKV + h
+// inside the redirected VRAM spill buffer while RoPE and write_alloc still use the true absolute pos.
+__global__ void __launch_bounds__(256) prep_kv_only(const float* __restrict__ kp, const float* __restrict__ vp,
+                                                    Params P, Cache C, const int* __restrict__ pos_p, int xs,
+                                                    int spill_pos0 = -1,
+                                                    const int* __restrict__ pos3_p = nullptr,
+                                                    const int* __restrict__ rope_delta_p = nullptr) {
+    __shared__ float buf[HD], red[8];
+    const int b = blockIdx.x, t = threadIdx.x, y = blockIdx.y;
+    const int delta = rope_delta_p ? *rope_delta_p : 0;
+    const int pos_first = pos_p[0];
+    const int pos_last  = pos_p[gridDim.y - 1];
+    const int pos = pos_p[y];
+    const size_t dst_pos = (spill_pos0 >= 0) ? (size_t)(pos - spill_pos0) : (size_t)pos;
+    const int g = pos >> 2;
+    const bool streaming = (C.H_K != nullptr || C.H_K8 != nullptr);
+    const bool write_alloc = streaming && ((int)gridDim.y >= GS) && (pos_last - pos_first == (int)gridDim.y - 1) &&
+                             (g * GS >= pos_first) && (g * GS + GS - 1 <= pos_last) &&
+                             (((pos_last >> 2) - (pos_first >> 2)) <= C.cache_mask);
+    const int slot = g & C.cache_mask;
+    if (b < NKV) {
+        const int pt = pos3_p ? pos3_p[y * 3 + 0] : (pos + delta);
+        const int ph = pos3_p ? pos3_p[y * 3 + 1] : (pos + delta);
+        const int pw = pos3_p ? pos3_p[y * 3 + 2] : (pos + delta);
+        const int h = b;
+        const float yv = norm_rope3(kp[(size_t)y * xs + h * HD + t], P.k_norm, pt, ph, pw, P.inv_freq, buf, red);
+        const size_t crow = (size_t)(slot * GS + (pos & (GS - 1))) * NKV + h;
+        store_kv(C, true, dst_pos * NKV + h, yv, red, write_alloc, crow);
+    } else {
+        const int h = b - NKV;
+        const size_t crow = (size_t)(slot * GS + (pos & (GS - 1))) * NKV + h;
+        store_kv(C, false, dst_pos * NKV + h, vp[(size_t)y * xs + h * HD + t], red, write_alloc, crow);
+        if (write_alloc && h == NKV - 1 && (pos & (GS - 1)) == GS - 1 && t == 0) C.tag[slot] = g;
+    }
+}
+
 // Parallel form of prep_all's indexer-key block (launch prep_all with grid.x = NH + 2 * NKV + IH to skip it) for M
 // contiguous positions pos_p[0] .. pos_p[0] + M - 1: one block per group touched, bit-identical to the serial loop.
 // A complete group takes its earlier members from C.tail (written by the previous call) and the rest from ip; the
 // trailing partial group's members are written to C.tail afterwards by prep_ik_tail (the first group may read the
 // slots it overwrites). grid ((pos_last >> 2) - (pos_first >> 2) + 1), block 256.
+template <int IK_OFF = IH * ID>
 __global__ void __launch_bounds__(256) prep_ik(const float* __restrict__ ip, Params P, Cache C,
                                                const int* __restrict__ pos_p, int M, int xs,
                                                const int* __restrict__ pos3_p = nullptr,
@@ -347,9 +387,9 @@ __global__ void __launch_bounds__(256) prep_ik(const float* __restrict__ ip, Par
 #pragma unroll
         for (int i = 0; i < GS - 1; ++i) {
             const int p = g0 + i;
-            m += (p < pos_first) ? C.tail[i * ID + t] : ip[(size_t)(p - pos_first) * xs + IH * ID + t];
+            m += (p < pos_first) ? C.tail[i * ID + t] : ip[(size_t)(p - pos_first) * xs + IK_OFF + t];
         }
-        raw = ip[(size_t)(g0 + GS - 1 - pos_first) * xs + IH * ID + t];
+        raw = ip[(size_t)(g0 + GS - 1 - pos_first) * xs + IK_OFF + t];
         m = (m + raw) * (1.f / GS);
     }
     const int j0 = g0 - pos_first;
@@ -360,12 +400,13 @@ __global__ void __launch_bounds__(256) prep_ik(const float* __restrict__ ip, Par
     if (t < ID) C.Ik[(size_t)g * ID + t] = __float2half(yv);
 }
 // grid 1, block ID: the trailing partial group's raw indexer keys -> C.tail
+template <int IK_OFF = IH * ID>
 __global__ void __launch_bounds__(ID) prep_ik_tail(const float* __restrict__ ip, Cache C, const int* __restrict__ pos_p,
                                                    int M, int xs) {
     const int pos_first = pos_p[0], pos_last = pos_first + M - 1;
     if ((pos_last & (GS - 1)) == GS - 1) return;
     for (int p = max(pos_first, pos_last & ~(GS - 1)); p <= pos_last; ++p)
-        C.tail[(p & (GS - 1)) * ID + threadIdx.x] = ip[(size_t)(p - pos_first) * xs + IH * ID + threadIdx.x];
+        C.tail[(p & (GS - 1)) * ID + threadIdx.x] = ip[(size_t)(p - pos_first) * xs + IK_OFF + threadIdx.x];
 }
 
 // score[g] = sum_h relu(iq_h . Ik[g]) / sqrt(128), g < ng. One wave per group, 8 waves per block.
@@ -387,6 +428,81 @@ __global__ void __launch_bounds__(256) index_scores(const float* __restrict__ iq
         s += fmaxf(d, 0.f);
     }
     if (lane == 0) score[g] = s * rsqrtf((float)ID);
+}
+
+// Multi-query prefill version: loads Ik[g] once and scores up to Q_BLK queries (cuts Ik reads Q_BLK x).
+// Grid: ((max_ng + 7) / 8, (M + Q_BLK - 1) / Q_BLK), Block: 256. Bit-exact with index_scores.
+template <int Q_BLK = 4>
+__global__ void __launch_bounds__(256) index_scores_multiq(const float* __restrict__ iq, const __half* __restrict__ Ik,
+                                                           const int* __restrict__ pos_p, float* __restrict__ score,
+                                                           int M, int ss) {
+    const int y0 = blockIdx.y * Q_BLK;
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int ngs[Q_BLK];
+    int bmax = 0;
+#pragma unroll
+    for (int qi = 0; qi < Q_BLK; ++qi) {
+        const int ng = (y0 + qi < M) ? ((pos_p[y0 + qi] + 1) / GS) : 0;
+        ngs[qi] = ng;
+        if (ng > bmax) bmax = ng;
+    }
+    if (g >= bmax) return;
+    const int lane = threadIdx.x & 31;
+    const __half2* kp = reinterpret_cast<const __half2*>(Ik + (size_t)g * ID) + lane * 2;
+    const float2 k0 = __half22float2(kp[0]), k1 = __half22float2(kp[1]);
+    const float inv_r = rsqrtf((float)ID);
+#pragma unroll
+    for (int qi = 0; qi < Q_BLK; ++qi) {
+        if (g >= ngs[qi]) continue;
+        const float* iqy = iq + (size_t)(y0 + qi) * IH * ID;
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            const float* q = iqy + h * ID + lane * 4;
+            float d = q[0] * k0.x + q[1] * k0.y + q[2] * k1.x + q[3] * k1.y;
+            for (int o = 16; o; o >>= 1) d += __shfl_xor(d, o, 32);
+            s += fmaxf(d, 0.f);
+        }
+        if (lane == 0) score[(size_t)(y0 + qi) * ss + g] = s * inv_r;
+    }
+}
+
+// Graph-safe persistent decode/verify version: 1D grid (min(score_blocks, 512)), block 256.
+// Eliminates empty tail blocks at short/mid context and loads Ik[g] once across all M verify queries.
+template <int M>
+__global__ void __launch_bounds__(256) index_scores_persist_m(const float* __restrict__ iq, const __half* __restrict__ Ik,
+                                                              const int* __restrict__ pos_p, float* __restrict__ score,
+                                                              int ss) {
+    int ngs[M];
+    int max_ng = 0;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int ng = (pos_p[m] + 1) / GS;
+        ngs[m] = ng;
+        if (ng > max_ng) max_ng = ng;
+    }
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int stride = gridDim.x * 8;
+    const float inv_r = rsqrtf((float)ID);
+    for (int g = blockIdx.x * 8 + wave; g < max_ng; g += stride) {
+        const __half2* kp = reinterpret_cast<const __half2*>(Ik + (size_t)g * ID) + lane * 2;
+        const float2 k0 = __half22float2(kp[0]), k1 = __half22float2(kp[1]);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            if (g >= ngs[m]) continue;
+            const float* iqm = iq + (size_t)m * IH * ID;
+            float s = 0.f;
+#pragma unroll
+            for (int h = 0; h < IH; ++h) {
+                const float* q = iqm + h * ID + lane * 4;
+                float d = q[0] * k0.x + q[1] * k0.y + q[2] * k1.x + q[3] * k1.y;
+                for (int o = 16; o; o >>= 1) d += __shfl_xor(d, o, 32);
+                s += fmaxf(d, 0.f);
+            }
+            if (lane == 0) score[(size_t)m * ss + g] = s * inv_r;
+        }
+    }
 }
 
 // Order-preserving map of float to uint32 (larger float -> larger key).
@@ -595,7 +711,17 @@ __global__ void __launch_bounds__(1024) select_topk2(const float* __restrict__ s
     if (t == 0) *nsel = BUDGET_G;
 }
 
-// Populate GPU hot-group cache slots for the top-512 selected groups of M tokens from mapped pinned host RAM.
+inline void launch_select_topk2(int max_ng, int M, const float* score, const int* pos_p,
+                                int* sel_groups, int* nsel, int ss, hipStream_t st = 0) {
+    if (max_ng <= 8192)
+        select_topk2<8><<<dim3(1, M), 1024, 0, st>>>(score, pos_p, sel_groups, nsel, ss);
+    else if (max_ng <= 16384)
+        select_topk2<16><<<dim3(1, M), 1024, 0, st>>>(score, pos_p, sel_groups, nsel, ss);
+    else if (max_ng <= 32768)
+        select_topk2<32><<<dim3(1, M), 1024, 0, st>>>(score, pos_p, sel_groups, nsel, ss);
+    else
+        select_topk2<64><<<dim3(1, M), 1024, 0, st>>>(score, pos_p, sel_groups, nsel, ss);
+}
 // Grid: (BUDGET_G, M), Block: 256. 98%+ of blocks hit C.tag[slot] == g and exit in 1 instruction.
 // Uses atomicExch(-2) to guarantee race-free fills even if two selected groups collide on the same slot.
 __global__ void __launch_bounds__(256) cache_fetch(Cache C, const int* __restrict__ sel_groups,

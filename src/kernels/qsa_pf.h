@@ -11,7 +11,7 @@
 
 namespace scoria::pf {
 
-template <bool I8 = false>
+template <bool I8 = false, bool DirectStaged = false>
 __global__ void __launch_bounds__(128) qsa_attn_pf(
     const float* __restrict__ qf,
     qsa::Cache C,
@@ -32,6 +32,7 @@ __global__ void __launch_bounds__(128) qsa_attn_pf(
     const int wave = tid >> 5;    // 0..3
     const int lane = tid & 31;    // 0..31
     const int lr = lane & 15;
+    const int lr_q = lr & 7;      // rows 0..7 in compact sQ/sP (WMMA output rows 0..7 depend only on A rows 0..7)
     const int lc = lane & 15;
     const int lh = lane >> 4;     // 0 or 1
 
@@ -46,15 +47,15 @@ __global__ void __launch_bounds__(128) qsa_attn_pf(
     const int n_tail = pos + 1 - ng * GS;
     const int total = n_sel_tok + n_tail;
 
-    __shared__ alignas(16) _Float16 sQ[16][HD + 8];   // 8.45 KB: rows 0..7 = Q * Q_SCALE, rows 8..15 = 0
+    __shared__ alignas(16) _Float16 sQ[8][HD + 8];    // 4.22 KB: rows 0..7 = Q * Q_SCALE
     __shared__ alignas(16) union {
         _Float16 sKV[64][64 + 8];                     // 9.22 KB: K[tok][d] or V^T[d][tok]
         float sS[QH][BT];                             // 2.05 KB: QK^T scores (disjoint lifetime from sKV!)
     } u;
-    __shared__ alignas(16) _Float16 sP[16][BT + 8];   // 2.30 KB: rows 0..7 = softmax P, rows 8..15 = 0
-    __shared__ float sMax[QH], sScale[QH], sL[QH];    // 96 B -> TOTAL = 20.06 KB (< 21.33 KB -> 3 WGs/CU!)
+    __shared__ alignas(16) _Float16 sP[8][BT + 8];    // 1.15 KB: rows 0..7 = softmax P
+    __shared__ float sMax[QH], sScale[QH], sL[QH];    // 96 B -> TOTAL = 14.69 KB (< 16 KB -> 4 WGs/CU!)
 
-    // Load Q[8, 256] into sQ[0..7] and zero sQ[8..15], sP[8..15] (128 threads -> 2 passes of 4 rows x 32 cols)
+    // Load Q[8, 256] into sQ[0..7] (128 threads -> 2 passes of 4 rows x 32 cols)
     {
         const int qr0 = tid >> 5;          // 0..3
         const int qc  = (tid & 31) << 3;   // 0, 8, ..., 248
@@ -66,11 +67,7 @@ __global__ void __launch_bounds__(128) qsa_attn_pf(
             st_f16x8(&sQ[qr][qc], f16x8{
                 (_Float16)(v0.x * Q_SCALE), (_Float16)(v0.y * Q_SCALE), (_Float16)(v0.z * Q_SCALE), (_Float16)(v0.w * Q_SCALE),
                 (_Float16)(v1.x * Q_SCALE), (_Float16)(v1.y * Q_SCALE), (_Float16)(v1.z * Q_SCALE), (_Float16)(v1.w * Q_SCALE)});
-            st_f16x8(&sQ[qr + 8][qc], f16x8{});
         }
-    }
-    if (tid < 64) {
-        st_f16x8(&sP[8 + (tid >> 3)][(tid & 7) << 3], f16x8{});
     }
     if (tid < QH) {
         sMax[tid] = -INFINITY;
@@ -109,20 +106,22 @@ __global__ void __launch_bounds__(128) qsa_attn_pf(
         const int8_t* kp8 = C.K8; const int8_t* vp8 = C.V8;
         const __half* ksp = C.Ks; const __half* vsp = C.Vs;
         const __half* kp16 = C.K; const __half* vp16 = C.V;
-        if (tok_ok) {
-            if constexpr (I8) {
-                if (C.H_K8) {
-                    const int g = tok >> 2;
-                    const int slot = g & C.cache_mask;
-                    if (is_sel && C.tag[slot] == g) kv_row = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
-                    else { kp8 = C.H_K8; vp8 = C.H_V8; ksp = C.H_Ks; vsp = C.H_Vs; }
-                }
-            } else {
-                if (C.H_K) {
-                    const int g = tok >> 2;
-                    const int slot = g & C.cache_mask;
-                    if (is_sel && C.tag[slot] == g) kv_row = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
-                    else { kp16 = C.H_K; vp16 = C.H_V; }
+        if constexpr (!DirectStaged) {
+            if (tok_ok) {
+                if constexpr (I8) {
+                    if (C.H_K8) {
+                        const int g = tok >> 2;
+                        const int slot = g & C.cache_mask;
+                        if (is_sel && C.tag[slot] == g) kv_row = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
+                        else { kp8 = C.H_K8; vp8 = C.H_V8; ksp = C.H_Ks; vsp = C.H_Vs; }
+                    }
+                } else {
+                    if (C.H_K) {
+                        const int g = tok >> 2;
+                        const int slot = g & C.cache_mask;
+                        if (is_sel && C.tag[slot] == g) kv_row = (size_t)(slot * GS + (tok & 3)) * NKV + kvh;
+                        else { kp16 = C.H_K; vp16 = C.H_V; }
+                    }
                 }
             }
         }
@@ -158,7 +157,7 @@ __global__ void __launch_bounds__(128) qsa_attn_pf(
 
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 16) {
-                const f16x16 a = ld_f16x16(&sQ[lr][d0 + ks]);
+                const f16x16 a = ld_f16x16(&sQ[lr_q][d0 + ks]);
                 const f16x16 b = ld_f16x16(&u.sKV[wn + lr][ks]);
                 s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, s_acc);
             }
@@ -240,7 +239,7 @@ __global__ void __launch_bounds__(128) qsa_attn_pf(
 
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 16) {
-                const f16x16 a = ld_f16x16(&sP[lr][ks]);
+                const f16x16 a = ld_f16x16(&sP[lr_q][ks]);
                 const f16x16 b = ld_f16x16(&u.sKV[wn + lr][ks]);
                 o[d_idx] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, o[d_idx]);
             }

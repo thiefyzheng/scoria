@@ -117,14 +117,12 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
     __syncthreads();
     if (tid < GDN_C) G_out[h_idx * GDN_C + tid] = sG[tid];
 
-    // Load K[len, 128] into u.sK and write fp16 K_sc_out = exp(G[len-1] - G[t]) * K[t]
+    // Load K[len, 128] into u.sK (pretransposed K_sc_T[128, 64] is written below once u.sKT is free)
     const float G_last = sG[len - 1];
-    __half* Ksc = K_sc_out + h_idx * GDN_C * gdn::D;
     for (int idx = tid; idx < GDN_C * gdn::D; idx += 128) {
         const int r = idx >> 7, d = idx & 127;
         const float kv = (r < len) ? K[(size_t)(m0 + r) * gdn::KD + kh * gdn::D + d] : 0.f;
         u.sK[r][d] = (_Float16)kv;
-        Ksc[idx] = __float2half((r < len) ? (kv * __expf(G_last - sG[r])) : 0.f);
     }
     __syncthreads();
 
@@ -273,6 +271,20 @@ __global__ void __launch_bounds__(128) gdn_chunk_prep_pf(
             Up[r0 * gdn::D + c0] = __float2half(c00[i]); Up[r0 * gdn::D + c1] = __float2half(c01[i]);
             Up[r1 * gdn::D + c0] = __float2half(c10[i]); Up[r1 * gdn::D + c1] = __float2half(c11[i]);
         }
+    }
+    __syncthreads();
+
+    // Pretranspose K_sc[64, 128] -> K_sc_T[128, 64] once via u.sKT with coalesced 128-bit global stores
+    __half* KscT = K_sc_out + h_idx * gdn::D * GDN_C;
+    for (int idx = tid; idx < GDN_C * gdn::D; idx += 128) {
+        const int r = idx >> 7, d = idx & 127;
+        const float kv = (r < len) ? K[(size_t)(m0 + r) * gdn::KD + kh * gdn::D + d] : 0.f;
+        u.sKT[d][r] = (_Float16)((r < len) ? (kv * __expf(G_last - sG[r])) : 0.f);
+    }
+    __syncthreads();
+    for (int i = tid; i < gdn::D * (GDN_C / 8); i += 128) {
+        const int d = i >> 3, r = (i & 7) << 3;
+        st_f16x8(reinterpret_cast<_Float16*>(KscT + d * GDN_C + r), *reinterpret_cast<const f16x8*>(&u.sKT[d][r]));
     }
     __syncthreads();
 
@@ -473,10 +485,10 @@ __global__ void __launch_bounds__(128) gdn_chunk_state_pf(
 #pragma unroll
             for (int i = 0; i < 8; ++i) s_reg[t][i] *= decay;
 
-        const __half* Ksc = K_sc_in + h_idx * GDN_C * gdn::D;
-        for (int idx = tid; idx < GDN_C * gdn::D; idx += 128) {
-            const int r = idx >> 7, d = idx & 127;
-            us.sKT[d][r] = *reinterpret_cast<const _Float16*>(&Ksc[idx]);
+        const __half* KscT = K_sc_in + h_idx * gdn::D * GDN_C;
+        for (int i = tid; i < gdn::D * (GDN_C / 8); i += 128) {
+            const int d = i >> 3, r = (i & 7) << 3;
+            st_f16x8(&us.sKT[d][r], *reinterpret_cast<const f16x8*>(KscT + d * GDN_C + r));
         }
         __syncthreads();
 

@@ -98,10 +98,10 @@ static void test_correctness() {
         Cache C{};
         if (is_i8) {
             C.K8 = dcopy(hK8); C.V8 = dcopy(hV8); C.Ks = dcopy(hKs); C.Vs = dcopy(hVs);
-            pf::qsa_attn_pf<true><<<dim3(NKV, M), 128>>>(dQ, C, dSel, dNsel, dPos, dGate, dOut, NH * HD);
+            pf::qsa_attn_pf<true, false><<<dim3(NKV, M), 128>>>(dQ, C, dSel, dNsel, dPos, dGate, dOut, NH * HD);
         } else {
             C.K = dcopy(hK); C.V = dcopy(hV);
-            pf::qsa_attn_pf<false><<<dim3(NKV, M), 128>>>(dQ, C, dSel, dNsel, dPos, dGate, dOut, NH * HD);
+            pf::qsa_attn_pf<false, false><<<dim3(NKV, M), 128>>>(dQ, C, dSel, dNsel, dPos, dGate, dOut, NH * HD);
         }
         HC(hipDeviceSynchronize());
 
@@ -115,6 +115,18 @@ static void test_correctness() {
         double rel = std::sqrt(num / std::max(den, 1e-30));
         printf("qsa_attn_pf (%s, M=%d): rel_err=%.2e %s\n", is_i8 ? "INT8" : "FP16", M, rel, rel < 2e-3 ? "PASS" : "FAIL");
         if (rel >= 2e-3) exit(1);
+
+        // Verify DirectStaged=true is bit-exact with DirectStaged=false
+        HC(hipMemset(dOut, 0, hOut.size() * 4));
+        if (is_i8) pf::qsa_attn_pf<true, true><<<dim3(NKV, M), 128>>>(dQ, C, dSel, dNsel, dPos, dGate, dOut, NH * HD);
+        else       pf::qsa_attn_pf<false, true><<<dim3(NKV, M), 128>>>(dQ, C, dSel, dNsel, dPos, dGate, dOut, NH * HD);
+        HC(hipDeviceSynchronize());
+        std::vector<float> hOutD((size_t)M * NH * HD);
+        HC(hipMemcpy(hOutD.data(), dOut, hOutD.size() * 4, hipMemcpyDeviceToHost));
+        float max_d = 0.f;
+        for (size_t i = 0; i < hOut.size(); ++i) max_d = std::max(max_d, fabsf(hOut[i] - hOutD[i]));
+        printf("qsa_attn_pf DirectStaged (%s): max_diff=%.3e %s\n", is_i8 ? "INT8" : "FP16", max_d, max_d == 0.f ? "PASS (bit-exact)" : "FAIL");
+        if (max_d != 0.f) exit(1);
 
         if (is_i8) { HC(hipFree(C.K8)); HC(hipFree(C.V8)); HC(hipFree(C.Ks)); HC(hipFree(C.Vs)); }
         else { HC(hipFree(C.K)); HC(hipFree(C.V)); }
@@ -175,8 +187,130 @@ static void bench_qsa(bool is_i8) {
     HC(hipFree(dPos)); HC(hipFree(dNsel)); HC(hipFree(dSel));
 }
 
+static void test_index_scores_and_prep_kv() {
+    using namespace qsa;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> uf(-1.f, 1.f);
+
+    // 1. Test index_scores_multiq<4> and index_scores_persist_m<1/4> bit-exact vs index_scores
+    constexpr int MAX_NG = 4096, M = 10, SS = MAX_NG + 1;
+    std::vector<float> hIq((size_t)M * IH * ID);
+    std::vector<__half> hIk((size_t)MAX_NG * ID);
+    std::vector<int> hPos(M);
+    for (auto& x : hIq) x = uf(rng);
+    for (auto& x : hIk) x = __float2half(uf(rng));
+    for (int m = 0; m < M; ++m) hPos[m] = (3000 + m * 123) * GS + (m & 3);
+    // keep within MAX_NG
+    for (int m = 0; m < M; ++m) hPos[m] = std::min(hPos[m], MAX_NG * GS - 1);
+
+    float *dIq = dcopy(hIq);
+    __half *dIk = dcopy(hIk);
+    int *dPos = dcopy(hPos);
+    float *dRef = dalloc<float>((size_t)M * SS), *dMq = dalloc<float>((size_t)M * SS), *dPm = dalloc<float>((size_t)M * SS);
+    HC(hipMemset(dRef, 0, (size_t)M * SS * 4));
+    HC(hipMemset(dMq, 0, (size_t)M * SS * 4));
+    HC(hipMemset(dPm, 0, (size_t)M * SS * 4));
+
+    const int sblk = (MAX_NG + 7) / 8;
+    index_scores<<<dim3(sblk, M), 256>>>(dIq, dIk, dPos, dRef, SS);
+    index_scores_multiq<4><<<dim3(sblk, (M + 3) / 4), 256>>>(dIq, dIk, dPos, dMq, M, SS);
+    index_scores_persist_m<4><<<std::min(sblk, 512), 256>>>(dIq, dIk, dPos, dPm, SS);
+    index_scores_persist_m<1><<<std::min(sblk, 512), 256>>>(dIq + 4 * IH * ID, dIk, dPos + 4, dPm + 4 * SS, 0);
+    HC(hipDeviceSynchronize());
+
+    std::vector<float> ref((size_t)M * SS), mq((size_t)M * SS), pm((size_t)M * SS);
+    HC(hipMemcpy(ref.data(), dRef, ref.size() * 4, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(mq.data(), dMq, mq.size() * 4, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(pm.data(), dPm, pm.size() * 4, hipMemcpyDeviceToHost));
+    float max_mq = 0.f, max_p4 = 0.f, max_p1 = 0.f;
+    for (int m = 0; m < M; ++m) {
+        const int ng = (hPos[m] + 1) / GS;
+        for (int g = 0; g < ng; ++g) {
+            max_mq = std::max(max_mq, fabsf(ref[(size_t)m * SS + g] - mq[(size_t)m * SS + g]));
+            if (m < 4) max_p4 = std::max(max_p4, fabsf(ref[(size_t)m * SS + g] - pm[(size_t)m * SS + g]));
+            if (m == 4) max_p1 = std::max(max_p1, fabsf(ref[(size_t)m * SS + g] - pm[(size_t)m * SS + g]));
+        }
+    }
+    printf("index_scores_multiq<4>:    max_diff=%.3e %s\n", max_mq, max_mq == 0.f ? "PASS (bit-exact)" : "FAIL");
+    printf("index_scores_persist_m<4>: max_diff=%.3e %s\n", max_p4, max_p4 == 0.f ? "PASS (bit-exact)" : "FAIL");
+    printf("index_scores_persist_m<1>: max_diff=%.3e %s\n", max_p1, max_p1 == 0.f ? "PASS (bit-exact)" : "FAIL");
+    if (max_mq != 0.f || max_p4 != 0.f || max_p1 != 0.f) exit(1);
+    HC(hipFree(dIq)); HC(hipFree(dIk)); HC(hipFree(dPos)); HC(hipFree(dRef)); HC(hipFree(dMq)); HC(hipFree(dPm));
+
+    // 2. Test prep_kv_only (with compact spill) + prep_ik<0> + prep_ik_tail<0> bit-exact vs prep_all + prep_ik + prep_ik_tail
+    constexpr int T = 64, P0 = 17, N = 35, TS = 9856, KVS = 1152;
+    std::vector<float> h_kn(HD), h_qn(HD), h_iqn(ID), h_ikn(ID), h_inv(32);
+    for (auto& x : h_kn) x = 1.f + 0.1f * uf(rng);
+    for (auto& x : h_qn) x = 1.f + 0.1f * uf(rng);
+    for (auto& x : h_iqn) x = 1.f + 0.1f * uf(rng);
+    for (auto& x : h_ikn) x = 1.f + 0.1f * uf(rng);
+    for (int i = 0; i < 32; ++i) h_inv[i] = powf(1e7f, -(float)(2 * i) / 64.f);
+    Params P{dcopy(h_qn), dcopy(h_kn), dcopy(h_iqn), dcopy(h_ikn), dcopy(h_inv)};
+
+    std::vector<float> h_in((size_t)N * TS), h_kv((size_t)N * KVS);
+    for (auto& x : h_in) x = uf(rng);
+    for (int m = 0; m < N; ++m) {
+        std::copy(h_in.begin() + (size_t)m * TS + 8192, h_in.begin() + (size_t)m * TS + 8192 + 1024, h_kv.begin() + (size_t)m * KVS);
+        std::copy(h_in.begin() + (size_t)m * TS + 9728, h_in.begin() + (size_t)m * TS + 9856, h_kv.begin() + (size_t)m * KVS + 1024);
+    }
+    std::vector<int> hp(N);
+    for (int m = 0; m < N; ++m) hp[m] = P0 + m;
+    float *d_in = dcopy(h_in), *d_kv = dcopy(h_kv);
+    int *dp = dcopy(hp);
+    float *d_qf = dalloc<float>((size_t)N * NH * HD), *d_gt = dalloc<float>((size_t)N * NH * HD), *d_iq2 = dalloc<float>((size_t)N * IH * ID);
+
+    auto mk_c = [&](bool with_spill) {
+        Cache c{};
+        c.K8 = dalloc<int8_t>((size_t)T * NKV * HD); c.V8 = dalloc<int8_t>((size_t)T * NKV * HD);
+        c.Ks = dalloc<__half>((size_t)T * NKV * KVNG); c.Vs = dalloc<__half>((size_t)T * NKV * KVNG);
+        c.Ik = dalloc<__half>((size_t)(T / GS) * ID); c.tail = dalloc<float>(GS * ID);
+        HC(hipMemset(c.K8, 0, (size_t)T * NKV * HD)); HC(hipMemset(c.V8, 0, (size_t)T * NKV * HD));
+        HC(hipMemset(c.Ks, 0, (size_t)T * NKV * KVNG * 2)); HC(hipMemset(c.Vs, 0, (size_t)T * NKV * KVNG * 2));
+        HC(hipMemset(c.Ik, 0, (size_t)(T / GS) * ID * 2)); HC(hipMemset(c.tail, 0, GS * ID * 4));
+        if (with_spill) {
+            c.H_K8 = dalloc<int8_t>((size_t)N * NKV * HD); c.H_V8 = dalloc<int8_t>((size_t)N * NKV * HD);
+            c.H_Ks = dalloc<__half>((size_t)N * NKV * KVNG); c.H_Vs = dalloc<__half>((size_t)N * NKV * KVNG);
+            c.tag = dalloc<int>(64); c.cache_mask = 63;
+            HC(hipMemset(c.tag, -1, 64 * 4));
+        }
+        return c;
+    };
+    Cache c_ref = mk_c(false), c_new = mk_c(true);
+    // seed identical initial tail for P0 = 17 (slot 0)
+    std::vector<float> h_tail(GS * ID);
+    for (auto& x : h_tail) x = uf(rng);
+    HC(hipMemcpy(c_ref.tail, h_tail.data(), h_tail.size() * 4, hipMemcpyHostToDevice));
+    HC(hipMemcpy(c_new.tail, h_tail.data(), h_tail.size() * 4, hipMemcpyHostToDevice));
+
+    prep_all<<<dim3(NH + 2 * NKV + IH, N), 256>>>(d_in, d_in + 8192, d_in + 8704, d_in + 9216, P, c_ref, dp, d_qf, d_gt, d_iq2, TS);
+    prep_ik<<<((P0 + N - 1) >> 2) - (P0 >> 2) + 1, 256>>>(d_in + 9216, P, c_ref, dp, N, TS);
+    prep_ik_tail<<<1, ID>>>(d_in + 9216, c_ref, dp, N, TS);
+
+    prep_kv_only<<<dim3(2 * NKV, N), 256>>>(d_kv, d_kv + 512, P, c_new, dp, KVS, P0);
+    prep_ik<0><<<((P0 + N - 1) >> 2) - (P0 >> 2) + 1, 256>>>(d_kv + 1024, P, c_new, dp, N, KVS);
+    prep_ik_tail<0><<<1, ID>>>(d_kv + 1024, c_new, dp, N, KVS);
+    HC(hipDeviceSynchronize());
+
+    std::vector<int8_t> rk((size_t)N * NKV * HD), nk((size_t)N * NKV * HD), rv((size_t)N * NKV * HD), nv((size_t)N * NKV * HD);
+    std::vector<__half> rik((size_t)(T / GS) * ID), nik((size_t)(T / GS) * ID);
+    std::vector<float> rtl(GS * ID), ntl(GS * ID);
+    HC(hipMemcpy(rk.data(), c_ref.K8 + (size_t)P0 * NKV * HD, rk.size(), hipMemcpyDeviceToHost));
+    HC(hipMemcpy(nk.data(), c_new.H_K8, nk.size(), hipMemcpyDeviceToHost));
+    HC(hipMemcpy(rv.data(), c_ref.V8 + (size_t)P0 * NKV * HD, rv.size(), hipMemcpyDeviceToHost));
+    HC(hipMemcpy(nv.data(), c_new.H_V8, nv.size(), hipMemcpyDeviceToHost));
+    HC(hipMemcpy(rik.data(), c_ref.Ik, rik.size() * 2, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(nik.data(), c_new.Ik, nik.size() * 2, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(rtl.data(), c_ref.tail, rtl.size() * 4, hipMemcpyDeviceToHost));
+    HC(hipMemcpy(ntl.data(), c_new.tail, ntl.size() * 4, hipMemcpyDeviceToHost));
+    bool ok = (rk == nk) && (rv == nv) && (rtl == ntl);
+    for (size_t i = 0; i < rik.size(); ++i) if (__half2float(rik[i]) != __half2float(nik[i])) ok = false;
+    printf("prep_kv_only(spill) + prep_ik<0>: %s\n", ok ? "PASS (bit-exact)" : "FAIL");
+    if (!ok) exit(1);
+}
+
 int main() {
     test_correctness();
+    test_index_scores_and_prep_kv();
     bench_qsa(false);
     bench_qsa(true);
     return 0;

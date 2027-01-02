@@ -296,7 +296,11 @@ private:
     bool bor_full_ = false;        // the whole borrowed set was used (else only rows of its KV staging buffer)
     int bor_lo_ = 0, bor_hi_ = 0;  // staging rows [lo, hi) written since the last bor_restore()
     void bor_mark_stage(int r0, int r1);
-    void bor_restore();   // copy the MTP experts back (stream-ordered) if a prefill overwrote them
+    void bor_restore_async();   // enqueue MTP expert/stage restore on cst_ (overlapping subsequent work on st_)
+    void bor_wait() const;      // wait on st_ for any in-flight cst_ restore before touching bor_
+    void bor_restore();         // synchronous-on-st_ restore (bor_restore_async + bor_wait)
+    hipEvent_t ev_bor_rel_ = nullptr, ev_bor_done_ = nullptr;
+    mutable bool bor_restoring_ = false;
     int moe_t128_ = 2048;   // prefill calls of at least this many tokens use the BM=128 MoE kernels (SCORIA_PF_T128)
     std::unique_ptr<CudaStage> cuda_;
     std::unique_ptr<DFlash5060M> dflash_;

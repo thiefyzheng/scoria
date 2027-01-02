@@ -192,6 +192,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     }
     HIPCHECK(hipEventCreateWithFlags(&ev_vdone_, hipEventDisableTiming));
     HIPCHECK(hipEventCreateWithFlags(&ev_commit_, hipEventDisableTiming));
+    HIPCHECK(hipEventCreateWithFlags(&ev_bor_rel_, hipEventDisableTiming));
+    HIPCHECK(hipEventCreateWithFlags(&ev_bor_done_, hipEventDisableTiming));
     if (const char* e = getenv("SCORIA_COMMIT_SYNC")) commit_async_ = atoi(e) == 0;
     if (const char* e = getenv("SCORIA_COMMIT_G")) commit_g_ = atoi(e);
 
@@ -691,7 +693,10 @@ void Model::join_commit() const {
 }
 
 Model::~Model() {
+    if (st_ && bor_restoring_) (void)hipStreamWaitEvent(st_, ev_bor_done_, 0);
     if (cst_) (void)hipStreamSynchronize(cst_);
+    if (ev_bor_rel_) (void)hipEventDestroy(ev_bor_rel_);
+    if (ev_bor_done_) (void)hipEventDestroy(ev_bor_done_);
     if (df_taps_pin_) (void)hipHostFree(df_taps_pin_);
     for (auto* w : L_) delete w;  // device buffers are released with the process (prototype)
 }
@@ -797,6 +802,9 @@ void Model::seek(int pos) {
 
 void Model::reset() {
     join_commit();
+    bor_wait();
+    bor_dirty_ = bor_full_ = false;
+    bor_lo_ = bor_hi_ = 0;
     for (auto* w : L_)
         if (w->gdn) {
             HIPCHECK(hipMemset(w->conv[0], 0, gdn::CONV * 3 * 4));
@@ -989,26 +997,33 @@ HostSnapshot Model::save_host(int slot) const {
 
     snap.kv_blob.resize(qsa_layers.size() * per_layer);
     uint8_t* dst = snap.kv_blob.data();
-    const hipMemcpyKind kv_d2h = kv_stream_ ? hipMemcpyHostToHost : hipMemcpyDeviceToHost;
+    struct CopyJob { uint8_t* dst; const void* src; size_t bytes; };
+    std::vector<CopyJob> host_jobs;
     for (size_t li = 0; li < qsa_layers.size(); ++li) {
         const LayerW* w = qsa_layers[li];
         if (kv8_) {
             if (kv_bytes) {
-                const int8_t* k8 = kv_stream_ ? w->qc.H_K8 : w->qc.K8;
-                const int8_t* v8 = kv_stream_ ? w->qc.H_V8 : w->qc.V8;
-                const __half* ks = kv_stream_ ? w->qc.H_Ks : w->qc.Ks;
-                const __half* vs = kv_stream_ ? w->qc.H_Vs : w->qc.Vs;
-                HIPCHECK(hipMemcpyAsync(dst, k8, kv_bytes, kv_d2h, st_)); dst += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(dst, v8, kv_bytes, kv_d2h, st_)); dst += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(dst, ks, sc_bytes, kv_d2h, st_)); dst += sc_bytes;
-                HIPCHECK(hipMemcpyAsync(dst, vs, sc_bytes, kv_d2h, st_)); dst += sc_bytes;
+                if (kv_stream_) {
+                    host_jobs.push_back({dst, w->qc.H_K8, kv_bytes}); dst += kv_bytes;
+                    host_jobs.push_back({dst, w->qc.H_V8, kv_bytes}); dst += kv_bytes;
+                    host_jobs.push_back({dst, w->qc.H_Ks, sc_bytes}); dst += sc_bytes;
+                    host_jobs.push_back({dst, w->qc.H_Vs, sc_bytes}); dst += sc_bytes;
+                } else {
+                    HIPCHECK(hipMemcpyAsync(dst, w->qc.K8, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                    HIPCHECK(hipMemcpyAsync(dst, w->qc.V8, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                    HIPCHECK(hipMemcpyAsync(dst, w->qc.Ks, sc_bytes, hipMemcpyDeviceToHost, st_)); dst += sc_bytes;
+                    HIPCHECK(hipMemcpyAsync(dst, w->qc.Vs, sc_bytes, hipMemcpyDeviceToHost, st_)); dst += sc_bytes;
+                }
             }
         } else {
             if (kv_bytes) {
-                const __half* kf = kv_stream_ ? w->qc.H_K : w->qc.K;
-                const __half* vf = kv_stream_ ? w->qc.H_V : w->qc.V;
-                HIPCHECK(hipMemcpyAsync(dst, kf, kv_bytes, kv_d2h, st_)); dst += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(dst, vf, kv_bytes, kv_d2h, st_)); dst += kv_bytes;
+                if (kv_stream_) {
+                    host_jobs.push_back({dst, w->qc.H_K, kv_bytes}); dst += kv_bytes;
+                    host_jobs.push_back({dst, w->qc.H_V, kv_bytes}); dst += kv_bytes;
+                } else {
+                    HIPCHECK(hipMemcpyAsync(dst, w->qc.K, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                    HIPCHECK(hipMemcpyAsync(dst, w->qc.V, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
+                }
             }
         }
         if (ik_bytes) {
@@ -1018,6 +1033,34 @@ HostSnapshot Model::save_host(int slot) const {
         dst += tail_bytes;
     }
     HIPCHECK(hipStreamSynchronize(st_));
+    if (!host_jobs.empty()) {
+        // Parallel CPU memcpy for mapped host KV (avoids serializing gigabytes through the HIP stream)
+        struct Slice { uint8_t* dst; const uint8_t* src; size_t bytes; };
+        std::vector<Slice> slices;
+        constexpr size_t CH = 8ull << 20;
+        for (const auto& j : host_jobs) {
+            for (size_t o = 0; o < j.bytes; o += CH)
+                slices.push_back({j.dst + o, (const uint8_t*)j.src + o, std::min(CH, j.bytes - o)});
+        }
+        std::atomic<size_t> idx{0};
+        const size_t nt = std::min<size_t>(8, slices.size());
+        if (nt <= 1) {
+            for (const auto& s : slices) std::memcpy(s.dst, s.src, s.bytes);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve(nt);
+            for (size_t t = 0; t < nt; ++t) {
+                th.emplace_back([&]() {
+                    for (;;) {
+                        const size_t i = idx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= slices.size()) break;
+                        std::memcpy(slices[i].dst, slices[i].src, slices[i].bytes);
+                    }
+                });
+            }
+            for (auto& x : th) x.join();
+        }
+    }
     return snap;
 }
 
@@ -1051,26 +1094,33 @@ void Model::restore_host(const HostSnapshot& snap) {
     if (mtp_ && snap.has_mtp) qsa_layers.push_back(mtp_);
 
     const uint8_t* src = snap.kv_blob.data();
-    const hipMemcpyKind kv_h2d = kv_stream_ ? hipMemcpyHostToHost : hipMemcpyHostToDevice;
+    struct CopyJob { uint8_t* dst; const uint8_t* src; size_t bytes; };
+    std::vector<CopyJob> host_jobs;
     for (LayerW* w : qsa_layers) {
         if (kv8_) {
             if (kv_bytes) {
-                int8_t* k8 = kv_stream_ ? w->qc.H_K8 : w->qc.K8;
-                int8_t* v8 = kv_stream_ ? w->qc.H_V8 : w->qc.V8;
-                __half* ks = kv_stream_ ? w->qc.H_Ks : w->qc.Ks;
-                __half* vs = kv_stream_ ? w->qc.H_Vs : w->qc.Vs;
-                HIPCHECK(hipMemcpyAsync(k8, src, kv_bytes, kv_h2d, st_)); src += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(v8, src, kv_bytes, kv_h2d, st_)); src += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(ks, src, sc_bytes, kv_h2d, st_)); src += sc_bytes;
-                HIPCHECK(hipMemcpyAsync(vs, src, sc_bytes, kv_h2d, st_)); src += sc_bytes;
+                if (kv_stream_) {
+                    host_jobs.push_back({(uint8_t*)w->qc.H_K8, src, kv_bytes}); src += kv_bytes;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_V8, src, kv_bytes}); src += kv_bytes;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_Ks, src, sc_bytes}); src += sc_bytes;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_Vs, src, sc_bytes}); src += sc_bytes;
+                } else {
+                    HIPCHECK(hipMemcpyAsync(w->qc.K8, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                    HIPCHECK(hipMemcpyAsync(w->qc.V8, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                    HIPCHECK(hipMemcpyAsync(w->qc.Ks, src, sc_bytes, hipMemcpyHostToDevice, st_)); src += sc_bytes;
+                    HIPCHECK(hipMemcpyAsync(w->qc.Vs, src, sc_bytes, hipMemcpyHostToDevice, st_)); src += sc_bytes;
+                }
             }
             if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
         } else {
             if (kv_bytes) {
-                __half* kf = kv_stream_ ? w->qc.H_K : w->qc.K;
-                __half* vf = kv_stream_ ? w->qc.H_V : w->qc.V;
-                HIPCHECK(hipMemcpyAsync(kf, src, kv_bytes, kv_h2d, st_)); src += kv_bytes;
-                HIPCHECK(hipMemcpyAsync(vf, src, kv_bytes, kv_h2d, st_)); src += kv_bytes;
+                if (kv_stream_) {
+                    host_jobs.push_back({(uint8_t*)w->qc.H_K, src, kv_bytes}); src += kv_bytes;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_V, src, kv_bytes}); src += kv_bytes;
+                } else {
+                    HIPCHECK(hipMemcpyAsync(w->qc.K, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                    HIPCHECK(hipMemcpyAsync(w->qc.V, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
+                }
             }
             if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
         }
@@ -1078,6 +1128,32 @@ void Model::restore_host(const HostSnapshot& snap) {
             HIPCHECK(hipMemcpyAsync(w->qc.Ik, src, ik_bytes, hipMemcpyHostToDevice, st_)); src += ik_bytes;
         }
         HIPCHECK(hipMemcpyAsync(w->qc.tail, src, tail_bytes, hipMemcpyHostToDevice, st_)); src += tail_bytes;
+    }
+    if (!host_jobs.empty()) {
+        std::vector<CopyJob> slices;
+        constexpr size_t CH = 8ull << 20;
+        for (const auto& j : host_jobs) {
+            for (size_t o = 0; o < j.bytes; o += CH)
+                slices.push_back({j.dst + o, j.src + o, std::min(CH, j.bytes - o)});
+        }
+        std::atomic<size_t> idx{0};
+        const size_t nt = std::min<size_t>(8, slices.size());
+        if (nt <= 1) {
+            for (const auto& s : slices) std::memcpy(s.dst, s.src, s.bytes);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve(nt);
+            for (size_t t = 0; t < nt; ++t) {
+                th.emplace_back([&]() {
+                    for (;;) {
+                        const size_t i = idx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= slices.size()) break;
+                        std::memcpy(slices[i].dst, slices[i].src, slices[i].bytes);
+                    }
+                });
+            }
+            for (auto& x : th) x.join();
+        }
     }
     HIPCHECK(hipStreamSynchronize(st_));
     tokens_ = snap.tokens;
@@ -1334,9 +1410,9 @@ void Model::enqueue(int parity) {
             if (!skip("qsaattn")) {
             qsa::prep_all<<<qsa::NH + 2 * qsa::NKV + qsa::IH + 1, 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pos_d_, qf_, qgate_, iq_, 0, nullptr, rope_delta_d_);
             mark("qsa prep+prep_index");
-            qsa::index_scores<<<score_blocks, 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_);
+            qsa::index_scores_persist_m<1><<<std::min(score_blocks, 512), 256, 0, st_>>>(iq_, w->qc.Ik, pos_d_, score_, 0);
             mark("qsa index_scores");
-            qsa::select_topk2<<<1, 1024, 0, st_>>>(score_, pos_d_, selg_, nsel_);
+            qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, 1, score_, pos_d_, selg_, nsel_, 0, st_);
             if (kv_stream_) qsa::cache_fetch<<<dim3(qsa::BUDGET_G, 1), 256, 0, st_>>>(w->qc, selg_, nsel_);
             mark("qsa select");
             if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pos_d_, pm_, pl_, pacc_);
@@ -1701,9 +1777,21 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
             const int ss = opt_.max_ctx / qsa::GS + 1;
             qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH + 1, M), 256, 0, st_>>>(q, k, v, ix, w->qp, w->qc, pp, qf_, qgate_, iq_, TS, nullptr, rope_delta_d_);
             mark("qsa prep");
-            if (!skip("qsascore")) qsa::index_scores<<<dim3(score_blocks, M), 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss);
+            if (!skip("qsascore")) {
+                const int pblk = std::min(score_blocks, 512);
+                switch (M) {
+                case 1: qsa::index_scores_persist_m<1><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                case 2: qsa::index_scores_persist_m<2><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                case 3: qsa::index_scores_persist_m<3><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                case 4: qsa::index_scores_persist_m<4><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                case 5: qsa::index_scores_persist_m<5><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                case 6: qsa::index_scores_persist_m<6><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                case 7: qsa::index_scores_persist_m<7><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                default: qsa::index_scores_persist_m<8><<<pblk, 256, 0, st_>>>(iq_, w->qc.Ik, pp, score_, ss); break;
+                }
+            }
             mark("qsa score");
-            if (!skip("qsatopk")) qsa::select_topk2<<<dim3(1, M), 1024, 0, st_>>>(score_, pp, selg_, nsel_, ss);
+            if (!skip("qsatopk")) qsa::launch_select_topk2(opt_.max_ctx / qsa::GS, M, score_, pp, selg_, nsel_, ss, st_);
             if (kv_stream_) qsa::cache_fetch<<<dim3(qsa::BUDGET_G, M), 256, 0, st_>>>(w->qc, selg_, nsel_);
             mark("qsa topk");
             if (kv8_) qsa::attn_partial<true><<<dim3(qsa::NKV, 16, M), 256, 0, st_>>>(qf_, w->qc, selg_, nsel_, pp, pm_, pl_, pacc_);
@@ -2084,24 +2172,39 @@ int Model::prefill_max(int prompt_len, int from) {
     return p->cap;
 }
 
-void Model::bor_restore() {
+void Model::bor_restore_async() {
     if (!bor_dirty_) return;
+    HIPCHECK(hipEventRecord(ev_bor_rel_, st_));
+    HIPCHECK(hipStreamWaitEvent(cst_, ev_bor_rel_, 0));
     if (bor_full_) {
-        HIPCHECK(hipMemcpyAsync(bor_, bor_host_, bor_used_, hipMemcpyHostToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(bor_, bor_host_, bor_used_, hipMemcpyHostToDevice, cst_));
     } else if (bor_hi_ > bor_lo_) {   // only the staging rows written: the K, V (and scale) buffers' row ranges
         const PrefillBuf* p = pf_;
         const size_t kv_row = (size_t)qsa::NKV * qsa::HD * (kv8_ ? 1 : 2), sc_row = (size_t)qsa::NKV * qsa::KVNG * 2;
         auto put = [&](const void* buf, size_t row) {
             if (!buf) return;
             const size_t off = (const uint8_t*)buf - bor_ + bor_lo_ * row, n = (size_t)(bor_hi_ - bor_lo_) * row;
-            HIPCHECK(hipMemcpyAsync(bor_ + off, (const uint8_t*)bor_host_ + off, n, hipMemcpyHostToDevice, st_));
+            HIPCHECK(hipMemcpyAsync(bor_ + off, (const uint8_t*)bor_host_ + off, n, hipMemcpyHostToDevice, cst_));
         };
         put(p->big.stK, kv_row);
         put(p->big.stV, kv_row);
         if (kv8_) { put(p->big.stKs, sc_row); put(p->big.stVs, sc_row); }
     }
+    HIPCHECK(hipEventRecord(ev_bor_done_, cst_));
+    bor_restoring_ = true;
     bor_dirty_ = bor_full_ = false;
     bor_lo_ = bor_hi_ = 0;
+}
+
+void Model::bor_wait() const {
+    if (!bor_restoring_) return;
+    HIPCHECK(hipStreamWaitEvent(st_, ev_bor_done_, 0));
+    bor_restoring_ = false;
+}
+
+void Model::bor_restore() {
+    bor_restore_async();
+    bor_wait();
 }
 
 void Model::bor_mark_stage(int r0, int r1) {
@@ -2120,16 +2223,44 @@ void Model::alloc_prefill() {
     }
     size_t vfree = 0, vtot = 0;
     HIPCHECK(hipMemGetInfo(&vfree, &vtot));
-    // device bytes per sub-chunk token (S-wide) and per macro-batch token (U-wide, moe_y in ks = 4 column slices)
+    // device bytes per sub-chunk token (S-wide) and per macro-batch token (U-wide, moe_y in ks = 4 column slices).
+    // Grouped MoE runs strictly after each layer's S-wide sub-chunk loop, so moe_eh + moe_y can overlay the
+    // S-wide tmp/tmp2/scratch arena (76 MiB at S=512 -> Ub=4096 fits inside the 432 MiB borrowed region!).
     constexpr int KS = 4;
+    auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
+    const bool ks_forced = getenv("SCORIA_PF_KS") != nullptr;
+    const int ks_env = ks_forced ? std::max(1, std::min(8, atoi(getenv("SCORIA_PF_KS")))) : KS;
+    auto s_arena_bytes = [&](int S) {
+        return align256((size_t)S * PrefillBuf::TS * 4) + align256((size_t)S * 8192 * 4) +
+               align256(PrefillBuf::SCRATCH_FLOATS * 4);
+    };
     const size_t s_tok = 4ull * (hc::HD + hc::NE + PrefillBuf::TS + 8192 + hc::NOP + hc::LR + 2 * hc::NE
                                  + 2 * gdn::NV + 256 + qsa::IH * qsa::ID + qsa::BUDGET_G + 1)
                          + (cuda_ ? 2ull * hc::HD : 0);
-    const int ks_env = getenv("SCORIA_PF_KS") ? std::max(1, std::min(8, atoi(getenv("SCORIA_PF_KS")))) : KS;
-    auto u_bytes = [&](int U, int ks) {   // one U-wide set, 256-byte aligned pieces
-        const size_t per = 4ull * (hc::HD + hc::NE + 4 + 8 + 1 + 8 + 1 + 3 * 8 + 3) + 2ull * hc::NE + 2ull * 8 * moe::F
-                           + 2ull * 8 * moe::H / ks;
-        return per * U + 16ull * ((U * 8 + 63) / 64 + 256) + 20 * 256;
+    auto u_core_bytes = [&](int U) {
+        return align256((size_t)U * hc::HD * 4) + align256((size_t)U * hc::NE * 4);
+    };
+    auto u_aux_bytes = [&](int U) {
+        const int max_tiles = (U * 8 + 63) / 64 + 256;
+        return align256((size_t)U * 4 * 4) + align256((size_t)U * hc::NE * 2) +
+               align256((size_t)U * 8 * 4) + align256((size_t)U * 4) +
+               align256((size_t)U * 8 * 4) + align256((size_t)U * 4) +
+               align256((size_t)U * 3 * 4) + align256((size_t)U * 8 * 4) +
+               align256((size_t)U * 8 * 4) + align256((size_t)U * 8 * 4) +
+               align256((size_t)max_tiles * sizeof(pf::MoETile)) + align256(4);
+    };
+    auto u_moe_bytes = [&](int U, int ks) {
+        return align256((size_t)U * 8 * moe::F * 2) + align256((size_t)U * 8 * (moe::H / ks) * 2);
+    };
+    auto pick_ks = [&](int U, size_t arena_b, bool& overlay) {
+        if (u_moe_bytes(U, ks_env) <= arena_b) { overlay = true; return ks_env; }
+        if (!ks_forced && ks_env < 8 && u_moe_bytes(U, 8) <= arena_b) { overlay = true; return 8; }
+        overlay = false; return ks_env;
+    };
+    auto u_bytes = [&](int U, int S) {
+        bool ov = false;
+        const int ks = pick_ks(U, s_arena_bytes(S), ov);
+        return u_core_bytes(U) + u_aux_bytes(U) + (ov ? 0 : u_moe_bytes(U, ks));
     };
     // kept free: the server's prompt snapshot of the recurrent state (allocated on the first request, if not yet)
     // plus slack, at least 64 MiB
@@ -2141,82 +2272,132 @@ void Model::alloc_prefill() {
     const bool want_stage = kv_stream_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0);
     if (want_stage) {
         const size_t rows = (size_t)opt_.max_ctx * qsa::NKV, eb = kv8_ ? 1 : 2;
-        kv_b = (rows * qsa::HD * eb + 255) / 256 * 256;
-        sc_b = kv8_ ? (rows * qsa::KVNG * 2 + 255) / 256 * 256 : 0;
+        kv_b = align256(rows * qsa::HD * eb);
+        sc_b = kv8_ ? align256(rows * qsa::KVNG * 2) : 0;
         stage_b = 2 * (kv_b + sc_b);
     }
     const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + reserve;
-    auto need = [&](int S, int U, int ks) { return fixed + s_tok * S + u_bytes(U, ks); };
+    auto need = [&](int S, int U) { return fixed + s_tok * S + u_bytes(U, S); };
     int S = (vfree > (400ull << 20)) ? 1024 : 512;
     if (const char* e = getenv("SCORIA_PF_SUB"); e && atoi(e) >= 16) S = std::min(atoi(e), PMAX);
-    while (S > 64 && need(S, S, ks_env) > vfree) S /= 2;
-    if (need(S, S, ks_env) > vfree)   // fail before allocating anything (no half-built PrefillBuf)
+    while (S > 64 && need(S, S) > vfree) S /= 2;
+    if (need(S, S) > vfree)   // fail before allocating anything (no half-built PrefillBuf)
         throw std::runtime_error("not enough VRAM for the prefill buffers: " + std::to_string(vfree >> 20) +
-                                 " MiB free, " + std::to_string(need(S, S, ks_env) >> 20) + " MiB needed");
+                                 " MiB free, " + std::to_string(need(S, S) >> 20) + " MiB needed");
     // macro batch: the largest U = S * 2^k <= UMAX that fits with the KV staging buffer
     int umax = 8192;
     if (const char* e = getenv("SCORIA_PF_UB"); e && atoi(e) > 0) umax = atoi(e);
     int U = S;
     for (int u = S * 2; u <= umax; u *= 2) {
-        if (need(S, u, ks_env) + stage_b > vfree) break;
+        if (need(S, u) + stage_b > vfree) break;
         U = u;
     }
-    const bool own_stage = want_stage && need(S, U, ks_env) + stage_b <= vfree;
+    const size_t s_ar_b = s_arena_bytes(S);
+    bool own_moe_ov = false;
+    const int own_ks = pick_ks(U, s_ar_b, own_moe_ov);
+    const bool own_stage = want_stage && need(S, U) + stage_b <= vfree;
+    const size_t own_ar_b = (own_stage ? stage_b : 0) + u_core_bytes(U) + u_aux_bytes(U) + (own_moe_ov ? 0 : u_moe_bytes(U, own_ks));
     // borrowed set (MTP experts' VRAM): KV staging if the own memory has none, and a larger U if it fits
-    int Ub = 0;
-    bool big_stage = false;
+    int Ub = 0, big_ks = ks_env;
+    bool big_stage = false, big_moe_ov = false, big_aux_in_own = false;
     if (bor_ && !(getenv("SCORIA_PF_BORROW") && atoi(getenv("SCORIA_PF_BORROW")) == 0)) {
         big_stage = want_stage && !own_stage && stage_b <= bor_bytes_;
         const size_t room = bor_bytes_ - (big_stage ? stage_b : 0);
-        for (int u = S; u <= umax; u *= 2)
-            if (u_bytes(u, ks_env) <= room) Ub = u;
+        for (int u = S; u <= umax; u *= 2) {
+            bool ov = false;
+            const int ksu = pick_ks(u, s_ar_b, ov);
+            const size_t core_b = u_core_bytes(u);
+            const size_t aux_b = u_aux_bytes(u);
+            const size_t moe_b = ov ? 0 : u_moe_bytes(u, ksu);
+            if (core_b + aux_b + moe_b <= room) {
+                Ub = u; big_ks = ksu; big_moe_ov = ov; big_aux_in_own = false;
+            } else if (ov && core_b <= room && aux_b <= own_ar_b) {
+                Ub = u; big_ks = ksu; big_moe_ov = true; big_aux_in_own = true;
+            }
+        }
         if (Ub <= U && !big_stage) Ub = 0;   // nothing gained over the own set
         if (big_stage && Ub == 0) big_stage = false;
     }
     const int cap_max = std::max(U, Ub);
     if (getenv("SCORIA_VERBOSE") || S < 512)
-        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)%s\n", U,
-                S, (need(S, U, ks_env) - reserve) / 1048576.0, vfree / 1048576.0, own_stage ? ", KV staging" : "");
+        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)%s%s\n", U,
+                S, (need(S, U) - reserve) / 1048576.0, vfree / 1048576.0, own_stage ? ", KV staging" : "",
+                own_moe_ov ? ", MoE overlaid" : "");
     if (Ub && (getenv("SCORIA_VERBOSE") || S < 512))
-        fprintf(stderr, "prefill: long prompts borrow the MTP experts' %.0f MiB: %d tokens/call%s\n",
-                bor_bytes_ / 1048576.0, Ub, big_stage ? " + KV staging" : "");
+        fprintf(stderr, "prefill: long prompts borrow the MTP experts' %.0f MiB: %d tokens/call (ks=%d)%s%s%s\n",
+                bor_bytes_ / 1048576.0, Ub, big_ks, big_stage ? " + KV staging" : "",
+                big_moe_ov ? ", MoE overlaid" : "", big_aux_in_own ? ", aux in own" : "");
     auto* p = new PrefillBuf{};
     p->sub = S;
-    // one U-wide set from an allocator
-    auto make_set = [&](PrefillBuf::UW& u, int cap, bool stage, const std::function<void*(size_t)>& get) {
+    uint8_t* s_arena = dalloc<uint8_t>(s_ar_b);
+    {
+        size_t o = 0;
+        p->tmp = reinterpret_cast<float*>(s_arena + o); o += align256((size_t)S * PrefillBuf::TS * 4);
+        p->tmp2 = reinterpret_cast<float*>(s_arena + o); o += align256((size_t)S * 8192 * 4);
+        p->scratch = reinterpret_cast<float*>(s_arena + o);
+    }
+    uint8_t* own_arena = dalloc<uint8_t>(own_ar_b);
+    // one U-wide set from allocators (core/stage, aux, moe)
+    auto make_set = [&](PrefillBuf::UW& u, int cap, int ks, bool stage, bool moe_ov,
+                        const std::function<void*(size_t)>& get_core,
+                        const std::function<void*(size_t)>& get_aux) {
         const int max_tiles = (cap * 8 + 63) / 64 + 256;
-        u.cap = cap; u.ks = ks_env;
+        u.cap = cap; u.ks = ks;
         if (stage) {   // first (largest pieces)
-            u.stK = get(kv_b); u.stV = get(kv_b);
-            if (sc_b) { u.stKs = get(sc_b); u.stVs = get(sc_b); }
+            u.stK = get_core(kv_b); u.stV = get_core(kv_b);
+            if (sc_b) { u.stKs = get_core(sc_b); u.stVs = get_core(sc_b); }
         }
-        u.res = (float*)get((size_t)cap * hc::HD * 4);
-        u.blk = (float*)get((size_t)cap * hc::NE * 4);
-        u.inject = (float*)get((size_t)cap * 4 * 4);
-        u.mixed_h = (__half*)get((size_t)cap * hc::NE * 2);
-        u.w = (float*)get((size_t)cap * 8 * 4);
-        u.sgate = (float*)get((size_t)cap * 4);
-        u.ids = (int*)get((size_t)cap * 8 * 4);
-        u.pos = (int*)get((size_t)cap * 4);
-        u.pos3 = (int*)get((size_t)cap * 3 * 4);
-        u.sorted_tok = (int*)get((size_t)cap * 8 * 4);
-        u.sorted_slot = (int*)get((size_t)cap * 8 * 4);
-        u.sorted_w = (float*)get((size_t)cap * 8 * 4);
-        u.tiles = (pf::MoETile*)get((size_t)max_tiles * sizeof(pf::MoETile));
-        u.n_tiles = (int*)get(4);
-        u.moe_eh = (__half*)get((size_t)cap * 8 * moe::F * 2);
-        u.moe_y = (__half*)get((size_t)cap * 8 * (moe::H / u.ks) * 2);
-        u.emb = reinterpret_cast<uint16_t*>(u.moe_y);   // cap * NE bf16 <= cap * 8 * H / ks halves (ks <= 8)
+        u.res = (float*)get_core((size_t)cap * hc::HD * 4);
+        u.blk = (float*)get_core((size_t)cap * hc::NE * 4);
+        u.inject = (float*)get_aux((size_t)cap * 4 * 4);
+        u.mixed_h = (__half*)get_aux((size_t)cap * hc::NE * 2);
+        u.w = (float*)get_aux((size_t)cap * 8 * 4);
+        u.sgate = (float*)get_aux((size_t)cap * 4);
+        u.ids = (int*)get_aux((size_t)cap * 8 * 4);
+        u.pos = (int*)get_aux((size_t)cap * 4);
+        u.pos3 = (int*)get_aux((size_t)cap * 3 * 4);
+        u.sorted_tok = (int*)get_aux((size_t)cap * 8 * 4);
+        u.sorted_slot = (int*)get_aux((size_t)cap * 8 * 4);
+        u.sorted_w = (float*)get_aux((size_t)cap * 8 * 4);
+        u.tiles = (pf::MoETile*)get_aux((size_t)max_tiles * sizeof(pf::MoETile));
+        u.n_tiles = (int*)get_aux(4);
+        if (moe_ov) {
+            const size_t eh_b = align256((size_t)cap * 8 * moe::F * 2);
+            u.moe_eh = reinterpret_cast<__half*>(s_arena);
+            u.moe_y = reinterpret_cast<__half*>(s_arena + eh_b);
+        } else {
+            u.moe_eh = (__half*)get_core((size_t)cap * 8 * moe::F * 2);
+            u.moe_y = (__half*)get_core((size_t)cap * 8 * (moe::H / u.ks) * 2);
+        }
+        // Safe lifetime: emb is read only by bcast4_pf (before layer 0 MoE writes mixed_h) and by mtp_prefill_chunk (no MoE).
+        u.emb = reinterpret_cast<uint16_t*>(u.mixed_h);
     };
-    make_set(p->own, U, own_stage, [](size_t b) { return (void*)dalloc<uint8_t>(b); });
+    {
+        size_t o_own = 0;
+        auto get_own = [&](size_t b) {
+            void* r = own_arena + o_own;
+            o_own += align256(b);
+            if (o_own > own_ar_b) throw std::runtime_error("prefill: own set overflows own_arena");
+            return r;
+        };
+        make_set(p->own, U, own_ks, own_stage, own_moe_ov, get_own, get_own);
+    }
     if (Ub) {
-        size_t off = 0;
-        make_set(p->big, Ub, big_stage, [&](size_t b) {
+        size_t off = 0, o_aux = 0;
+        auto get_bor = [&](size_t b) {
             void* r = bor_ + off;
-            off += (b + 255) / 256 * 256;
+            off += align256(b);
             if (off > bor_bytes_) throw std::runtime_error("prefill: borrowed set overflows the MTP expert region");
             return r;
-        });
+        };
+        auto get_own_aux = [&](size_t b) {
+            void* r = own_arena + o_aux;
+            o_aux += align256(b);
+            if (o_aux > own_ar_b) throw std::runtime_error("prefill: borrowed aux overflows own_arena");
+            return r;
+        };
+        make_set(p->big, Ub, big_ks, big_stage, big_moe_ov, get_bor,
+                 big_aux_in_own ? std::function<void*(size_t)>(get_own_aux) : std::function<void*(size_t)>(get_bor));
         bor_used_ = off;
         if (!big_stage) {   // the own staging buffer serves both sets
             p->big.stK = p->own.stK; p->big.stV = p->own.stV; p->big.stKs = p->own.stKs; p->big.stVs = p->own.stVs;
@@ -2229,15 +2410,12 @@ void Model::alloc_prefill() {
     p->use(p->own);
     p->xn      = dalloc<float>((size_t)S * hc::HD);
     p->mixed   = dalloc<float>((size_t)S * hc::NE);
-    p->tmp     = dalloc<float>((size_t)S * PrefillBuf::TS);
-    p->tmp2    = dalloc<float>((size_t)S * 8192);
     p->lo_raw  = dalloc<float>((size_t)S * hc::NOP);
     p->lo      = dalloc<float>((size_t)S * hc::LR);
     p->ple_dev = dalloc<float>((size_t)S * hc::NE);
     p->ple_val = dalloc<float>((size_t)S * hc::NE);
     p->ab      = dalloc<float>((size_t)S * 2 * gdn::NV);
     p->rlogits = dalloc<float>((size_t)S * 256);
-    p->scratch = dalloc<float>(PrefillBuf::SCRATCH_FLOATS);
     p->iq      = dalloc<float>((size_t)S * qsa::IH * qsa::ID);
     p->selg    = dalloc<int>((size_t)S * qsa::BUDGET_G);
     p->nsel    = dalloc<int>(S);
@@ -2297,9 +2475,34 @@ static qsa::Cache kv_redirect(qsa::Cache c, void* K, void* V, void* Ks, void* Vs
     else { c.H_K = (__half*)K; c.H_V = (__half*)V; }
     return c;
 }
+// direct staged VRAM view (no hot-cache tag lookup or host fallback)
+static qsa::Cache kv_direct(qsa::Cache c, void* K, void* V, void* Ks, void* Vs, bool kv8) {
+    if (kv8) {
+        c.K8 = (int8_t*)K; c.V8 = (int8_t*)V; c.Ks = (__half*)Ks; c.Vs = (__half*)Vs;
+        c.H_K8 = nullptr; c.H_V8 = nullptr; c.H_Ks = nullptr; c.H_Vs = nullptr;
+    } else {
+        c.K = (__half*)K; c.V = (__half*)V;
+        c.H_K = nullptr; c.H_V = nullptr;
+    }
+    return c;
+}
+// copy n_rows from compact local spill buffers (offset 0) to host store rows [dst_r0, dst_r0 + n_rows)
+static void kv_spill_to_host(void* dK, void* dV, void* dKs, void* dVs, int dst_r0,
+                             const void* sK, const void* sV, const void* sKs, const void* sVs,
+                             int n_rows, bool kv8, hipStream_t st) {
+    if (n_rows <= 0) return;
+    const size_t eb = kv8 ? 1 : 2, o = (size_t)dst_r0 * qsa::NKV, rows = (size_t)n_rows * qsa::NKV;
+    HIPCHECK(hipMemcpyAsync((char*)dK + o * qsa::HD * eb, sK, rows * qsa::HD * eb, hipMemcpyDeviceToHost, st));
+    HIPCHECK(hipMemcpyAsync((char*)dV + o * qsa::HD * eb, sV, rows * qsa::HD * eb, hipMemcpyDeviceToHost, st));
+    if (kv8) {
+        HIPCHECK(hipMemcpyAsync((char*)dKs + o * qsa::KVNG * 2, sKs, rows * qsa::KVNG * 2, hipMemcpyDeviceToHost, st));
+        HIPCHECK(hipMemcpyAsync((char*)dVs + o * qsa::KVNG * 2, sVs, rows * qsa::KVNG * 2, hipMemcpyDeviceToHost, st));
+    }
+}
 
 int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, int prompt_len) {
     join_commit();
+    bor_wait();
     alloc_prefill();
     if (n < 1 || n > pf_->cap) throw std::runtime_error("prefill_chunk: n out of range");
     if (pos0 != (int)tokens_.size()) throw std::runtime_error("prefill_chunk: positions must be fed in order");
@@ -2434,7 +2637,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             aqc = w->qc;
             if (stage_call) {
                 stage = true;
-                aqc = kv_redirect(aqc, p->stK, p->stV, p->stKs, p->stVs, kv8_);
+                aqc = kv_direct(aqc, p->stK, p->stV, p->stKs, p->stVs, kv8_);
             }
         }
         for (int s0 = 0; s0 < n; s0 += S) {
@@ -2561,13 +2764,13 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                     const int m_sub = std::min(sb, m - off);
                     if (max_ng > qsa::BUDGET_G) {
                         const int sblk = (max_ng + 7) / 8;
-                        qsa::index_scores<<<dim3(sblk, m_sub), 256, 0, st_>>>(
-                            p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, pos_s + off, p->scratch, ss);
+                        qsa::index_scores_multiq<4><<<dim3(sblk, (m_sub + 3) / 4), 256, 0, st_>>>(
+                            p->iq + (size_t)off * qsa::IH * qsa::ID, w->qc.Ik, pos_s + off, p->scratch, m_sub, ss);
                     }
-                    qsa::select_topk2<<<dim3(1, m_sub), 1024, 0, st_>>>(
-                        p->scratch, pos_s + off, p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss);
+                    qsa::launch_select_topk2(max_ng, m_sub, p->scratch, pos_s + off,
+                                             p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss, st_);
                 }
-                if (kv_stream_) {
+                if (kv_stream_ && !stage) {
                     if (sp0 + m <= kv_cache_g_ * qsa::GS) {
                         qsa::cache_fetch_pf<<<std::min(m, 256), 256, 0, st_>>>(w->qc, p->selg, p->nsel, m);
                     } else {
@@ -2591,8 +2794,19 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                     HIPCHECK(hipStreamWaitEvent(st_, p->ev_st_ready, 0));   // rows [0, pos0) are in
                     mark("pf qsa stage wait");
                 }
-                if (kv8_) pf::qsa_attn_pf<true><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
-                else pf::qsa_attn_pf<false><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                if (stage && kv_stream_ && s0 + m >= n) {
+                    // Seed GPU hot-group cache directly from staged VRAM for the final query (zero PCIe read!)
+                    const qsa::Cache seed_c = kv_redirect(w->qc, p->stK, p->stV, p->stKs, p->stVs, kv8_);
+                    qsa::cache_fetch<<<dim3(qsa::BUDGET_G, 1), 256, 0, st_>>>(
+                        seed_c, p->selg + (size_t)(m - 1) * qsa::BUDGET_G, p->nsel + (m - 1));
+                }
+                if (stage) {
+                    if (kv8_) pf::qsa_attn_pf<true, true><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                    else pf::qsa_attn_pf<false, true><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                } else {
+                    if (kv8_) pf::qsa_attn_pf<true, false><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                    else pf::qsa_attn_pf<false, false><<<dim3(qsa::NKV, m), 128, 0, st_>>>(qf, aqc, p->selg, p->nsel, pos_s, qgate, att, qsa::NH * qsa::HD);
+                }
                 mark("pf qsa attn");
 
                 gemm_pf(w->o, att, qsa::NH * qsa::HD, blk_s, hc::NE, m);
@@ -2764,6 +2978,8 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
         gemv::argmax<<<1, 1024, 0, st_>>>(logits_d_, vocab_, argmax_d_, nullptr);
         HIPCHECK(hipMemcpyAsync(out_pin_, argmax_d_, 4, hipMemcpyDeviceToHost, st_));
         mark("pf final+head");
+        // In stage_only mode (or without MTP), bor_ is dead now and mtp_prefill_chunk uses p->own + p->tmp2!
+        if (!mtp_ || p->stage_only) bor_restore_async();
     }
     if (want_logits || prof_) {
         HIPCHECK(hipStreamSynchronize(st_));
@@ -2819,11 +3035,18 @@ void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
 
     // Per sub-chunk of up to S pairs (S-wide work buffers; res / emb / pos rows are macro-batch rows):
     // 1. MTP input projection: norm(emb), norm(res) -> fc_emb, fc_hidden -> join into p->res
-    // 2. Attention hyper-connection mix -> QSA qkvi projection -> populate mtp_->qc (K, V, Ik, tail).
-    //    MTP has no GDN/PLE state and its prefill outputs/logits are never read, so attention/MoE/dhead are skipped.
-    constexpr int TS = PrefillBuf::TS;
+    // 2. Attention hyper-connection mix -> K/V/Ik-only projection (skips 88.3% unused Q/gate/Iq rows!)
+    //    -> compact spill in p->tmp2 -> prep_kv_only + prep_ik<0> + prep_ik_tail<0>.
+    auto slice_mat_rows = [](const Mat& w, int first, int count) {
+        return Mat{w.codes + (size_t)first * w.K, w.scales + (size_t)first * (w.K / 64), count, w.K};
+    };
+    const Mat mtp_kv = slice_mat_rows(mtp_->qkvi, 8192, 1024);
+    const Mat mtp_ik = slice_mat_rows(mtp_->qkvi, 9728, 128);
+    constexpr int KVS = 1152;
+    auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
     for (int s0 = 0; s0 < n; s0 += p->sub) {
         const int m = std::min(p->sub, n - s0);
+        const int sp0 = pos0 + s0;
         mtp_norm_pf<<<m, 1024, 0, st_>>>(p->emb + (size_t)s0 * hc::NE, p->res + (size_t)(row0 + s0) * hc::HD, mtp_we_,
                                          mtp_wh_, p->mixed, p->xn);
         float* blk_s = p->blk + (size_t)s0 * hc::NE;
@@ -2833,26 +3056,27 @@ void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
 
         bool pending = false;
         hc_mix_pf(m, pending, mtp_->ad_c, mtp_->ad_s, mtp_->a_up, mtp_->a_gam, s0);
-        gemm_pf(mtp_->qkvi, p->mixed, hc::NE, p->tmp, TS, m);
-        float* q = p->tmp;
-        float* k = q + 8192;
+        gemm_pf(mtp_kv, p->mixed, hc::NE, p->tmp, KVS, m);
+        gemm_pf(mtp_ik, p->mixed, hc::NE, p->tmp + 1024, KVS, m);
+        float* k = p->tmp;
         float* v = k + 512;
         float* ix = v + 512;
-        float* qf = p->xn;
-        float* qgate = p->xn + (size_t)m * qsa::NH * qsa::HD;
-        const bool spill = kv_stream_ && p->stK;   // as in prefill_chunk: K/V rows via VRAM + one SDMA copy
-        const qsa::Cache pqc = spill ? kv_redirect(mtp_->qc, p->stK, p->stV, p->stKs, p->stVs, kv8_) : mtp_->qc;
-        qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(q, k, v, ix, mtp_->qp, pqc,
-                                                                                  p->pos + s0, qf, qgate, p->iq, TS);
-        const int sp0 = pos0 + s0;
-        if (spill) {
-            kv_copy_rows(mtp_->hK, mtp_->hV, mtp_->hKs, mtp_->hVs, p->stK, p->stV, p->stKs, p->stVs, kv8_, sp0, sp0 + m,
-                         hipMemcpyDeviceToHost, st_);
-            bor_mark_stage(sp0, sp0 + m);
-        }
-        qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(ix, mtp_->qp, mtp_->qc, p->pos + s0, m, TS);
-        qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, mtp_->qc, p->pos + s0, m, TS);
+        const bool spill = kv_stream_;
+        uint8_t* sp_base = reinterpret_cast<uint8_t*>(p->tmp2);
+        const size_t sp_kv_b = align256((size_t)m * qsa::NKV * qsa::HD * (kv8_ ? 1 : 2));
+        const size_t sp_sc_b = kv8_ ? align256((size_t)m * qsa::NKV * qsa::KVNG * 2) : 0;
+        void* spK = sp_base;
+        void* spV = sp_base + sp_kv_b;
+        void* spKs = kv8_ ? (sp_base + 2 * sp_kv_b) : nullptr;
+        void* spVs = kv8_ ? (sp_base + 2 * sp_kv_b + sp_sc_b) : nullptr;
+        const qsa::Cache pqc = spill ? kv_redirect(mtp_->qc, spK, spV, spKs, spVs, kv8_) : mtp_->qc;
+        qsa::prep_kv_only<<<dim3(2 * qsa::NKV, m), 256, 0, st_>>>(k, v, mtp_->qp, pqc, p->pos + s0, KVS, spill ? sp0 : -1);
+        if (spill)
+            kv_spill_to_host(mtp_->hK, mtp_->hV, mtp_->hKs, mtp_->hVs, sp0, spK, spV, spKs, spVs, m, kv8_, st_);
+        qsa::prep_ik<0><<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(ix, mtp_->qp, mtp_->qc, p->pos + s0, m, KVS);
+        qsa::prep_ik_tail<0><<<1, qsa::ID, 0, st_>>>(ix, mtp_->qc, p->pos + s0, m, KVS);
     }
+    if (pos0 + n == (int)tokens_.size()) bor_restore_async();
 }
 
 }  // namespace scoria
