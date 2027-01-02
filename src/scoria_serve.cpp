@@ -88,7 +88,7 @@ static uint64_t fnv1a_bytes(const void* data, size_t n, uint64_t h = 14695981039
 
 struct KVLayout {
     size_t pos, ng, kv_tok, sc_tok, ik_grp, tail_bytes, per_layer, n_qsa;
-    static KVLayout from(int pos_i, bool kv8, size_t blob_bytes) {
+    static KVLayout from(int pos_i, bool kv8, size_t n_qsa_i) {
         KVLayout L{};
         L.pos = (size_t)pos_i;
         L.ng = L.pos / 4;
@@ -97,7 +97,7 @@ struct KVLayout {
         L.ik_grp = 128 * 2;
         L.tail_bytes = 4 * 128 * 4;
         L.per_layer = 2 * L.pos * L.kv_tok + 2 * L.pos * L.sc_tok + L.ng * L.ik_grp + L.tail_bytes;
-        L.n_qsa = (L.per_layer > 0) ? (blob_bytes / L.per_layer) : 0;
+        L.n_qsa = n_qsa_i;
         return L;
     }
     size_t block_bytes(int blk_tok) const {
@@ -111,96 +111,6 @@ struct KVLayout {
     }
 };
 
-// Extract token block [b*blk_tok .. (b+1)*blk_tok) across all QSA layers from layer-major kv_blob.
-static void extract_kv_block(const uint8_t* kv_blob, const KVLayout& L, int b, int blk_tok, std::vector<uint8_t>& out) {
-    const size_t t0 = (size_t)b * (size_t)blk_tok, g0 = t0 / 4, bg = (size_t)blk_tok / 4;
-    const size_t k_sz = (size_t)blk_tok * L.kv_tok, s_sz = (size_t)blk_tok * L.sc_tok, i_sz = bg * L.ik_grp;
-    out.resize(L.block_bytes(blk_tok));
-    uint8_t* dst = out.data();
-    for (size_t l = 0; l < L.n_qsa; ++l) {
-        const uint8_t* base = kv_blob + l * L.per_layer;
-        const uint8_t* K = base;
-        const uint8_t* V = K + L.pos * L.kv_tok;
-        const uint8_t* Ks = V + L.pos * L.kv_tok;
-        const uint8_t* Vs = Ks + L.pos * L.sc_tok;
-        const uint8_t* Ik = Vs + L.pos * L.sc_tok;
-        std::memcpy(dst, K + t0 * L.kv_tok, k_sz); dst += k_sz;
-        std::memcpy(dst, V + t0 * L.kv_tok, k_sz); dst += k_sz;
-        if (s_sz) {
-            std::memcpy(dst, Ks + t0 * L.sc_tok, s_sz); dst += s_sz;
-            std::memcpy(dst, Vs + t0 * L.sc_tok, s_sz); dst += s_sz;
-        }
-        std::memcpy(dst, Ik + g0 * L.ik_grp, i_sz); dst += i_sz;
-    }
-}
-
-// Scatter a block back into layer-major kv_blob at token block index b.
-static void scatter_kv_block(const uint8_t* src, const KVLayout& L, int b, int blk_tok, uint8_t* kv_blob) {
-    const size_t t0 = (size_t)b * (size_t)blk_tok, g0 = t0 / 4, bg = (size_t)blk_tok / 4;
-    const size_t k_sz = (size_t)blk_tok * L.kv_tok, s_sz = (size_t)blk_tok * L.sc_tok, i_sz = bg * L.ik_grp;
-    for (size_t l = 0; l < L.n_qsa; ++l) {
-        uint8_t* base = kv_blob + l * L.per_layer;
-        uint8_t* K = base;
-        uint8_t* V = K + L.pos * L.kv_tok;
-        uint8_t* Ks = V + L.pos * L.kv_tok;
-        uint8_t* Vs = Ks + L.pos * L.sc_tok;
-        uint8_t* Ik = Vs + L.pos * L.sc_tok;
-        std::memcpy(K + t0 * L.kv_tok, src, k_sz); src += k_sz;
-        std::memcpy(V + t0 * L.kv_tok, src, k_sz); src += k_sz;
-        if (s_sz) {
-            std::memcpy(Ks + t0 * L.sc_tok, src, s_sz); src += s_sz;
-            std::memcpy(Vs + t0 * L.sc_tok, src, s_sz); src += s_sz;
-        }
-        std::memcpy(Ik + g0 * L.ik_grp, src, i_sz); src += i_sz;
-    }
-}
-
-// Extract remainder tokens [n_blk*blk_tok .. pos) + open-group tail across all QSA layers.
-static void extract_kv_tail(const uint8_t* kv_blob, const KVLayout& L, int blk_tok, std::vector<uint8_t>& out) {
-    const size_t t0 = (L.pos / (size_t)blk_tok) * (size_t)blk_tok, g0 = t0 / 4;
-    const size_t rem = L.pos - t0, rem_ng = rem / 4;
-    const size_t k_sz = rem * L.kv_tok, s_sz = rem * L.sc_tok, i_sz = rem_ng * L.ik_grp;
-    out.resize(L.tail_blob_bytes(blk_tok));
-    uint8_t* dst = out.data();
-    for (size_t l = 0; l < L.n_qsa; ++l) {
-        const uint8_t* base = kv_blob + l * L.per_layer;
-        const uint8_t* K = base;
-        const uint8_t* V = K + L.pos * L.kv_tok;
-        const uint8_t* Ks = V + L.pos * L.kv_tok;
-        const uint8_t* Vs = Ks + L.pos * L.sc_tok;
-        const uint8_t* Ik = Vs + L.pos * L.sc_tok;
-        const uint8_t* tail = Ik + L.ng * L.ik_grp;
-        if (k_sz) { std::memcpy(dst, K + t0 * L.kv_tok, k_sz); dst += k_sz; }
-        if (k_sz) { std::memcpy(dst, V + t0 * L.kv_tok, k_sz); dst += k_sz; }
-        if (s_sz) { std::memcpy(dst, Ks + t0 * L.sc_tok, s_sz); dst += s_sz; }
-        if (s_sz) { std::memcpy(dst, Vs + t0 * L.sc_tok, s_sz); dst += s_sz; }
-        if (i_sz) { std::memcpy(dst, Ik + g0 * L.ik_grp, i_sz); dst += i_sz; }
-        std::memcpy(dst, tail, L.tail_bytes); dst += L.tail_bytes;
-    }
-}
-
-// Scatter remainder tokens + open-group tail back into layer-major kv_blob.
-static void scatter_kv_tail(const uint8_t* src, const KVLayout& L, int blk_tok, uint8_t* kv_blob) {
-    const size_t t0 = (L.pos / (size_t)blk_tok) * (size_t)blk_tok, g0 = t0 / 4;
-    const size_t rem = L.pos - t0, rem_ng = rem / 4;
-    const size_t k_sz = rem * L.kv_tok, s_sz = rem * L.sc_tok, i_sz = rem_ng * L.ik_grp;
-    for (size_t l = 0; l < L.n_qsa; ++l) {
-        uint8_t* base = kv_blob + l * L.per_layer;
-        uint8_t* K = base;
-        uint8_t* V = K + L.pos * L.kv_tok;
-        uint8_t* Ks = V + L.pos * L.kv_tok;
-        uint8_t* Vs = Ks + L.pos * L.sc_tok;
-        uint8_t* Ik = Vs + L.pos * L.sc_tok;
-        uint8_t* tail = Ik + L.ng * L.ik_grp;
-        if (k_sz) { std::memcpy(K + t0 * L.kv_tok, src, k_sz); src += k_sz; }
-        if (k_sz) { std::memcpy(V + t0 * L.kv_tok, src, k_sz); src += k_sz; }
-        if (s_sz) { std::memcpy(Ks + t0 * L.sc_tok, src, s_sz); src += s_sz; }
-        if (s_sz) { std::memcpy(Vs + t0 * L.sc_tok, src, s_sz); src += s_sz; }
-        if (i_sz) { std::memcpy(Ik + g0 * L.ik_grp, src, i_sz); src += i_sz; }
-        std::memcpy(tail, src, L.tail_bytes); src += L.tail_bytes;
-    }
-}
-
 static size_t detect_ram_hot_budget() {
     if (const char* e = getenv("SCORIA_CACHE_RAM_HOT_MB"))
         return (size_t)std::max(0, atoi(e)) << 20;
@@ -213,8 +123,9 @@ static size_t detect_ram_hot_budget() {
         fclose(f);
     }
     const size_t gib = mem_kb >> 20;
-    // Keep hot snapshots in RAM (zero SSD reload) on >=48 GiB hosts: 2 GiB default covers 250K int8 Qwen4 turn (~0.8 GiB)
-    return (gib >= 48 ? 2048ull : 512ull) << 20;
+    // Keep hot snapshots & shared blocks in RAM (zero copy / zero SSD reload) on >=48 GiB hosts:
+    // 4 GiB default covers an entire 250K int8 Qwen4 turn (~3.04 GiB) cleanly.
+    return (gib >= 48 ? 4096ull : 512ull) << 20;
 }
 
 struct PrefixCache {
@@ -223,23 +134,30 @@ struct PrefixCache {
         size_t bytes = 0;
         int refcnt = 0;
     };
+    struct RamBlock {
+        scoria::KVBlockPtr data;
+        int64_t last_used = 0;
+        int writing_ref = 0;   // >0 while async SSD writer holds a reference (disk mode)
+        int entry_ref = 0;     // >0 while referenced by RAM-only entries
+    };
     struct Entry {
         uint64_t id = 0;
         int pos = 0;
         std::vector<int> tokens;
-        std::shared_ptr<scoria::HostSnapshot> snap;  // shared immutable snapshot (RAM mode or hot SSD cache)
+        std::shared_ptr<scoria::HostSnapshot> snap;  // shared immutable metadata/blocks (blocks may be evicted in disk mode)
         std::string disk_path;                       // populated once persisted in SSD mode
-        std::vector<uint64_t> blk_hashes;            // content-addressed block refs in SSD mode
-        size_t file_bytes = 0;                       // .sckv size in SSD mode, or snap.bytes() in RAM mode
+        std::vector<uint64_t> blk_hashes;            // content-addressed block refs
+        size_t file_bytes = 0;                       // .sckv size in SSD mode, or snap.bytes_meta() in RAM mode
         int64_t last_used = 0;                       // epoch seconds
         int hits = 0;
         bool pinned = false;                         // exempt from TTL expiry & LRU eviction
-        bool ram_hot = false;                        // kept warm in RAM for instant restore
+        bool ram_hot = false;                        // metadata kept warm in RAM for instant restore
         bool writing = false;                        // background SSD write currently in flight
     };
     struct PendingSave {
         uint64_t id = 0;
         std::shared_ptr<scoria::HostSnapshot> snap;
+        std::vector<uint64_t> bhs;
         bool pin = false;
     };
 
@@ -251,13 +169,15 @@ struct PrefixCache {
     uint64_t pack_sig = 0;
     bool kv8 = false;
     bool has_mtp = false;
-    size_t used_bytes = 0;                 // deduplicated physical SSD bytes (or RAM bytes in RAM mode)
-    size_t ram_hot_bytes = 0;              // bytes held in Entry::snap in SSD mode
+    size_t used_bytes = 0;                 // deduplicated physical SSD bytes (or deduplicated RAM bytes in RAM mode)
+    size_t ram_hot_bytes = 0;              // metadata bytes held in Entry::snap in SSD mode
+    size_t ram_blocks_bytes = 0;           // deduplicated bytes held in ram_blocks
     uint64_t total_hits = 0;
     uint64_t total_reused_tokens = 0;
     uint64_t next_id = 1;
     std::vector<Entry> entries;
     std::unordered_map<uint64_t, BlockInfo> blocks;
+    std::unordered_map<uint64_t, RamBlock> ram_blocks;
 
     mutable std::mutex mu;
     std::condition_variable cv;
@@ -290,10 +210,27 @@ struct PrefixCache {
         return blk_dir + "/" + buf;
     }
 
+    void trim_ram_blocks_locked() {
+        if (!disk_mode()) return;
+        while (ram_blocks_bytes + ram_hot_bytes > ram_hot_budget && !ram_blocks.empty()) {
+            auto victim = ram_blocks.end();
+            for (auto it = ram_blocks.begin(); it != ram_blocks.end(); ++it) {
+                if (it->second.writing_ref > 0) continue;
+                if (blocks.find(it->first) == blocks.end()) continue; // keep until persisted to SSD
+                if (victim == ram_blocks.end() || it->second.last_used < victim->second.last_used) victim = it;
+            }
+            if (victim == ram_blocks.end()) break;
+            const size_t b = victim->second.data ? victim->second.data->size() : 0;
+            ram_blocks_bytes = (ram_blocks_bytes >= b) ? (ram_blocks_bytes - b) : 0;
+            ram_blocks.erase(victim);
+        }
+    }
+
     void trim_ram_hot_locked() {
         if (!disk_mode()) return;
-        while (ram_hot_bytes > ram_hot_budget) {
-            // Drop oldest persisted non-pinned hot snapshot first, then oldest persisted pinned snapshot
+        trim_ram_blocks_locked();
+        while (ram_hot_bytes + ram_blocks_bytes > ram_hot_budget) {
+            // Drop oldest persisted non-pinned hot snapshot metadata first, then oldest persisted pinned snapshot metadata
             size_t victim = entries.size();
             for (int pass = 0; pass < 2 && victim == entries.size(); ++pass) {
                 for (size_t i = 0; i < entries.size(); ++i) {
@@ -305,7 +242,7 @@ struct PrefixCache {
             }
             if (victim == entries.size()) break;
             Entry& v = entries[victim];
-            const size_t b = v.snap->bytes();
+            const size_t b = v.snap->bytes_meta();
             v.snap.reset();
             v.ram_hot = false;
             ram_hot_bytes = (ram_hot_bytes >= b) ? (ram_hot_bytes - b) : 0;
@@ -315,19 +252,41 @@ struct PrefixCache {
     void remove_entry_locked(size_t idx) {
         Entry& e = entries[idx];
         if (!e.disk_path.empty()) std::remove(e.disk_path.c_str());
-        if (disk_mode() && e.ram_hot && e.snap) {
-            const size_t b = e.snap->bytes();
-            ram_hot_bytes = (ram_hot_bytes >= b) ? (ram_hot_bytes - b) : 0;
-        }
-        used_bytes = (used_bytes >= e.file_bytes) ? (used_bytes - e.file_bytes) : 0;
-        for (uint64_t bh : e.blk_hashes) {
-            auto it = blocks.find(bh);
-            if (it != blocks.end()) {
-                it->second.refcnt -= 1;
-                if (it->second.refcnt <= 0) {
-                    std::remove(it->second.path.c_str());
-                    used_bytes = (used_bytes >= it->second.bytes) ? (used_bytes - it->second.bytes) : 0;
-                    blocks.erase(it);
+        if (disk_mode()) {
+            if (e.ram_hot && e.snap) {
+                const size_t b = e.snap->bytes_meta();
+                ram_hot_bytes = (ram_hot_bytes >= b) ? (ram_hot_bytes - b) : 0;
+            }
+            used_bytes = (used_bytes >= e.file_bytes) ? (used_bytes - e.file_bytes) : 0;
+            for (uint64_t bh : e.blk_hashes) {
+                auto it = blocks.find(bh);
+                if (it != blocks.end()) {
+                    it->second.refcnt -= 1;
+                    if (it->second.refcnt <= 0) {
+                        std::remove(it->second.path.c_str());
+                        used_bytes = (used_bytes >= it->second.bytes) ? (used_bytes - it->second.bytes) : 0;
+                        blocks.erase(it);
+                        auto rit = ram_blocks.find(bh);
+                        if (rit != ram_blocks.end() && rit->second.writing_ref == 0) {
+                            const size_t rb = rit->second.data ? rit->second.data->size() : 0;
+                            ram_blocks_bytes = (ram_blocks_bytes >= rb) ? (ram_blocks_bytes - rb) : 0;
+                            ram_blocks.erase(rit);
+                        }
+                    }
+                }
+            }
+        } else {
+            used_bytes = (used_bytes >= e.file_bytes) ? (used_bytes - e.file_bytes) : 0;
+            for (uint64_t bh : e.blk_hashes) {
+                auto rit = ram_blocks.find(bh);
+                if (rit != ram_blocks.end()) {
+                    rit->second.entry_ref -= 1;
+                    if (rit->second.entry_ref <= 0) {
+                        const size_t rb = rit->second.data ? rit->second.data->size() : 0;
+                        ram_blocks_bytes = (ram_blocks_bytes >= rb) ? (ram_blocks_bytes - rb) : 0;
+                        used_bytes = (used_bytes >= rb) ? (used_bytes - rb) : 0;
+                        ram_blocks.erase(rit);
+                    }
                 }
             }
         }
@@ -509,6 +468,7 @@ struct PrefixCache {
         uint64_t best_id = 0;
         std::string disk_path;
         std::shared_ptr<scoria::HostSnapshot> hot;
+        std::vector<uint64_t> bhs;
         bool need_pin_disk = false;
         out_pos = -1;
         {
@@ -533,15 +493,90 @@ struct PrefixCache {
             }
             if (!disk_mode() || (e.ram_hot && e.snap)) {
                 hot = e.snap;
-                if (hot) {
-                    total_hits += 1;
-                    total_reused_tokens += (uint64_t)out_pos;
-                }
+                bhs = e.blk_hashes;
             }
             disk_path = e.disk_path;
         }
         if (need_pin_disk) mark_pinned_on_disk(disk_path);
-        if (hot) return hot;
+
+        // Helper: resolve block vector from ram_blocks first, loading missing blocks from SSD outside lock.
+        auto resolve_blocks = [&](const std::vector<uint64_t>& hashes, int blk_tok, size_t blk_sz,
+                                  std::vector<scoria::KVBlockPtr>& blks) -> bool {
+            const int64_t now = epoch_now();
+            std::vector<size_t> miss;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                blks.resize(hashes.size());
+                for (size_t b = 0; b < hashes.size(); ++b) {
+                    if (blks[b]) continue;
+                    auto rit = ram_blocks.find(hashes[b]);
+                    if (rit != ram_blocks.end() && rit->second.data) {
+                        blks[b] = rit->second.data;
+                        rit->second.last_used = now;
+                    } else {
+                        miss.push_back(b);
+                    }
+                }
+            }
+            if (miss.empty()) return true;
+            if (!disk_mode()) return false;
+            std::vector<std::pair<uint64_t, scoria::KVBlockPtr>> loaded;
+            loaded.reserve(miss.size());
+            for (size_t b : miss) {
+                auto buf = std::make_shared<scoria::RawBytes>();
+                buf->alloc(blk_sz);
+                FILE* bf = fopen(block_path(hashes[b]).c_str(), "rb");
+                if (!bf) return false;
+                const bool bok = fread(buf->data(), 1, blk_sz, bf) == blk_sz;
+                fclose(bf);
+                if (!bok) return false;
+                blks[b] = buf;
+                loaded.emplace_back(hashes[b], buf);
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& [bh, ptr] : loaded) {
+                if (ram_blocks.find(bh) == ram_blocks.end()) {
+                    ram_blocks[bh] = RamBlock{ptr, now, 0, 0};
+                    ram_blocks_bytes += ptr->size();
+                }
+            }
+            trim_ram_blocks_locked();
+            (void)blk_tok;
+            return true;
+        };
+
+        if (hot) {
+            bool all_present = true;
+            for (const auto& blk : hot->kv_blocks) if (!blk) { all_present = false; break; }
+            if (all_present) {
+                std::lock_guard<std::mutex> lk(mu);
+                total_hits += 1;
+                total_reused_tokens += (uint64_t)out_pos;
+                return hot;
+            }
+            const KVLayout L = KVLayout::from(hot->pos, hot->kv8, (size_t)hot->n_qsa);
+            auto full = std::make_shared<scoria::HostSnapshot>();
+            full->pos = hot->pos;
+            full->rope_delta = hot->rope_delta;
+            full->kv8 = hot->kv8;
+            full->has_mtp = hot->has_mtp;
+            full->blk_tok = hot->blk_tok;
+            full->n_qsa = hot->n_qsa;
+            full->tokens = hot->tokens;
+            full->state = hot->state;
+            full->last_res = hot->last_res;
+            full->kv_tail.alloc(hot->kv_tail.size());
+            if (!hot->kv_tail.empty()) std::memcpy(full->kv_tail.data(), hot->kv_tail.data(), hot->kv_tail.size());
+            full->kv_blocks = hot->kv_blocks;
+            if (!resolve_blocks(bhs, hot->blk_tok, L.block_bytes(hot->blk_tok), full->kv_blocks)) {
+                drop_by_id(best_id);
+                return nullptr;
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            total_hits += 1;
+            total_reused_tokens += (uint64_t)out_pos;
+            return full;
+        }
         if (disk_path.empty()) return nullptr;
 
         auto tmp = std::make_shared<scoria::HostSnapshot>();
@@ -559,43 +594,38 @@ struct PrefixCache {
         tmp->rope_delta = hdr.rope_delta;
         tmp->kv8 = hdr.kv8 != 0;
         tmp->has_mtp = hdr.has_mtp != 0;
+        tmp->blk_tok = (int)hdr.blk_tok;
+        tmp->n_qsa = (int)hdr.n_qsa;
         tmp->tokens.resize((size_t)hdr.pos);
-        std::vector<uint64_t> bhs((size_t)hdr.n_blk);
+        std::vector<uint64_t> disk_bhs((size_t)hdr.n_blk);
         tmp->state.resize((size_t)hdr.n_state);
         tmp->last_res.resize((size_t)hdr.n_last_res);
-        std::vector<uint8_t> tail_blob((size_t)hdr.n_tail_blob);
+        tmp->kv_tail.alloc((size_t)hdr.n_tail_blob);
         bool ok = fread(tmp->tokens.data(), sizeof(int), tmp->tokens.size(), f) == tmp->tokens.size() &&
-                  (bhs.empty() || fread(bhs.data(), sizeof(uint64_t), bhs.size(), f) == bhs.size()) &&
+                  (disk_bhs.empty() || fread(disk_bhs.data(), sizeof(uint64_t), disk_bhs.size(), f) == disk_bhs.size()) &&
                   fread(tmp->state.data(), sizeof(float), tmp->state.size(), f) == tmp->state.size() &&
                   fread(tmp->last_res.data(), sizeof(float), tmp->last_res.size(), f) == tmp->last_res.size() &&
-                  fread(tail_blob.data(), 1, tail_blob.size(), f) == tail_blob.size();
+                  (tmp->kv_tail.empty() || fread(tmp->kv_tail.data(), 1, tmp->kv_tail.size(), f) == tmp->kv_tail.size());
         fclose(f);
         if (!ok) { drop_by_id(best_id); return nullptr; }
 
-        KVLayout L = KVLayout::from(hdr.pos, tmp->kv8, 0);
-        L.n_qsa = hdr.n_qsa;
-        if (tail_blob.size() != L.tail_blob_bytes(hdr.blk_tok)) { drop_by_id(best_id); return nullptr; }
-        tmp->kv_blob.resize(L.n_qsa * L.per_layer);
-        std::vector<uint8_t> blk_buf(L.block_bytes(hdr.blk_tok));
-        for (uint32_t b = 0; b < hdr.n_blk; ++b) {
-            FILE* bf = fopen(block_path(bhs[b]).c_str(), "rb");
-            if (!bf) { drop_by_id(best_id); return nullptr; }
-            const bool bok = fread(blk_buf.data(), 1, blk_buf.size(), bf) == blk_buf.size();
-            fclose(bf);
-            if (!bok) { drop_by_id(best_id); return nullptr; }
-            scatter_kv_block(blk_buf.data(), L, (int)b, hdr.blk_tok, tmp->kv_blob.data());
+        const KVLayout L = KVLayout::from(hdr.pos, tmp->kv8, hdr.n_qsa);
+        if (tmp->kv_tail.size() != L.tail_blob_bytes(hdr.blk_tok)) { drop_by_id(best_id); return nullptr; }
+        tmp->kv_blocks.assign(disk_bhs.size(), nullptr);
+        if (!resolve_blocks(disk_bhs, (int)hdr.blk_tok, L.block_bytes(hdr.blk_tok), tmp->kv_blocks)) {
+            drop_by_id(best_id);
+            return nullptr;
         }
-        scatter_kv_tail(tail_blob.data(), L, hdr.blk_tok, tmp->kv_blob.data());
         utime(disk_path.c_str(), nullptr);
         {
             std::lock_guard<std::mutex> lk(mu);
             total_hits += 1;
             total_reused_tokens += (uint64_t)out_pos;
             for (auto& e : entries) {
-                if (e.id == best_id && e.pinned && !e.ram_hot && tmp->bytes() <= ram_hot_budget) {
+                if (e.id == best_id && e.pinned && !e.ram_hot && tmp->bytes_meta() + ram_blocks_bytes <= ram_hot_budget) {
                     e.snap = tmp;
                     e.ram_hot = true;
-                    ram_hot_bytes += tmp->bytes();
+                    ram_hot_bytes += tmp->bytes_meta();
                     trim_ram_hot_locked();
                     break;
                 }
@@ -621,44 +651,38 @@ struct PrefixCache {
                 job = std::move(pending.front());
                 pending.pop_front();
             }
-            persist_ssd(job.id, job.snap, job.pin);
+            persist_ssd(job.id, job.snap, job.bhs, job.pin);
         }
     }
 
-    void persist_ssd(uint64_t id, const std::shared_ptr<scoria::HostSnapshot>& snap, bool pin) {
-        const KVLayout L = KVLayout::from(snap->pos, snap->kv8, snap->kv_blob.size());
-        const int n_blk = snap->pos / CACHE_BLK_TOK;
-        std::vector<uint64_t> bhs((size_t)n_blk);
-        uint64_t rh = pack_sig;
-        const size_t blk_sz = L.block_bytes(CACHE_BLK_TOK);
-        for (int b = 0; b < n_blk; ++b) {
-            rh = fnv1a_bytes(snap->tokens.data() + (size_t)b * CACHE_BLK_TOK, (size_t)CACHE_BLK_TOK * sizeof(int), rh);
-            bhs[b] = rh;
-        }
+    void persist_ssd(uint64_t id, const std::shared_ptr<scoria::HostSnapshot>& snap,
+                     const std::vector<uint64_t>& bhs, bool pin) {
+        const KVLayout L = KVLayout::from(snap->pos, snap->kv8, (size_t)snap->n_qsa);
+        const size_t blk_sz = L.block_bytes(snap->blk_tok);
         std::unordered_set<uint64_t> existing;
         {
             std::lock_guard<std::mutex> lk(mu);
             for (uint64_t bh : bhs) if (blocks.find(bh) != blocks.end()) existing.insert(bh);
         }
-        std::vector<uint8_t> tail_blob;
-        extract_kv_tail(snap->kv_blob.data(), L, CACHE_BLK_TOK, tail_blob);
         const size_t snap_file_sz = sizeof(DiskHeaderV2) + snap->tokens.size() * sizeof(int) +
                                     bhs.size() * sizeof(uint64_t) + snap->state.size() * sizeof(float) +
-                                    snap->last_res.size() * sizeof(float) + tail_blob.size();
+                                    snap->last_res.size() * sizeof(float) + snap->kv_tail.size();
 
-        // Write ONLY blocks not already present on SSD (outside the mutex!)
-        std::vector<uint8_t> blk_buf;
+        // Write ONLY blocks not already present on SSD directly from snap->kv_blocks[b] (zero extra buffer copy!)
         std::vector<uint64_t> newly_written;
         bool write_ok = true;
-        for (int b = 0; b < n_blk; ++b) {
+        for (size_t b = 0; b < bhs.size(); ++b) {
             const uint64_t bh = bhs[b];
             if (existing.count(bh)) continue;
-            extract_kv_block(snap->kv_blob.data(), L, b, CACHE_BLK_TOK, blk_buf);
+            if (!snap->kv_blocks[b] || snap->kv_blocks[b]->size() != blk_sz) {
+                write_ok = false;
+                break;
+            }
             const std::string bp = block_path(bh);
             const std::string btmp = bp + ".tmp";
             FILE* bf = fopen(btmp.c_str(), "wb");
             if (!bf) { write_ok = false; break; }
-            const bool bok = fwrite(blk_buf.data(), 1, blk_buf.size(), bf) == blk_buf.size() && fflush(bf) == 0;
+            const bool bok = fwrite(snap->kv_blocks[b]->data(), 1, blk_sz, bf) == blk_sz && fflush(bf) == 0;
             fclose(bf);
             if (!bok || std::rename(btmp.c_str(), bp.c_str()) != 0) {
                 std::remove(btmp.c_str());
@@ -686,18 +710,18 @@ struct PrefixCache {
                 hdr.kv8 = snap->kv8 ? 1 : 0;
                 hdr.has_mtp = snap->has_mtp ? 1 : 0;
                 hdr.n_qsa = (uint16_t)L.n_qsa;
-                hdr.blk_tok = CACHE_BLK_TOK;
+                hdr.blk_tok = (uint32_t)snap->blk_tok;
                 hdr.n_blk = (uint32_t)bhs.size();
                 hdr.pinned = pin ? 1 : 0;
                 hdr.n_state = snap->state.size();
                 hdr.n_last_res = snap->last_res.size();
-                hdr.n_tail_blob = tail_blob.size();
+                hdr.n_tail_blob = snap->kv_tail.size();
                 bool ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
                           fwrite(snap->tokens.data(), sizeof(int), snap->tokens.size(), f) == snap->tokens.size() &&
                           (bhs.empty() || fwrite(bhs.data(), sizeof(uint64_t), bhs.size(), f) == bhs.size()) &&
                           fwrite(snap->state.data(), sizeof(float), snap->state.size(), f) == snap->state.size() &&
                           fwrite(snap->last_res.data(), sizeof(float), snap->last_res.size(), f) == snap->last_res.size() &&
-                          fwrite(tail_blob.data(), 1, tail_blob.size(), f) == tail_blob.size() &&
+                          (snap->kv_tail.empty() || fwrite(snap->kv_tail.data(), 1, snap->kv_tail.size(), f) == snap->kv_tail.size()) &&
                           fflush(f) == 0;
                 fclose(f);
                 if (!ok || std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
@@ -708,6 +732,10 @@ struct PrefixCache {
         }
 
         std::lock_guard<std::mutex> lk(mu);
+        for (uint64_t bh : bhs) {
+            auto rit = ram_blocks.find(bh);
+            if (rit != ram_blocks.end() && rit->second.writing_ref > 0) rit->second.writing_ref -= 1;
+        }
         size_t ei = entries.size();
         for (size_t i = 0; i < entries.size(); ++i) if (entries[i].id == id) { ei = i; break; }
         size_t new_blk_bytes = 0;
@@ -723,12 +751,11 @@ struct PrefixCache {
                     }
                 }
                 for (uint64_t bh : bhs) blocks[bh].refcnt += 1;
-                // re-find ei in case evict_to_budget_locked shifted indices
                 for (size_t i = 0; i < entries.size(); ++i) {
                     if (entries[i].id == id) {
                         Entry& e = entries[i];
                         e.disk_path = final_path;
-                        e.blk_hashes = std::move(bhs);
+                        e.blk_hashes = bhs;
                         e.file_bytes = snap_file_sz;
                         e.writing = false;
                         used_bytes += e.file_bytes;
@@ -739,7 +766,6 @@ struct PrefixCache {
                 return;
             }
         }
-        // Failure or over budget: clean up newly created unreferenced files and clear writing flag
         for (uint64_t x : newly_written) if (blocks.find(x) == blocks.end()) std::remove(block_path(x).c_str());
         if (!final_path.empty()) std::remove(final_path.c_str());
         if (ei != entries.size()) {
@@ -748,11 +774,53 @@ struct PrefixCache {
         }
     }
 
-    void put(scoria::HostSnapshot&& snap, bool pin = false) {
+    // Decide which 4096-token blocks must be copied from KV store (false = already cached in RAM or SSD!).
+    // Returns false if an identical (pos, tokens) entry already exists (0 ms save!).
+    bool plan_save(const std::vector<int>& tokens, int pos, bool pin,
+                   std::vector<uint64_t>& out_bhs, std::vector<bool>& out_need) {
+        if (!enabled() || pos <= 0 || pos > (int)tokens.size()) return false;
+        std::string pin_disk, utime_path;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            purge_expired_locked();
+            const int64_t now = epoch_now();
+            for (auto& e : entries) {
+                if (e.pos == pos && std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin())) {
+                    e.last_used = now;
+                    if (pin && !e.pinned) { e.pinned = true; pin_disk = e.disk_path; }
+                    if (!e.disk_path.empty()) utime_path = e.disk_path;
+                    // Refresh ram_blocks timestamps too
+                    for (uint64_t bh : e.blk_hashes) {
+                        auto rit = ram_blocks.find(bh);
+                        if (rit != ram_blocks.end()) rit->second.last_used = now;
+                    }
+                    goto found_dup;
+                }
+            }
+            {
+                const int n_blk = pos / CACHE_BLK_TOK;
+                out_bhs.resize((size_t)n_blk);
+                out_need.assign((size_t)n_blk, false);
+                uint64_t rh = pack_sig;
+                for (int b = 0; b < n_blk; ++b) {
+                    rh = fnv1a_bytes(tokens.data() + (size_t)b * CACHE_BLK_TOK, (size_t)CACHE_BLK_TOK * sizeof(int), rh);
+                    out_bhs[b] = rh;
+                    const bool in_ram = ram_blocks.find(rh) != ram_blocks.end();
+                    const bool on_disk = disk_mode() && (blocks.find(rh) != blocks.end());
+                    out_need[b] = !(in_ram || on_disk);
+                }
+                return true;
+            }
+        }
+    found_dup:
+        if (!pin_disk.empty()) mark_pinned_on_disk(pin_disk);
+        if (!utime_path.empty()) utime(utime_path.c_str(), nullptr);
+        return false;
+    }
+
+    void put(scoria::HostSnapshot&& snap, const std::vector<uint64_t>& bhs, bool pin = false) {
         if (!enabled() || snap.pos <= 0) return;
-        std::string pin_disk;
-        bool need_utime = false;
-        std::string utime_path;
+        std::string pin_disk, utime_path;
         {
             std::lock_guard<std::mutex> lk(mu);
             purge_expired_locked();
@@ -761,57 +829,97 @@ struct PrefixCache {
                 if (e.pos == snap.pos && e.tokens == snap.tokens) {
                     e.last_used = now;
                     if (pin && !e.pinned) { e.pinned = true; pin_disk = e.disk_path; }
-                    if (!e.disk_path.empty()) { need_utime = true; utime_path = e.disk_path; }
-                    break;
+                    if (!e.disk_path.empty()) utime_path = e.disk_path;
+                    goto dup_done;
                 }
             }
-            if (!need_utime && pin_disk.empty()) {
-                // Verify we didn't match an existing entry above
-                bool dup = false;
-                for (const auto& e : entries) if (e.pos == snap.pos && e.tokens == snap.tokens) { dup = true; break; }
-                if (!dup) {
-                    auto sp = std::make_shared<scoria::HostSnapshot>(std::move(snap));
-                    const size_t sz = sp->bytes();
-                    if (!disk_mode()) {
-                        if (sz > budget_bytes) return;
-                        evict_to_budget_locked(sz);
-                        if (!pin && used_bytes + sz > budget_bytes) return;
-                        Entry e;
-                        e.id = next_id++;
-                        e.pos = sp->pos;
-                        e.tokens = sp->tokens;
-                        e.file_bytes = sz;
-                        e.snap = std::move(sp);
-                        e.last_used = now;
-                        e.pinned = pin;
-                        e.ram_hot = true;
-                        used_bytes += e.file_bytes;
-                        entries.push_back(std::move(e));
+            {
+                auto sp = std::make_shared<scoria::HostSnapshot>(std::move(snap));
+                const size_t n_blk = std::min(sp->kv_blocks.size(), bhs.size());
+                // Deduplicate & share blocks through ram_blocks pool (zero copy!)
+                size_t new_ram_blk_bytes = 0;
+                for (size_t b = 0; b < n_blk; ++b) {
+                    const uint64_t bh = bhs[b];
+                    auto rit = ram_blocks.find(bh);
+                    if (rit != ram_blocks.end() && rit->second.data) {
+                        sp->kv_blocks[b] = rit->second.data;
+                        rit->second.last_used = now;
+                    } else if (sp->kv_blocks[b]) {
+                        new_ram_blk_bytes += sp->kv_blocks[b]->size();
+                        ram_blocks[bh] = RamBlock{sp->kv_blocks[b], now, 0, 0};
+                        ram_blocks_bytes += sp->kv_blocks[b]->size();
+                    }
+                }
+                const size_t meta_sz = sp->bytes_meta();
+                if (!disk_mode()) {
+                    const size_t delta_sz = meta_sz + new_ram_blk_bytes;
+                    if (delta_sz > budget_bytes) {
+                        // Roll back newly inserted unreferenced blocks
+                        for (size_t b = 0; b < n_blk; ++b) {
+                            auto rit = ram_blocks.find(bhs[b]);
+                            if (rit != ram_blocks.end() && rit->second.entry_ref == 0 && rit->second.writing_ref == 0) {
+                                ram_blocks_bytes -= rit->second.data->size();
+                                ram_blocks.erase(rit);
+                            }
+                        }
                         return;
                     }
-                    // Async SSD mode: publish immediately as RAM-hot so the next turn hits RAM with zero stall,
-                    // then enqueue background SSD persistence (no copy — shared_ptr!).
+                    evict_to_budget_locked(delta_sz);
+                    if (!pin && used_bytes + delta_sz > budget_bytes) {
+                        for (size_t b = 0; b < n_blk; ++b) {
+                            auto rit = ram_blocks.find(bhs[b]);
+                            if (rit != ram_blocks.end() && rit->second.entry_ref == 0 && rit->second.writing_ref == 0) {
+                                ram_blocks_bytes -= rit->second.data->size();
+                                ram_blocks.erase(rit);
+                            }
+                        }
+                        return;
+                    }
+                    for (size_t b = 0; b < n_blk; ++b) {
+                        auto rit = ram_blocks.find(bhs[b]);
+                        if (rit != ram_blocks.end()) rit->second.entry_ref += 1;
+                    }
                     Entry e;
                     e.id = next_id++;
                     e.pos = sp->pos;
                     e.tokens = sp->tokens;
-                    e.snap = sp;
-                    e.ram_hot = true;
-                    e.writing = true;
+                    e.blk_hashes = bhs;
+                    e.file_bytes = meta_sz;
+                    e.snap = std::move(sp);
                     e.last_used = now;
                     e.pinned = pin;
-                    ram_hot_bytes += sz;
+                    e.ram_hot = true;
+                    used_bytes += delta_sz;
                     entries.push_back(std::move(e));
-                    trim_ram_hot_locked();
-                    pending.push_back(PendingSave{entries.back().id, sp, pin});
-                    start_writer_locked();
-                    cv.notify_one();
                     return;
                 }
+                // Async SSD mode: pin live blocks against eviction while writer persists them
+                for (size_t b = 0; b < n_blk; ++b) {
+                    auto rit = ram_blocks.find(bhs[b]);
+                    if (rit != ram_blocks.end()) rit->second.writing_ref += 1;
+                }
+                Entry e;
+                e.id = next_id++;
+                e.pos = sp->pos;
+                e.tokens = sp->tokens;
+                e.blk_hashes = bhs;
+                e.snap = sp;
+                e.ram_hot = true;
+                e.writing = true;
+                e.last_used = now;
+                e.pinned = pin;
+                ram_hot_bytes += meta_sz;
+                entries.push_back(std::move(e));
+                trim_ram_hot_locked();
+                pending.push_back(PendingSave{entries.back().id, sp, bhs, pin});
+                start_writer_locked();
+                cv.notify_one();
+                return;
             }
         }
+    dup_done:
         if (!pin_disk.empty()) mark_pinned_on_disk(pin_disk);
-        if (need_utime) utime(utime_path.c_str(), nullptr);
+        if (!utime_path.empty()) utime(utime_path.c_str(), nullptr);
     }
 };
 
@@ -1397,6 +1505,18 @@ int main(int argc, char** argv) {
                 }
             }
             const int want = lcp;
+            auto restore_host_snap = [&](const std::shared_ptr<const scoria::HostSnapshot>& host_snap) {
+                int skip_blks = 0;
+                if (!has_vis && live_vis_hashes.empty()) {
+                    const auto& live_tok = m.tokens();
+                    const int lim = std::min((int)live_tok.size(), host_snap->pos);
+                    int match = 0;
+                    while (match < lim && live_tok[match] == host_snap->tokens[match]) ++match;
+                    skip_blks = match / host_snap->blk_tok;
+                }
+                m.restore_host(*host_snap, skip_blks);
+                live_vis_hashes.clear();
+            };
             if (want != m.pos()) {
                 const int sp = m.snapshot_pos(0);
                 bool gpu_ok = (sp >= 0 && sp <= n_prompt - 1 && (int)snap_tokens.size() >= sp);
@@ -1415,8 +1535,7 @@ int main(int argc, char** argv) {
                 int host_pos = -1;
                 auto host_snap = cache.enabled() ? cache.try_load_best(prompt, host_max_reuse, gpu_pos, host_pos) : nullptr;
                 if (host_snap) {
-                    m.restore_host(*host_snap);
-                    live_vis_hashes.clear();
+                    restore_host_snap(host_snap);
                 } else if (gpu_ok) {
                     m.restore(0);
                     live_vis_hashes = snap_vis_hashes;
@@ -1424,6 +1543,11 @@ int main(int argc, char** argv) {
                     m.reset();
                     live_vis_hashes.clear();
                 }
+            } else if (cache.enabled()) {
+                // Also consult PrefixCache on cold start (0 == 0) or when a longer cached prefix beats live state.
+                int host_pos = -1;
+                auto host_snap = cache.try_load_best(prompt, host_max_reuse, m.pos(), host_pos);
+                if (host_snap) restore_host_snap(host_snap);
             }
             const int reused = m.pos();
             if (has_vis) {
@@ -1456,7 +1580,10 @@ int main(int argc, char** argv) {
             }
             const int first = gen.prefill(prompt, reused, S, checkpoints, [&](int cp_pos) {
                 const bool is_hint = std::find(hints.begin(), hints.end(), cp_pos) != hints.end();
-                cache.put(m.save_host(), is_hint);
+                std::vector<uint64_t> bhs;
+                std::vector<bool> need;
+                if (cache.plan_save(m.tokens(), m.pos(), is_hint, bhs, need))
+                    cache.put(m.save_host(-1, need, CACHE_BLK_TOK), bhs, is_hint);
             });
             if (has_vis) m.clear_vision_input();
             m.snapshot(0);
@@ -1509,7 +1636,19 @@ int main(int argc, char** argv) {
                         st.rounds, st.t_verify, st.t_commit, st.t_chain, st.rounds ? st.t_chain / st.rounds : 0.0);
             printf("D %s %d %.1f %d %d %d\n", reason, st.n_gen, st.decode_ms, st.rounds, st.drafted, st.accepted);
             fflush(stdout);
-            if (save_prompt && m.snapshot_pos(0) == n_prompt) cache.put(m.save_host(0));
+            if (save_prompt && m.snapshot_pos(0) == n_prompt) {
+                auto t_sv = std::chrono::steady_clock::now();
+                std::vector<uint64_t> bhs;
+                std::vector<bool> need;
+                size_t n_copied = 0;
+                if (cache.plan_save(prompt, n_prompt, false, bhs, need)) {
+                    for (bool x : need) if (x) ++n_copied;
+                    cache.put(m.save_host(0, need, CACHE_BLK_TOK), bhs, false);
+                }
+                if (getenv("SCORIA_VERBOSE"))
+                    fprintf(stderr, "prefix-cache save pos=%d blocks=%zu/%zu in %.1f ms\n",
+                            n_prompt, n_copied, need.size(), ms_since(t_sv));
+            }
             if (getenv("SCORIA_VERBOSE"))
                 fprintf(stderr, "spec: verify %.1f commit %.1f catch-up %.1f chain %.1f ms over %d rounds\n", st.t_verify,
                         st.t_commit, st.t_catch, st.t_chain, st.rounds);

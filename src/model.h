@@ -82,17 +82,37 @@ inline bool apply_profile(const std::string& name, ModelOptions& opt,
     return false;
 }
 
+struct RawBytes {
+    std::unique_ptr<uint8_t[]> ptr;
+    size_t sz = 0;
+    void alloc(size_t n) { ptr = n ? std::unique_ptr<uint8_t[]>(new uint8_t[n]) : nullptr; sz = n; }
+    uint8_t* data() { return ptr.get(); }
+    const uint8_t* data() const { return ptr.get(); }
+    size_t size() const { return sz; }
+    bool empty() const { return sz == 0; }
+};
+using KVBlockPtr = std::shared_ptr<const RawBytes>;
+
 struct HostSnapshot {
+    static constexpr int BLK_TOK = 4096;
     int pos = 0;
     int rope_delta = 0;
     bool kv8 = false;
     bool has_mtp = false;
+    int blk_tok = BLK_TOK;
+    int n_qsa = 0;
     std::vector<int> tokens;
     std::vector<float> state;       // GDN conv[0], conv[1], rec + PLE state (~66 MB)
     std::vector<float> last_res;    // b_.res[0] (8192 floats = 32 KB)
-    std::vector<uint8_t> kv_blob;   // QSA (+ optional MTP) K/V/(Ks/Vs)/Ik/tail for [0 .. pos)
+    std::vector<KVBlockPtr> kv_blocks; // [pos / blk_tok], each in exact .blk layer-major format (may be null if on SSD)
+    RawBytes kv_tail;               // remainder [n_blk*blk_tok .. pos) + open-group tails across all n_qsa layers
+    size_t bytes_meta() const {
+        return state.size() * 4 + last_res.size() * 4 + kv_tail.size() + tokens.size() * 4;
+    }
     size_t bytes() const {
-        return state.size() * 4 + last_res.size() * 4 + kv_blob.size() + tokens.size() * 4;
+        size_t total = bytes_meta();
+        for (const auto& b : kv_blocks) if (b) total += b->size();
+        return total;
     }
 };
 
@@ -122,8 +142,8 @@ public:
     // slot >= 0 builds it for snapshot(slot)'s position instead of the live one: the KV below that position is
     // append-only, and snapshot() also keeps the parts decode overwrites (QSA tails, last residual), so the
     // server can save the prompt's state after the reply has gone out.
-    HostSnapshot save_host(int slot = -1) const;
-    void restore_host(const HostSnapshot& snap);
+    HostSnapshot save_host(int slot = -1, const std::vector<bool>& need_block = {}, int blk_tok = HostSnapshot::BLK_TOK) const;
+    void restore_host(const HostSnapshot& snap, int skip_kv_blocks = 0);
     // Vision input hooks: override embed_tokens for IMAGE_TOKEN_ID (248056) and supply 3D mRoPE positions.
     static constexpr int IMAGE_TOKEN_ID = 248056;
     void set_vision_input(const float* img_embeds, int n_img_tokens, const int* pos3, int n_pos3, int rope_delta);

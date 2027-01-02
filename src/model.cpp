@@ -949,7 +949,7 @@ void Model::restore(int slot) {
     logits_valid_ = false;
 }
 
-HostSnapshot Model::save_host(int slot) const {
+HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int blk_tok) const {
     join_commit();
     const Snap* sl = nullptr;
     if (slot >= 0) {
@@ -957,11 +957,15 @@ HostSnapshot Model::save_host(int slot) const {
             throw std::runtime_error("save_host: empty slot");
         sl = &snaps_[slot];
     }
+    if (blk_tok <= 0 || (blk_tok % qsa::GS) != 0)
+        throw std::runtime_error("save_host: bad blk_tok");
+
     HostSnapshot snap;
     snap.pos = sl ? sl->pos : (int)tokens_.size();
     snap.rope_delta = sl ? sl->rope_delta : rope_delta_;
     snap.kv8 = kv8_;
     snap.has_mtp = (mtp_ != nullptr);
+    snap.blk_tok = blk_tok;
     snap.tokens.assign(tokens_.begin(), tokens_.begin() + snap.pos);
 
     // 1. Recurrent states (GDN conv[0..1], rec + PLE state)
@@ -982,62 +986,113 @@ HostSnapshot Model::save_host(int slot) const {
         HIPCHECK(hipMemcpyAsync(snap.last_res.data(), sl ? sl->res : b_.res, hc::HD * 4, hipMemcpyDeviceToHost, st_));
     }
 
-    // 3. QSA (+ optional MTP) KV caches for positions [0 .. pos)
-    const size_t pos = (size_t)snap.pos;
-    const size_t ng = pos / qsa::GS;
-    const size_t kv_bytes = kv8_ ? (pos * qsa::NKV * qsa::HD) : (pos * qsa::NKV * qsa::HD * 2);
-    const size_t sc_bytes = kv8_ ? (pos * qsa::NKV * qsa::KVNG * 2) : 0;
-    const size_t ik_bytes = ng * qsa::ID * 2;
-    const size_t tail_bytes = (size_t)qsa::GS * qsa::ID * 4;
-    const size_t per_layer = 2 * kv_bytes + 2 * sc_bytes + ik_bytes + tail_bytes;
-
+    // 3. Block-native QSA (+ optional MTP) KV caches for positions [0 .. pos).
+    //    Each block matches the exact SCKV0002 .blk layer-major format byte-for-byte.
     std::vector<const LayerW*> qsa_layers;
     for (const auto* w : L_) if (!w->gdn) qsa_layers.push_back(w);
     if (mtp_) qsa_layers.push_back(mtp_);
+    snap.n_qsa = (int)qsa_layers.size();
 
-    snap.kv_blob.resize(qsa_layers.size() * per_layer);
-    uint8_t* dst = snap.kv_blob.data();
+    const size_t pos = (size_t)snap.pos;
+    const size_t bt = (size_t)blk_tok;
+    const size_t n_blk = pos / bt;
+    const size_t rem = pos - n_blk * bt;
+    const size_t bg = bt / qsa::GS;
+    const size_t rem_ng = rem / qsa::GS;
+    const size_t kv_tok = kv8_ ? (size_t)(qsa::NKV * qsa::HD) : (size_t)(qsa::NKV * qsa::HD * 2);
+    const size_t sc_tok = kv8_ ? (size_t)(qsa::NKV * qsa::KVNG * 2) : 0;
+    const size_t ik_grp = (size_t)qsa::ID * 2;
+    const size_t tail_bytes = (size_t)qsa::GS * qsa::ID * 4;
+    const size_t blk_k_sz = bt * kv_tok, blk_s_sz = bt * sc_tok, blk_i_sz = bg * ik_grp;
+    const size_t blk_bytes = qsa_layers.size() * (2 * blk_k_sz + 2 * blk_s_sz + blk_i_sz);
+    const size_t rem_k_sz = rem * kv_tok, rem_s_sz = rem * sc_tok, rem_i_sz = rem_ng * ik_grp;
+    const size_t tail_blob_bytes = qsa_layers.size() * (2 * rem_k_sz + 2 * rem_s_sz + rem_i_sz + tail_bytes);
+
     struct CopyJob { uint8_t* dst; const void* src; size_t bytes; };
     std::vector<CopyJob> host_jobs;
-    for (size_t li = 0; li < qsa_layers.size(); ++li) {
-        const LayerW* w = qsa_layers[li];
-        if (kv8_) {
-            if (kv_bytes) {
+
+    snap.kv_blocks.resize(n_blk);
+    for (size_t b = 0; b < n_blk; ++b) {
+        if (!need_block.empty() && (b >= need_block.size() || !need_block[b])) continue;
+        auto blk = std::make_shared<RawBytes>();
+        blk->alloc(blk_bytes);   // uninitialized — avoids zero-filling gigabytes!
+        uint8_t* dst = blk->data();
+        const size_t t0 = b * bt;
+        const size_t g0 = b * bg;
+        for (size_t li = 0; li < qsa_layers.size(); ++li) {
+            const LayerW* w = qsa_layers[li];
+            if (kv8_) {
                 if (kv_stream_) {
-                    host_jobs.push_back({dst, w->qc.H_K8, kv_bytes}); dst += kv_bytes;
-                    host_jobs.push_back({dst, w->qc.H_V8, kv_bytes}); dst += kv_bytes;
-                    host_jobs.push_back({dst, w->qc.H_Ks, sc_bytes}); dst += sc_bytes;
-                    host_jobs.push_back({dst, w->qc.H_Vs, sc_bytes}); dst += sc_bytes;
+                    host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K8 + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
+                    host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V8 + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
+                    host_jobs.push_back({dst, (const uint8_t*)w->qc.H_Ks + t0 * sc_tok, blk_s_sz}); dst += blk_s_sz;
+                    host_jobs.push_back({dst, (const uint8_t*)w->qc.H_Vs + t0 * sc_tok, blk_s_sz}); dst += blk_s_sz;
                 } else {
-                    HIPCHECK(hipMemcpyAsync(dst, w->qc.K8, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
-                    HIPCHECK(hipMemcpyAsync(dst, w->qc.V8, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
-                    HIPCHECK(hipMemcpyAsync(dst, w->qc.Ks, sc_bytes, hipMemcpyDeviceToHost, st_)); dst += sc_bytes;
-                    HIPCHECK(hipMemcpyAsync(dst, w->qc.Vs, sc_bytes, hipMemcpyDeviceToHost, st_)); dst += sc_bytes;
+                    HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.K8 + t0 * kv_tok, blk_k_sz, hipMemcpyDeviceToHost, st_)); dst += blk_k_sz;
+                    HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.V8 + t0 * kv_tok, blk_k_sz, hipMemcpyDeviceToHost, st_)); dst += blk_k_sz;
+                    HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Ks + t0 * sc_tok, blk_s_sz, hipMemcpyDeviceToHost, st_)); dst += blk_s_sz;
+                    HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Vs + t0 * sc_tok, blk_s_sz, hipMemcpyDeviceToHost, st_)); dst += blk_s_sz;
+                }
+            } else {
+                if (kv_stream_) {
+                    host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
+                    host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V + t0 * kv_tok, blk_k_sz}); dst += blk_k_sz;
+                } else {
+                    HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.K + t0 * kv_tok, blk_k_sz, hipMemcpyDeviceToHost, st_)); dst += blk_k_sz;
+                    HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.V + t0 * kv_tok, blk_k_sz, hipMemcpyDeviceToHost, st_)); dst += blk_k_sz;
                 }
             }
-        } else {
-            if (kv_bytes) {
-                if (kv_stream_) {
-                    host_jobs.push_back({dst, w->qc.H_K, kv_bytes}); dst += kv_bytes;
-                    host_jobs.push_back({dst, w->qc.H_V, kv_bytes}); dst += kv_bytes;
-                } else {
-                    HIPCHECK(hipMemcpyAsync(dst, w->qc.K, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
-                    HIPCHECK(hipMemcpyAsync(dst, w->qc.V, kv_bytes, hipMemcpyDeviceToHost, st_)); dst += kv_bytes;
-                }
-            }
+            HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Ik + g0 * ik_grp, blk_i_sz, hipMemcpyDeviceToHost, st_));
+            dst += blk_i_sz;
         }
-        if (ik_bytes) {
-            HIPCHECK(hipMemcpyAsync(dst, w->qc.Ik, ik_bytes, hipMemcpyDeviceToHost, st_)); dst += ik_bytes;
-        }
-        HIPCHECK(hipMemcpyAsync(dst, sl ? sl->tails[li] : w->qc.tail, tail_bytes, hipMemcpyDeviceToHost, st_));
-        dst += tail_bytes;
+        snap.kv_blocks[b] = std::move(blk);
     }
+
+    snap.kv_tail.alloc(tail_blob_bytes);
+    {
+        uint8_t* dst = snap.kv_tail.data();
+        const size_t t0 = n_blk * bt;
+        const size_t g0 = n_blk * bg;
+        for (size_t li = 0; li < qsa_layers.size(); ++li) {
+            const LayerW* w = qsa_layers[li];
+            if (rem) {
+                if (kv8_) {
+                    if (kv_stream_) {
+                        host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K8 + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
+                        host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V8 + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
+                        host_jobs.push_back({dst, (const uint8_t*)w->qc.H_Ks + t0 * sc_tok, rem_s_sz}); dst += rem_s_sz;
+                        host_jobs.push_back({dst, (const uint8_t*)w->qc.H_Vs + t0 * sc_tok, rem_s_sz}); dst += rem_s_sz;
+                    } else {
+                        HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.K8 + t0 * kv_tok, rem_k_sz, hipMemcpyDeviceToHost, st_)); dst += rem_k_sz;
+                        HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.V8 + t0 * kv_tok, rem_k_sz, hipMemcpyDeviceToHost, st_)); dst += rem_k_sz;
+                        HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Ks + t0 * sc_tok, rem_s_sz, hipMemcpyDeviceToHost, st_)); dst += rem_s_sz;
+                        HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Vs + t0 * sc_tok, rem_s_sz, hipMemcpyDeviceToHost, st_)); dst += rem_s_sz;
+                    }
+                } else {
+                    if (kv_stream_) {
+                        host_jobs.push_back({dst, (const uint8_t*)w->qc.H_K + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
+                        host_jobs.push_back({dst, (const uint8_t*)w->qc.H_V + t0 * kv_tok, rem_k_sz}); dst += rem_k_sz;
+                    } else {
+                        HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.K + t0 * kv_tok, rem_k_sz, hipMemcpyDeviceToHost, st_)); dst += rem_k_sz;
+                        HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.V + t0 * kv_tok, rem_k_sz, hipMemcpyDeviceToHost, st_)); dst += rem_k_sz;
+                    }
+                }
+            }
+            if (rem_i_sz) {
+                HIPCHECK(hipMemcpyAsync(dst, (const uint8_t*)w->qc.Ik + g0 * ik_grp, rem_i_sz, hipMemcpyDeviceToHost, st_));
+                dst += rem_i_sz;
+            }
+            HIPCHECK(hipMemcpyAsync(dst, sl ? sl->tails[li] : w->qc.tail, tail_bytes, hipMemcpyDeviceToHost, st_));
+            dst += tail_bytes;
+        }
+    }
+
     HIPCHECK(hipStreamSynchronize(st_));
     if (!host_jobs.empty()) {
-        // Parallel CPU memcpy for mapped host KV (avoids serializing gigabytes through the HIP stream)
+        // Parallel CPU memcpy for mapped host KV (4 MiB slices so even a single 49 MiB block uses 8 threads)
         struct Slice { uint8_t* dst; const uint8_t* src; size_t bytes; };
         std::vector<Slice> slices;
-        constexpr size_t CH = 8ull << 20;
+        constexpr size_t CH = 4ull << 20;
         for (const auto& j : host_jobs) {
             for (size_t o = 0; o < j.bytes; o += CH)
                 slices.push_back({j.dst + o, (const uint8_t*)j.src + o, std::min(CH, j.bytes - o)});
@@ -1064,10 +1119,11 @@ HostSnapshot Model::save_host(int slot) const {
     return snap;
 }
 
-void Model::restore_host(const HostSnapshot& snap) {
+void Model::restore_host(const HostSnapshot& snap, int skip_kv_blocks) {
     join_commit();
     if (snap.kv8 != kv8_) throw std::runtime_error("restore_host: kv format mismatch");
     if (snap.pos < 0 || snap.pos > opt_.max_ctx) throw std::runtime_error("restore_host: pos out of range");
+    if (snap.blk_tok <= 0 || (snap.blk_tok % qsa::GS) != 0) throw std::runtime_error("restore_host: bad blk_tok");
 
     const auto bufs = state_bufs();
     size_t need_f = 0;
@@ -1082,56 +1138,109 @@ void Model::restore_host(const HostSnapshot& snap) {
         HIPCHECK(hipMemcpyAsync(b_.res, snap.last_res.data(), hc::HD * 4, hipMemcpyHostToDevice, st_));
     }
 
-    const size_t pos = (size_t)snap.pos;
-    const size_t ng = pos / qsa::GS;
-    const size_t kv_bytes = kv8_ ? (pos * qsa::NKV * qsa::HD) : (pos * qsa::NKV * qsa::HD * 2);
-    const size_t sc_bytes = kv8_ ? (pos * qsa::NKV * qsa::KVNG * 2) : 0;
-    const size_t ik_bytes = ng * qsa::ID * 2;
-    const size_t tail_bytes = (size_t)qsa::GS * qsa::ID * 4;
-
     std::vector<LayerW*> qsa_layers;
     for (auto* w : L_) if (!w->gdn) qsa_layers.push_back(w);
     if (mtp_ && snap.has_mtp) qsa_layers.push_back(mtp_);
+    const size_t n_qsa_snap = (size_t)snap.n_qsa;
+    if (n_qsa_snap < qsa_layers.size()) throw std::runtime_error("restore_host: layer count mismatch");
 
-    const uint8_t* src = snap.kv_blob.data();
+    const size_t pos = (size_t)snap.pos;
+    const size_t bt = (size_t)snap.blk_tok;
+    const size_t n_blk = pos / bt;
+    const size_t rem = pos - n_blk * bt;
+    const size_t bg = bt / qsa::GS;
+    const size_t rem_ng = rem / qsa::GS;
+    const size_t kv_tok = kv8_ ? (size_t)(qsa::NKV * qsa::HD) : (size_t)(qsa::NKV * qsa::HD * 2);
+    const size_t sc_tok = kv8_ ? (size_t)(qsa::NKV * qsa::KVNG * 2) : 0;
+    const size_t ik_grp = (size_t)qsa::ID * 2;
+    const size_t tail_bytes = (size_t)qsa::GS * qsa::ID * 4;
+    const size_t blk_k_sz = bt * kv_tok, blk_s_sz = bt * sc_tok, blk_i_sz = bg * ik_grp;
+    const size_t blk_bytes = n_qsa_snap * (2 * blk_k_sz + 2 * blk_s_sz + blk_i_sz);
+    const size_t rem_k_sz = rem * kv_tok, rem_s_sz = rem * sc_tok, rem_i_sz = rem_ng * ik_grp;
+    const size_t tail_blob_bytes = n_qsa_snap * (2 * rem_k_sz + 2 * rem_s_sz + rem_i_sz + tail_bytes);
+    if (snap.kv_blocks.size() != n_blk || snap.kv_tail.size() != tail_blob_bytes)
+        throw std::runtime_error("restore_host: kv blob size mismatch");
+
     struct CopyJob { uint8_t* dst; const uint8_t* src; size_t bytes; };
     std::vector<CopyJob> host_jobs;
-    for (LayerW* w : qsa_layers) {
-        if (kv8_) {
-            if (kv_bytes) {
+
+    const size_t b0 = (size_t)std::max(0, std::min<int>(skip_kv_blocks, (int)n_blk));
+    for (size_t b = b0; b < n_blk; ++b) {
+        if (!snap.kv_blocks[b] || snap.kv_blocks[b]->size() != blk_bytes)
+            throw std::runtime_error("restore_host: missing kv block");
+        const uint8_t* src = snap.kv_blocks[b]->data();
+        const size_t t0 = b * bt;
+        const size_t g0 = b * bg;
+        for (size_t li = 0; li < qsa_layers.size(); ++li) {
+            LayerW* w = qsa_layers[li];
+            if (kv8_) {
                 if (kv_stream_) {
-                    host_jobs.push_back({(uint8_t*)w->qc.H_K8, src, kv_bytes}); src += kv_bytes;
-                    host_jobs.push_back({(uint8_t*)w->qc.H_V8, src, kv_bytes}); src += kv_bytes;
-                    host_jobs.push_back({(uint8_t*)w->qc.H_Ks, src, sc_bytes}); src += sc_bytes;
-                    host_jobs.push_back({(uint8_t*)w->qc.H_Vs, src, sc_bytes}); src += sc_bytes;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_K8 + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_V8 + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_Ks + t0 * sc_tok, src, blk_s_sz}); src += blk_s_sz;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_Vs + t0 * sc_tok, src, blk_s_sz}); src += blk_s_sz;
                 } else {
-                    HIPCHECK(hipMemcpyAsync(w->qc.K8, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
-                    HIPCHECK(hipMemcpyAsync(w->qc.V8, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
-                    HIPCHECK(hipMemcpyAsync(w->qc.Ks, src, sc_bytes, hipMemcpyHostToDevice, st_)); src += sc_bytes;
-                    HIPCHECK(hipMemcpyAsync(w->qc.Vs, src, sc_bytes, hipMemcpyHostToDevice, st_)); src += sc_bytes;
+                    HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.K8 + t0 * kv_tok, src, blk_k_sz, hipMemcpyHostToDevice, st_)); src += blk_k_sz;
+                    HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.V8 + t0 * kv_tok, src, blk_k_sz, hipMemcpyHostToDevice, st_)); src += blk_k_sz;
+                    HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Ks + t0 * sc_tok, src, blk_s_sz, hipMemcpyHostToDevice, st_)); src += blk_s_sz;
+                    HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Vs + t0 * sc_tok, src, blk_s_sz, hipMemcpyHostToDevice, st_)); src += blk_s_sz;
+                }
+            } else {
+                if (kv_stream_) {
+                    host_jobs.push_back({(uint8_t*)w->qc.H_K + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
+                    host_jobs.push_back({(uint8_t*)w->qc.H_V + t0 * kv_tok, src, blk_k_sz}); src += blk_k_sz;
+                } else {
+                    HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.K + t0 * kv_tok, src, blk_k_sz, hipMemcpyHostToDevice, st_)); src += blk_k_sz;
+                    HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.V + t0 * kv_tok, src, blk_k_sz, hipMemcpyHostToDevice, st_)); src += blk_k_sz;
                 }
             }
-            if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
-        } else {
-            if (kv_bytes) {
-                if (kv_stream_) {
-                    host_jobs.push_back({(uint8_t*)w->qc.H_K, src, kv_bytes}); src += kv_bytes;
-                    host_jobs.push_back({(uint8_t*)w->qc.H_V, src, kv_bytes}); src += kv_bytes;
-                } else {
-                    HIPCHECK(hipMemcpyAsync(w->qc.K, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
-                    HIPCHECK(hipMemcpyAsync(w->qc.V, src, kv_bytes, hipMemcpyHostToDevice, st_)); src += kv_bytes;
-                }
-            }
-            if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
+            HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Ik + g0 * ik_grp, src, blk_i_sz, hipMemcpyHostToDevice, st_));
+            src += blk_i_sz;
         }
-        if (ik_bytes) {
-            HIPCHECK(hipMemcpyAsync(w->qc.Ik, src, ik_bytes, hipMemcpyHostToDevice, st_)); src += ik_bytes;
-        }
-        HIPCHECK(hipMemcpyAsync(w->qc.tail, src, tail_bytes, hipMemcpyHostToDevice, st_)); src += tail_bytes;
     }
+
+    {
+        const uint8_t* src = snap.kv_tail.data();
+        const size_t t0 = n_blk * bt;
+        const size_t g0 = n_blk * bg;
+        for (size_t li = 0; li < qsa_layers.size(); ++li) {
+            LayerW* w = qsa_layers[li];
+            if (rem) {
+                if (kv8_) {
+                    if (kv_stream_) {
+                        host_jobs.push_back({(uint8_t*)w->qc.H_K8 + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
+                        host_jobs.push_back({(uint8_t*)w->qc.H_V8 + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
+                        host_jobs.push_back({(uint8_t*)w->qc.H_Ks + t0 * sc_tok, src, rem_s_sz}); src += rem_s_sz;
+                        host_jobs.push_back({(uint8_t*)w->qc.H_Vs + t0 * sc_tok, src, rem_s_sz}); src += rem_s_sz;
+                    } else {
+                        HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.K8 + t0 * kv_tok, src, rem_k_sz, hipMemcpyHostToDevice, st_)); src += rem_k_sz;
+                        HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.V8 + t0 * kv_tok, src, rem_k_sz, hipMemcpyHostToDevice, st_)); src += rem_k_sz;
+                        HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Ks + t0 * sc_tok, src, rem_s_sz, hipMemcpyHostToDevice, st_)); src += rem_s_sz;
+                        HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Vs + t0 * sc_tok, src, rem_s_sz, hipMemcpyHostToDevice, st_)); src += rem_s_sz;
+                    }
+                } else {
+                    if (kv_stream_) {
+                        host_jobs.push_back({(uint8_t*)w->qc.H_K + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
+                        host_jobs.push_back({(uint8_t*)w->qc.H_V + t0 * kv_tok, src, rem_k_sz}); src += rem_k_sz;
+                    } else {
+                        HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.K + t0 * kv_tok, src, rem_k_sz, hipMemcpyHostToDevice, st_)); src += rem_k_sz;
+                        HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.V + t0 * kv_tok, src, rem_k_sz, hipMemcpyHostToDevice, st_)); src += rem_k_sz;
+                    }
+                }
+            }
+            if (rem_i_sz) {
+                HIPCHECK(hipMemcpyAsync((uint8_t*)w->qc.Ik + g0 * ik_grp, src, rem_i_sz, hipMemcpyHostToDevice, st_));
+                src += rem_i_sz;
+            }
+            HIPCHECK(hipMemcpyAsync(w->qc.tail, src, tail_bytes, hipMemcpyHostToDevice, st_));
+            src += tail_bytes;
+            if (kv_stream_) HIPCHECK(hipMemsetAsync(w->qc.tag, -1, (size_t)kv_cache_g_ * 4, st_));
+        }
+    }
+
     if (!host_jobs.empty()) {
         std::vector<CopyJob> slices;
-        constexpr size_t CH = 8ull << 20;
+        constexpr size_t CH = 4ull << 20;
         for (const auto& j : host_jobs) {
             for (size_t o = 0; o < j.bytes; o += CH)
                 slices.push_back({j.dst + o, j.src + o, std::min(CH, j.bytes - o)});
