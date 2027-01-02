@@ -226,7 +226,7 @@ struct VulkanVision::Impl {
                                 {}, barrier, {}, {});
             args[0] = 1;
             cmd.pushConstants(*pl, ShaderStageFlagBits::eCompute, 0, 8, args);
-            cmd.dispatch(simd8 ? 48 : 768, m, 1);
+            cmd.dispatch(simd8 ? 192 : 768, m, 1);
         } else if (attention)
             cmd.dispatch((n + 7) / 8, m, 1);
         else
@@ -348,32 +348,40 @@ void VulkanVision::nano_moe(const uint8_t *up, const uint8_t *down, const float 
     }
     constexpr size_t bytes = 4096 * 768 / 32 * 17;
     constexpr int batch = 32;
+    constexpr int header_floats = 32; // 8 uvec4s for up to 32 group descriptors
     d.staging.reserve(d.gpu, *d.dev, batch * 2 * bytes);
-    d.input.reserve(d.gpu, *d.dev, batch * 769 * sizeof(float));
+    d.input.reserve(d.gpu, *d.dev, (header_floats + batch * 768) * sizeof(float));
     d.output.reserve(d.gpu, *d.dev, batch * (4096 + 768) * sizeof(float));
     auto *buf = static_cast<uint8_t *>(d.staging.data);
-    auto *input = static_cast<float *>(d.input.data);
+    auto *meta = static_cast<uint32_t *>(d.input.data);
+    auto *input = static_cast<float *>(d.input.data) + header_floats;
     std::fill_n(out, rows * 768, 0.f);
     for (int base = 0; base < count; base += batch) {
         int n = std::min(batch, count - base);
-        auto route = [&](int i) { return routes ? routes[base+i] : base+i; };
+        auto route = [&](int i) { return routes ? routes[base + i] : base + i; };
         int slot = -1;
-        for (int i = 0; i < n; ++i) {
-            int j = route(i), e = ids[j];
-            if (!i || e != ids[route(i-1)]) {
+        int n_groups = 0;
+        for (int i = 0; i < n;) {
+            int e = ids[route(i)];
+            if (!i || e != ids[route(i - 1)]) {
                 ++slot;
-                std::memcpy(buf + 2*slot*bytes, up + e*bytes, bytes);
-                std::memcpy(buf + (2*slot+1)*bytes, down + e*bytes, bytes);
+                std::memcpy(buf + 2 * slot * bytes, up + e * bytes, bytes);
+                std::memcpy(buf + (2 * slot + 1) * bytes, down + e * bytes, bytes);
             }
-            input[i] = float(slot);
-            std::copy_n(x + j/topk*768, 768, input + n + i*768);
+            // One shader group reuses each decoded weight for up to four routes.
+            int start = i;
+            do {
+                std::copy_n(x + route(i)/topk*768, 768, input + i*768);
+                ++i;
+            } while (i < n && i-start < 4 && ids[route(i)] == e);
+            meta[n_groups++] = slot | (start << 8) | ((i-start) << 16);
         }
-        d.dispatch(d.staging, n, 0, n, false, true);
-        auto *parts = static_cast<float *>(d.output.data) + n*4096;
+        d.dispatch(d.staging, n_groups, 0, n, false, true);
+        auto *parts = static_cast<float *>(d.output.data) + size_t(n) * 4096;
         for (int i = 0; i < n; ++i) {
             int j = route(i);
             for (int k = 0; k < 768; ++k)
-                out[j/topk*768+k] += weights[j]*parts[i*768+k];
+                out[size_t(j / topk) * 768 + k] += weights[j] * parts[size_t(i) * 768 + k];
         }
     }
 }

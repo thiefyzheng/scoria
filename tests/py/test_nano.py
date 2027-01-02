@@ -1,6 +1,7 @@
 """Set SCORIA_NANO_GGUF to the first UD-Q4_K_XL shard for the GPU check."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -326,25 +327,39 @@ def test_nano_large_tiles_and_split_decode(tmp_path):
 
 
 @pytest.mark.skipif(not os.getenv("SCORIA_NANO_GGUF"), reason="requires Nano and gfx1100")
-def test_nano_stream_and_eviction(tmp_path):
+@pytest.mark.parametrize("balance,group4,rows", [(False, True, 64), (True, False, 64), (True, True, 512)])
+def test_nano_stream_and_eviction(tmp_path, balance, group4, rows):
     # Layer 8 is routed. Fill all 64 slots, then force eviction and ring reuse.
     profile = tmp_path / "ranked"
     profile.write_text("nano-v1\n" + "\n".join(str(8 * 512 + i) for i in range(64)))
     env = dict(os.environ, SCORIA_NANO_PRELOAD=str(profile), SCORIA_NANO_PRELOAD_PCT="100",
                SCORIA_NANO_CACHE_HOT_PCT="50", SCORIA_NANO_CACHE_ADAPT="1",
                SCORIA_NANO_CACHE_MIB="204", SCORIA_NANO_CACHE_STATS="0", SCORIA_NANO_5060M="0",
-               SCORIA_NANO_PF_GROUP4="1", SCORIA_NANO_PF_STREAM="1", SCORIA_NANO_PF_STREAM_SLOTS="1",
+               SCORIA_NANO_PREFILL_ROWS=str(rows), SCORIA_NANO_PF_GROUP4=str(int(group4)),
+               SCORIA_NANO_PF_BALANCE=str(int(balance)), SCORIA_NANO_PF_STREAM=str(int(not balance)),
+               SCORIA_NANO_PF_FAST=str(int(balance and rows > 64)),
+               SCORIA_NANO_PF_STREAM_SLOTS="1", SCORIA_NANO_PF_PROFILE="1",
                SCORIA_NANO_PF_STREAM_CPU_US_ROW="1000", SCORIA_NANO_DEFER_PROMO="1",
                SCORIA_NANO_SPLIT_ROUTER="1", SCORIA_NANO_STATS="1")
     commands = tmp_path / "commands"
-    prompt = [1] + [2599, 9056, 1398, 10188] * 16
-    commands.write_text("G 8 0 1 0 42 0 65 " + " ".join(map(str, prompt)) + "\nQ\n")
+    prompt = [1] + [2599, 9056, 1398, 10188] * (rows // 4)
+    commands.write_text(f"G 8 0 1 0 42 0 {len(prompt)} " + " ".join(map(str, prompt)) + "\nQ\n")
     with commands.open() as stream:
         result = subprocess.run([BUILD / "scoria-serve", os.environ["SCORIA_NANO_GGUF"],
                                  "--ctx", "4096"], env=env, stdin=stream, text=True,
                                 capture_output=True, check=True, timeout=180)
     assert "Nano preloaded 64 experts" in result.stderr
-    assert "pf_stream:" in result.stderr and "pf_stream: 0 exps" not in result.stderr
+    stats = re.search(r"pf_stream: (\d+) exps, (\d+) routes on XTX, (\d+) host routes", result.stderr)
+    assert stats, result.stderr
+    experts, gpu, cpu = map(int, stats.groups())
+    assert 0 < experts <= gpu and cpu > 0
+    assert sum(map(int, re.findall(r"Nano PF CPU: routes=(\d+)", result.stderr))) == cpu
+    if balance:
+        assert "pf_balance:" in result.stderr and experts > 4  # wrap the promotion ring
+        # All but layer 8 start empty for this single prefill tile.
+        assert 27 * rows * 10 <= gpu + cpu <= 28 * rows * 10
+        if rows > 64:
+            assert f"max_rows={rows} " in result.stderr
     assert sum(len(line.split()) - 1 for line in result.stdout.splitlines() if line.startswith("T ")) == 8
 
 

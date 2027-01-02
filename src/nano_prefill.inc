@@ -23,7 +23,12 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
     // and expert slots before publishing this layer's routes.
     auto t = clk::now();
     HIPCK(hipEventSynchronize(ev_latent));
-    if (print_stats) wait_ms += since(t);
+    if (print_stats) {
+        double w = since(t);
+        wait_latent_ms += w;
+        wait_ms += w;
+    }
+    const auto t_host0 = print_stats ? clk::now() : clk::time_point{};
 #ifdef SCORIA_CUDA
     if (cu_slot_of_layer[layer] >= 0) {
         t = clk::now();
@@ -51,23 +56,36 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
     int* hits = pf_hits.data();
     int* misses = pf_misses.data();
     int* slots = pf_slots.data();
+    int hit_cnt[kExperts] = {};
     int freq[kExperts] = {};
     int nh = 0, nm = 0;
     for (int j = 0; j < count; ++j) {
         const int e = host.ids[j];
         slots[j] = cache.lookup_and_touch(layer,e);
-        if (slots[j] >= 0) hits[nh++] = j;
-        else {
+        if (slots[j] >= 0) {
+            ++hit_cnt[e];
+            ++nh;
+        } else {
             cache.record_miss(layer,e);
             ++freq[e];
-            misses[nm++] = j;
+            ++nm;
         }
+    }
+    int hit_off[kExperts], miss_off[kExperts], hit_cur[kExperts], miss_cur[kExperts];
+    int hpos = 0, mpos = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        hit_off[e] = hit_cur[e] = hpos;
+        hpos += hit_cnt[e];
+        miss_off[e] = miss_cur[e] = mpos;
+        mpos += freq[e];
+    }
+    for (int j = 0; j < count; ++j) {
+        const int e = host.ids[j];
+        if (slots[j] >= 0) hits[hit_cur[e]++] = j;
+        else misses[miss_cur[e]++] = j;
     }
     stat_hits += nh;
     stat_misses += nm;
-    auto by_expert = [&](int a, int b) { return host.ids[a] < host.ids[b]; };
-    std::sort(hits, hits+nh, by_expert);
-    std::sort(misses, misses+nm, by_expert);
 
     const size_t hit_stride = host.max_routes;
     int* gpu_slots = (int*)d_hits.p;
@@ -77,18 +95,27 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
     auto launch_bank = [&]<int M>(const uint4* up_c, const uint8_t* up_s,
                                   const uint4* dn_c, const uint8_t* dn_s,
                                   int offset, int n) {
-        if (!n) return;
-        auto* h = (float*)d_moe_h.p + (size_t)offset*kInter;
-        k_moe_up_cached<M><<<dim3(kInter/32,n/M),256,0,st>>>(
-            up_c, up_s, (float*)d_latent.p, gpu_slots+offset, h, gpu_order+offset);
-        k_moe_down_cached<M><<<dim3(kHidden/16,n/M),256,0,st>>>(
-            dn_c, dn_s, h, gpu_slots+offset, gpu_wts+offset,
-            (float*)d_routed_parts.p, gpu_order+offset);
+        // Schedule across the whole prompt tile, but reuse the same 10 MiB
+        // UP scratch on st. DOWN scatters directly to the final route index.
+        static_assert(kRoutes % M == 0);
+        auto* h = (float*)d_moe_h.p;
+        for (; n > 0; n -= kRoutes, offset += kRoutes) {
+            int blocks = std::min(n,kRoutes)/M;
+            k_moe_up_cached<M><<<dim3(kInter/32,blocks),256,0,st>>>(
+                up_c, up_s, (float*)d_latent.p, gpu_slots+offset, h, gpu_order+offset);
+            k_moe_down_cached<M><<<dim3(kHidden/16,blocks),256,0,st>>>(
+                dn_c, dn_s, h, gpu_slots+offset, gpu_wts+offset,
+                (float*)d_routed_parts.p, gpu_order+offset);
+        }
     };
 
-    int n_hit_quads = 0, n_hit_pairs = 0, n_hit_singles = 0;
-    if (nh) {
+    // Pack both resident hits and newly transferred hits in the same format.
+    struct Packed { int quads = 0, pairs = 0, singles = 0; };
+    auto pack = [&](const int* hits, int nh, int offset) {
+        Packed result;
+        auto& [n_hit_quads, n_hit_pairs, n_hit_singles] = result;
         auto put = [&](int dst, int src) {
+            dst += offset;
             host.slots[dst] = slots[src];
             host.order[dst] = src;
             host.hit_weights[dst] = host.weights[src];
@@ -134,7 +161,9 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
             n_hit_pairs = pairs / 2;
             n_hit_singles = nh - pairs;
         }
-    }
+        return result;
+    };
+    const auto resident = pack(hits,nh,0);
 
     // Cost-based high-reuse miss streaming to XTX for grouped GPU execution.
     struct MissGroup { int expert; int start; int count; bool on_gpu; };
@@ -163,7 +192,7 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
             return transfer_us + repack_us + std::ceil((double)g / 4.0) * gpu_pass_us + (double)g * pf_cfg.gpu_us_per_row;
         };
 
-        double gpu_load_us = (double)(n_hit_quads + n_hit_pairs + n_hit_singles) * gpu_pass_us
+        double gpu_load_us = (double)(resident.quads + resident.pairs + resident.singles) * gpu_pass_us
                            + (double)nh * pf_cfg.gpu_us_per_row;
         double cpu_load_us = 0.0;
         int elig[kExperts];
@@ -228,8 +257,95 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
         stat_pf_cpu_routes += (uint64_t)nm_cpu;
     }
 
+    // Use the promotion worker's pinned ring to transfer high-reuse misses
+    // straight into their final cache slots while CPU and resident hits run.
+    // Reserved slots remain in DMA (not evictable) until poll/drain.
+    const bool balance = pf_cfg.balance && cache.async_enabled;
+    int late = 0;
+    GlobalExpertCache::PromoBatch promo_batch;
+    double cpu_estimate = 0;
+    if (nm && balance) {
+        if (!cache.direct_dma) {
+            std::lock_guard<std::mutex> lk(cache.mu);
+            if (cache.last_batch_n >= 8 && cache.last_batch_dma_ms > 0.0) {
+                const double base_dma = kPairBytes / (pf_cfg.pcie_gbps * 1e3);
+                const double obs_us = std::clamp(cache.last_batch_dma_ms * 1000.0 / cache.last_batch_n,
+                                                 base_dma, base_dma * 3.0);
+                pf_cfg.dma_us += 0.25 * (obs_us - pf_cfg.dma_us);
+                cache.last_batch_n = 0;
+            }
+        }
+        int candidates[kExperts], n = 0, dest[kExperts];
+        std::fill_n(dest,kExperts,-1);
+        // Measured 14-thread AVX2 8-row-grouped cost estimates in microseconds.
+        // Learn the local CPU speed from the actual tail of each sufficiently large layer.
+        auto cost = [&](int e) { int f = freq[e]; return 45 * ((f + 7) / 8) + 11 * f; };
+        for (int e = 0; e < kExperts; ++e) if (freq[e]) {
+            cpu_estimate += cost(e);
+            if (freq[e] >= pf_cfg.stream_min_reuse && !cache.key_in_dma[layer*kExperts+e])
+                candidates[n++] = e;
+        }
+        std::sort(candidates,candidates+n,[&](int a, int b){ return freq[a] > freq[b]; });
+        cache.mark_protected(host.slots, nh);
+        int prom_order[kExperts];
+        int n_prom = 0;
+        for (int j = 0; j < n; ++j) {
+            int e = candidates[j];
+            // Stop when another transfer + GPU tail would take longer than the remaining CPU work.
+            double next_cpu = (cpu_estimate - cost(e)) * pf_cfg.cpu_scale;
+            if ((j+1)*pf_cfg.dma_us + 1500.0 >= next_cpu) break;
+            int slot = cache.reserve_promo_slot(layer,e,step_evictions);
+            if (slot < 0) break;
+            dest[e] = slot;
+            prom_order[n_prom++] = e;
+            promo_batch.jobs.push_back({layer*kExperts+e, slot,
+                lw.up_exps_host + (size_t)e * kExpRawBytes,
+                lw.down_exps_host + (size_t)e * kExpRawBytes});
+            cpu_estimate -= cost(e);
+            ++stat_promos;
+            ++stat_pf_stream_exps;
+        }
+        // Pack promoted routes contiguously per expert in DMA submission order
+        // directly from the counting-sorted miss ranges.
+        promo_batch.spans.reserve(n_prom);
+        for (int i = 0; i < n_prom; ++i) {
+            const int e = prom_order[i];
+            const int start = miss_off[e];
+            const int c = freq[e];
+            const int off = nh + late;
+            const int slot = dest[e];
+            const int q = pf_cfg.group4 ? (c / 4) : 0;
+            const int p = (c - q * 4) / 2;
+            const int s = c - q * 4 - p * 2;
+            for (int k = 0; k < c; ++k) {
+                const int dst = off + k;
+                const int src = misses[start + k];
+                host.slots[dst] = slot;
+                host.order[dst] = src;
+                host.hit_weights[dst] = host.weights[src];
+            }
+            promo_batch.spans.push_back({off, q, p, s});
+            late += c;
+        }
+        // Compact remaining CPU misses in place, preserving exact expert-grouped order.
+        if (n_prom) {
+            nm_cpu = 0;
+            for (int e = 0; e < kExperts; ++e) {
+                if (freq[e] && dest[e] < 0) {
+                    const int src_off = miss_off[e];
+                    const int c = freq[e];
+                    if (nm_cpu != src_off)
+                        std::memmove(misses + nm_cpu, misses + src_off, (size_t)c * sizeof(int));
+                    nm_cpu += c;
+                }
+            }
+        }
+        stat_pf_stream_routes += late;
+    }
+    if (pf_cfg.balance) stat_pf_cpu_routes += nm_cpu;
+
     // Avoid repeated PCIe reads of route metadata from every wave.
-    const int n_meta = nh + nm_gpu;
+    const int n_meta = nh + nm_gpu + late;
     if (n_meta) {
         if (!nm_gpu && host.max_routes == kRoutes) {
             HIPCK(hipMemcpyAsync(d_hits.p, host.slots, sizeof(PrefillHits), hipMemcpyHostToDevice, st));
@@ -242,15 +358,31 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
         // Scatter back to the original top-k positions for ordered reduction.
         if (nm_cpu) HIPCK(hipMemsetAsync(d_routed_parts.p,0,(size_t)count*kHidden*sizeof(float),st));
     }
-    if (nh) {
-        const auto* up_c = (const uint4*)cache.up_codes.p;
-        const auto* dn_c = (const uint4*)cache.down_codes.p;
-        const int q_n = n_hit_quads * 4;
-        const int p_n = n_hit_pairs * 2;
-        if (q_n) launch_bank.template operator()<4>(up_c, cache.up_scales.p, dn_c, cache.down_scales.p, 0, q_n);
-        if (p_n) launch_bank.template operator()<2>(up_c, cache.up_scales.p, dn_c, cache.down_scales.p, q_n, p_n);
-        if (n_hit_singles) launch_bank.template operator()<1>(up_c, cache.up_scales.p, dn_c, cache.down_scales.p, q_n + p_n, n_hit_singles);
+    if (late) {
+        // Record before resident launches so st_promo overlaps with resident hits
+        // using disjoint d_routed_parts indices and separate d_promo_moe_h scratch.
+        HIPCK(hipEventRecord(ev_res_done, st));
+        promo_batch.gpu_slots = gpu_slots;
+        promo_batch.gpu_order = gpu_order;
+        promo_batch.gpu_wts = gpu_wts;
+        promo_batch.d_latent = (const float*)d_latent.p;
+        promo_batch.d_moe_h = (float*)d_promo_moe_h.p;
+        promo_batch.d_routed_parts = (float*)d_routed_parts.p;
+        promo_batch.ev_res_done = ev_res_done;
+        promo_batch.chunk_size = promo_chunk;
+        cache.submit_promo_batch(std::move(promo_batch));
     }
+    auto launch_cached = [&](Packed batch, int off) {
+        const auto* up = (const uint4*)cache.up_codes.p;
+        const auto* dn = (const uint4*)cache.down_codes.p;
+        launch_bank.template operator()<4>(up,cache.up_scales.p,dn,cache.down_scales.p,off,batch.quads*4);
+        off += batch.quads*4;
+        launch_bank.template operator()<2>(up,cache.up_scales.p,dn,cache.down_scales.p,off,batch.pairs*2);
+        off += batch.pairs*2;
+        launch_bank.template operator()<1>(up,cache.up_scales.p,dn,cache.down_scales.p,off,batch.singles);
+    };
+    if (nh) launch_cached(resident,0);
+    if (print_stats) pf_host_ms += since(t_host0);
 
     auto pump_stream_exp = [&](int gi) {
         const auto& g = gpu_groups[gi];
@@ -290,7 +422,7 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
     if (nm) {
         // Queue the most frequently routed misses first. Every slot used
         // by this tile stays protected until the stream advances.
-        if (cache.async_enabled) {
+        if (!balance && cache.async_enabled) {
             int candidates[kExperts], n = 0;
             for (int e = 0; e < kExperts; ++e)
                 if (freq[e] && cache.should_promote(layer,e)) candidates[n++] = e;
@@ -307,15 +439,37 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
         if (nm_cpu) {
             t = clk::now();
 #ifdef SCORIA_VULKAN_MOE
-            if (igpu)
+            if (hybrid_pct) {
+                int sent = nano_hybrid_prefill(*igpu,hybrid_pct,lw.up_exps_host,lw.down_exps_host,
+                        host.latent,host.ids,host.weights,cpu_misses,nm_cpu,rows,kTopK,pf_cpu_threads,
+                        cpu_scratch.data(),host.partial);
+                hybrid_igpu_routes += sent;
+                hybrid_cpu_routes += nm_cpu - sent;
+            } else if (igpu)
                 igpu->nano_moe(lw.up_exps_host,lw.down_exps_host,host.latent,host.ids,
                                host.weights,cpu_misses,nm_cpu,rows,kTopK,host.partial);
             else
 #endif
             nano_cpu_prefill(lw.up_exps_host,lw.down_exps_host,host.latent,host.ids,
-                             host.weights,cpu_misses,nm_cpu,rows,kTopK,cpu_threads,
+                             host.weights,cpu_misses,nm_cpu,rows,kTopK,pf_cpu_threads,
                              cpu_scratch.data(),host.partial);
-            if (print_stats) cpu_ms += since(t);
+            if (print_stats || balance) {
+                double ms = since(t);
+                if (print_stats) cpu_ms += ms;
+                if (balance && cpu_estimate >= 1000)
+                    pf_cfg.cpu_scale += 0.25*(std::clamp(ms*1000/cpu_estimate,0.5,2.5)-pf_cfg.cpu_scale);
+            }
+        }
+    }
+    if (late) {
+        t = clk::now();
+        cache.wait_promo_submitted();
+        HIPCK(hipStreamWaitEvent(st, cache.ev_promo_done, 0));
+        if (cache.cap < 1024) cache.drain_promotions();
+        if (print_stats) {
+            double w = since(t);
+            wait_promo_ms += w;
+            wait_ms += w;
         }
     }
     k_reduce_and_rms_norm_768<<<dim3(1,rows),256,0,st>>>(
@@ -361,20 +515,20 @@ void prefill(const int* tokens, int rows, bool verifying = false) {
         const auto& lw = L[i];
         if (lw.is_moe) {
             read(lw.hc_moe_read,lw.ffn_pre_exp_norm,shortcut);
-            k_f32_gemv<<<dim3(kExperts/8,rows),256,0,st>>>(
-                (float4*)lw.ffn_gate_inp.data.p,shortcut,kExperts,kEmb,(float*)d_rlogits.p);
+            launch_f32_gemv((float4*)lw.ffn_gate_inp.data.p,shortcut,kExperts,kEmb,
+                            rows,(float*)d_rlogits.p,st);
             k_router_topk<<<dim3(1,rows),512,0,st>>>(
                 (float*)d_rlogits.p,(float*)lw.exp_probs_b.data.p,dev.ids,dev.weights);
             batch_q8<false,false,true>(lw.ffn_latent_down,shortcut,(float*)d_latent.p,
                                        rows,0,nullptr,dev.latent);
             HIPCK(hipEventRecord(ev_latent,st));
         }
-        // The sparse selector reuses one scratch buffer per row. GDN and
-        // short causal attention handle a complete tile in one launch.
-        const int steps = !lw.is_gdn && base+rows > 2048 ? rows : 1;
-        for (int r = 0; r < steps; ++r) {
-            pos = base+r;
-            run_attn_or_gdn(lw,r,rows,false,verifying);
+        // Batch sparse indexer and gathered attention past 2048 positions.
+        if (!lw.is_gdn && base + rows > 2048) {
+            run_batched_sparse_attn(lw, base, rows);
+        } else {
+            pos = base;
+            run_attn_or_gdn(lw, 0, rows, false, verifying);
         }
         batch_q8(lw.attn_output,(float*)(lw.is_gdn ? d_gate.p : d_y_attn.p),y,rows);
         mix(lw.hc_attn_write,lw.hc_attn_mix);
@@ -397,5 +551,6 @@ void prefill(const int* tokens, int rows, bool verifying = false) {
         if (draft) draft->capture(i,0,streams,(float*)hc_head_read.data.p,rows);
     }
     if (draft) draft->inject(base,rows);
+    if (pf_cfg.balance && cache.cap < 1024) cache.drain_promotions();
     pos = base+rows;
 }

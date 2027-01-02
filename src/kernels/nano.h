@@ -203,6 +203,149 @@ inline void select_positions(unsigned* keys, int n, unsigned* scratch, int* ids,
     index_select<<<1,1024,0,stream>>>(keys,n,scratch,ids);
 }
 
+// Batched sparse-indexer variants (gridDim.y = batch rows r, row length n = pos0 + r + 1).
+__global__ void index_score_batch(const float* q_base, const float* k, const float* w_base,
+                                  int pos0, int max_n, unsigned* keys_base) {
+    int r = blockIdx.y;
+    int n = pos0 + r + 1;
+    int j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j >= n) return;
+    const float* q = q_base + (size_t)r * 512;
+    const float* w = w_base + (size_t)r * 4;
+    float dots[4] = {};
+    for (int d = lane; d < 128; d += 32) {
+        float key = k[(size_t)j * 128 + d];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) dots[h] += key * q[h * 128 + d];
+    }
+    float score = 0;
+    for (int h = 0; h < 4; ++h) score += w[h] * fmaxf(wave_sum(dots[h]), 0.f);
+    unsigned bits = __float_as_uint(score == 0.f ? 0.f : score);
+    if (!lane) keys_base[(size_t)r * max_n + j] = bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
+}
+
+__global__ void index_hist_batch(const unsigned* keys_base, int pos0, int max_n,
+                                 int shift, unsigned* state_base, size_t state_stride) {
+    __shared__ unsigned bins[256];
+    int r = blockIdx.y, t = threadIdx.x;
+    int n = pos0 + r + 1;
+    const unsigned* keys = keys_base + (size_t)r * max_n;
+    unsigned* state = state_base + (size_t)r * state_stride;
+    unsigned* hist = state + 2;
+    bins[t] = 0;
+    __syncthreads();
+    unsigned mask = ~(0xffffffffu >> (24 - shift));
+    unsigned prefix = shift == 24 ? 0 : state[0];
+    for (int i = blockIdx.x * 256 + t; i < n; i += gridDim.x * 256)
+        if ((keys[i] & mask) == prefix) atomicAdd(bins + ((keys[i] >> shift) & 255), 1u);
+    __syncthreads();
+    hist[blockIdx.x * 256 + t] = bins[t];
+}
+
+__global__ void index_rank_batch(unsigned* state_base, size_t state_stride, int blocks, int shift) {
+    __shared__ unsigned totals[256];
+    int r = blockIdx.y, t = threadIdx.x;
+    unsigned* state = state_base + (size_t)r * state_stride;
+    const unsigned* hist = state + 2;
+    unsigned sum = 0;
+    for (int i = 0; i < blocks; ++i) sum += hist[i * 256 + t];
+    totals[t] = sum;
+    __syncthreads();
+    if (!t) {
+        unsigned rank = shift == 24 ? 2048 : state[1];
+        for (int i = 255; i >= 0; --i) {
+            if (rank > totals[i]) { rank -= totals[i]; continue; }
+            state[0] = (shift == 24 ? 0u : state[0]) | (unsigned(i) << shift);
+            state[1] = rank;
+            break;
+        }
+    }
+}
+
+__global__ void index_select_batch(const unsigned* keys_base, int pos0, int max_n,
+                                   const unsigned* state_base, size_t state_stride, int* ids_base) {
+    __shared__ unsigned higher[32], equal[32], base[32], quota[32];
+    int r = blockIdx.y, t = threadIdx.x, wave = t / 32, lane = t % 32;
+    int n = pos0 + r + 1;
+    const unsigned* keys = keys_base + (size_t)r * max_n;
+    const unsigned* state = state_base + (size_t)r * state_stride;
+    int* ids = ids_base + (size_t)r * 2048;
+    unsigned threshold = state[0], left = state[1], offset = 0;
+    for (int start = 0; start < n; start += 1024) {
+        int i = start + t;
+        unsigned key = i < n ? keys[i] : 0;
+        unsigned gt = __ballot(i < n && key > threshold), eq = __ballot(i < n && key == threshold);
+        if (!lane) { higher[wave] = __popc(gt); equal[wave] = __popc(eq); }
+        __syncthreads();
+        if (!t) {
+            for (int w = 0; w < 32; ++w) {
+                unsigned take = min(left, equal[w]);
+                quota[w] = take; base[w] = offset;
+                offset += higher[w] + take; left -= take;
+            }
+        }
+        __syncthreads();
+        unsigned before = (1u << lane) - 1;
+        unsigned ties = __popc(eq & before);
+        if (i < n && (key > threshold || (key == threshold && ties < quota[wave])))
+            ids[base[wave] + __popc(gt & before) + min(ties, quota[wave])] = i;
+        __syncthreads();
+    }
+}
+
+inline void select_positions_batch(unsigned* keys_base, int pos0, int max_n, int batch,
+                                   unsigned* scratch_base, int* ids_base, hipStream_t stream) {
+    int blocks = (max_n + 255) / 256;
+    if (blocks > 128) blocks = 128;
+    const size_t state_stride = (size_t)blocks * 256 + 2;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        index_hist_batch<<<dim3(blocks, batch), 256, 0, stream>>>(
+            keys_base, pos0, max_n, shift, scratch_base, state_stride);
+        index_rank_batch<<<dim3(1, batch), 256, 0, stream>>>(
+            scratch_base, state_stride, blocks, shift);
+    }
+    index_select_batch<<<dim3(1, batch), 1024, 0, stream>>>(
+        keys_base, pos0, max_n, scratch_base, state_stride, ids_base);
+}
+
+__global__ void attention_gather_batch(const float* q, const float* k, const float* v,
+                                       const int* ids_base, float* y) {
+    q += (size_t)blockIdx.y * 4096;
+    y += (size_t)blockIdx.y * 4096;
+    const int* ids = ids_base + (size_t)blockIdx.y * 2048;
+    constexpr int n = 2048;
+    __shared__ float scores[2048], tmp[8];
+    int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    int base = blockIdx.x * 256;
+    float peak = -INFINITY;
+    for (int j = wave; j < n; j += 8) {
+        float sum = 0;
+        #pragma unroll
+        for (int d = lane; d < 256; d += 32) sum += q[base + d] * k[(size_t)ids[j] * 256 + d];
+        sum = wave_sum(sum) / 16.f;
+        if (!lane) scores[j] = sum;
+        peak = fmaxf(peak, sum);
+    }
+    if (!lane) tmp[wave] = peak;
+    __syncthreads();
+    for (int i = 0; i < 8; ++i) peak = fmaxf(peak, tmp[i]);
+    __syncthreads();
+    float denom = 0;
+    for (int j = tid; j < n; j += 256) {
+        float s = expf(scores[j] - peak);
+        scores[j] = s;
+        denom += s;
+    }
+    denom = wave_sum(denom);
+    if (!lane) tmp[wave] = denom;
+    __syncthreads();
+    denom = 0;
+    for (int i = 0; i < 8; ++i) denom += tmp[i];
+    float value = 0;
+    for (int j = 0; j < n; ++j) value += scores[j] * v[(size_t)ids[j] * 256 + tid];
+    y[base + tid] = value / denom;
+}
+
 
 __global__ void attention(const float* q, const float* k, const float* v, int n, float* y, const int* ids=nullptr) {
     q += blockIdx.y*4096;
@@ -244,6 +387,66 @@ __global__ void activate(float* x) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float a = 16.f * tanhf(fmaxf(0.f, x[i]) / 16.f);
     x[i] = a*a;
+}
+
+// Host-RAM KV streaming with a direct-mapped power-of-2 VRAM hot cache.
+// kv_gather_read is read-only on kc/vc/tags so colliding positions in the same
+// 2048-pos gather never race; kv_cache_fill uses claim[s] to fill VRAM-to-VRAM.
+__global__ void kv_store_cached(const float* __restrict__ tmp_k,
+                                const float* __restrict__ tmp_v,
+                                float* __restrict__ kc,
+                                float* __restrict__ vc,
+                                int* __restrict__ tags,
+                                float* __restrict__ hk,
+                                float* __restrict__ hv,
+                                int base_pos, int mask) {
+    const int r = blockIdx.x, d = threadIdx.x;
+    const int p = base_pos + r;
+    const int slot = p & mask;
+    const float kv = tmp_k[(size_t)r * 256 + d];
+    const float vv = tmp_v[(size_t)r * 256 + d];
+    kc[(size_t)slot * 256 + d] = kv;
+    vc[(size_t)slot * 256 + d] = vv;
+    hk[(size_t)p * 256 + d] = kv;
+    hv[(size_t)p * 256 + d] = vv;
+    if (d == 0) tags[slot] = p;
+}
+
+__global__ void kv_gather_read(const float* __restrict__ kc,
+                               const float* __restrict__ vc,
+                               const int* __restrict__ tags,
+                               const float* __restrict__ hk,
+                               const float* __restrict__ hv,
+                               const int* __restrict__ ids,
+                               float* __restrict__ gk,
+                               float* __restrict__ gv,
+                               int* __restrict__ claim,
+                               int mask) {
+    const int j = blockIdx.x, d = threadIdx.x;
+    const int p = ids[j];
+    const int s = p & mask;
+    const bool hit = (tags[s] == p);
+    gk[(size_t)j * 256 + d] = hit ? kc[(size_t)s * 256 + d] : hk[(size_t)p * 256 + d];
+    gv[(size_t)j * 256 + d] = hit ? vc[(size_t)s * 256 + d] : hv[(size_t)p * 256 + d];
+    if (!hit && d == 0) claim[s] = j;
+}
+
+__global__ void kv_cache_fill(float* __restrict__ kc,
+                              float* __restrict__ vc,
+                              int* __restrict__ tags,
+                              const float* __restrict__ gk,
+                              const float* __restrict__ gv,
+                              const int* __restrict__ ids,
+                              const int* __restrict__ claim,
+                              int mask) {
+    const int j = blockIdx.x, d = threadIdx.x;
+    const int p = ids[j];
+    const int s = p & mask;
+    if (tags[s] == p || claim[s] != j) return;
+    kc[(size_t)s * 256 + d] = gk[(size_t)j * 256 + d];
+    vc[(size_t)s * 256 + d] = gv[(size_t)j * 256 + d];
+    __syncthreads();
+    if (d == 0) tags[s] = p;
 }
 
 } // namespace scoria::nano

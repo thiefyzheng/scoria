@@ -1,64 +1,267 @@
 #version 450
-// One workgroup (or Intel subgroup) per matrix row and route. Read GGUF blocks,
-// including the unaligned scale byte preceding each 16-byte code array.
+// Intel SIMD8: 16 subgroups of 8 lanes share a workgroup. Each 4-block group
+// occupies exactly 17 uint32 words (68 bytes), so rows are word-aligned and two
+// consecutive blocks map onto one SIMD8 subgroup (lanes 0..3 and 4..7) with
+// coalesced uint32 weight reads and vec4 activation loads. Groups of up to 4
+// routes sharing an expert reuse each decoded weight block in registers.
+// Down projection splits K=128 blocks across 4 subgroups per row (32 blocks each)
+// and reduces in shared memory with no atomics.
 #ifdef INTEL_SIMD8
 #extension GL_KHR_shader_subgroup_arithmetic : require
-layout(local_size_x=128) in;
+layout(local_size_x = 128) in;
 #else
-layout(local_size_x=32) in;
+layout(local_size_x = 32) in;
 #endif
-layout(binding=0,std430) readonly buffer Input { float x[]; };
-layout(binding=1,std430) readonly buffer Weights { uint packed[]; };
-layout(binding=2,std430) buffer Output { float y[]; };
+layout(binding = 0, std430) readonly buffer Input { uvec4 x4[]; };
+layout(binding = 1, std430) readonly buffer Weights { uint packed[]; };
+layout(binding = 2, std430) buffer Output { float y[]; };
 layout(push_constant) uniform Args { uint down; uint routes; };
-shared float partial[32];
-uint byteAt(uint p) { return (packed[p/4] >> (8*(p%4))) & 255; }
-const float lut[16] = float[](0,.5,1,1.5,2,3,4,6,0,-.5,-1,-1.5,-2,-3,-4,-6);
-void main() {
-    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+
 #ifdef INTEL_SIMD8
-    row = row*16 + gl_SubgroupID;
-    lane = gl_SubgroupInvocationID;
+shared float partial[64];
+#else
+shared vec4 partial[32];
 #endif
-    uint blocks = down == 0 ? 24 : 128;
-    uint base = (uint(x[r]) * 2 + down) * 1671168 + row*blocks*17;
-    float sum = 0;
-    for (uint b=0; b<blocks; ++b) {
-        uint p = base + 17*b;
-        uint e = byteAt(p);
-        float scale = uintBitsToFloat(e == 0 ? 0x00400000u : e<<23);
+
+// 0xC8643210 packs 2 * E2M1 magnitudes {0, 1, 2, 3, 4, 6, 8, 12} (4 bits each).
+// Pure register ALU decode avoids dynamic-index LUT spills/bank conflicts and
+// avoids FP32 subnormals (no denormal flush risk on the nibble values).
+float e2m1_lut(uint m_shift, uint sign_bit) {
+    float mag = float((0xC8643210u >> m_shift) & 15u);
+    return uintBitsToFloat(floatBitsToUint(mag) | sign_bit);
+}
+
+// Half of E8M0 scale, matching the 2 * E2M1 integer magnitudes above.
+float e8m0_half(uint e) {
+    return uintBitsToFloat(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u));
+}
+
+float act(float s) {
+    if (s > 0.0) {
+        float t = 16.0 * tanh(s * 0.0625);
+        return t * t;
+    }
+    return 0.0;
+}
+
 #ifdef INTEL_SIMD8
-        // Eight lanes cover an entire block without workgroup barriers.
-        uint a = byteAt(p+1+lane), c = byteAt(p+9+lane);
-        uint i = 32*b + lane;
-        float dot4 = 0;
-        for (uint j=0; j<4; ++j) {
-            uint code = ((j%2 == 0 ? a : c) >> (4*(j/2))) & 15;
-            float v = down == 0 ? x[routes+r*768+i+8*j] : y[r*4096+i+8*j];
-            dot4 = fma(lut[code], v, dot4);
+void decode_u32(uint u, out vec4 lo, out vec4 hi) {
+    lo = vec4(
+        e2m1_lut((u <<  2u) & 28u, (u << 28u) & 0x80000000u),
+        e2m1_lut((u >>  6u) & 28u, (u << 20u) & 0x80000000u),
+        e2m1_lut((u >> 14u) & 28u, (u << 12u) & 0x80000000u),
+        e2m1_lut((u >> 22u) & 28u, (u <<  4u) & 0x80000000u)
+    );
+    hi = vec4(
+        e2m1_lut((u >>  2u) & 28u, (u << 24u) & 0x80000000u),
+        e2m1_lut((u >> 10u) & 28u, (u << 16u) & 0x80000000u),
+        e2m1_lut((u >> 18u) & 28u, (u <<  8u) & 0x80000000u),
+        e2m1_lut((u >> 26u) & 28u,  u         & 0x80000000u)
+    );
+}
+
+vec4 read_x4(uint off4) {
+    return uintBitsToFloat(x4[off4]);
+}
+
+vec4 read_y4(uint off) {
+    return vec4(y[off], y[off + 1u], y[off + 2u], y[off + 3u]);
+}
+
+void accum_up(uint u, float scale, uint base_v4, uint off4, uint m,
+              inout float s0, inout float s1, inout float s2, inout float s3) {
+    vec4 w_lo, w_hi;
+    decode_u32(u, w_lo, w_hi);
+    uint o = base_v4 + off4;
+    s0 = fma(scale, dot(w_lo, read_x4(o)) + dot(w_hi, read_x4(o + 4u)), s0);
+    if (m > 1u) {
+        o += 192u;
+        s1 = fma(scale, dot(w_lo, read_x4(o)) + dot(w_hi, read_x4(o + 4u)), s1);
+        if (m > 2u) {
+            o += 192u;
+            s2 = fma(scale, dot(w_lo, read_x4(o)) + dot(w_hi, read_x4(o + 4u)), s2);
+            if (m > 3u) {
+                o += 192u;
+                s3 = fma(scale, dot(w_lo, read_x4(o)) + dot(w_hi, read_x4(o + 4u)), s3);
+            }
         }
-        sum = fma(scale,dot4,sum);
-#else
-        uint code = (byteAt(p+1+lane%16) >> (4*(lane/16))) & 15;
-        uint i = 32*b + lane;
-        float v = down == 0 ? x[routes+r*768+i] : y[r*4096+i];
-        sum = fma(scale*lut[code],v,sum);
-#endif
-    }
-#ifdef INTEL_SIMD8
-    sum = subgroupAdd(sum);
-#else
-    partial[lane] = sum;
-    for (uint d=16; d>0; d>>=1) {
-        barrier();
-        if (lane < d) partial[lane] += partial[lane+d];
-    }
-    if (lane == 0) sum = partial[0];
-#endif
-    if (lane == 0) {
-        if (down == 0) {
-            float t = 16*tanh(max(sum,0)/16);
-            y[r*4096+row] = t*t;
-        } else y[routes*4096+r*768+row] = sum;
     }
 }
+
+void accum_down(uint u, float scale, uint base_y, uint off, uint m,
+                inout float s0, inout float s1, inout float s2, inout float s3) {
+    vec4 w_lo, w_hi;
+    decode_u32(u, w_lo, w_hi);
+    uint o = base_y + off;
+    s0 = fma(scale, dot(w_lo, read_y4(o)) + dot(w_hi, read_y4(o + 16u)), s0);
+    if (m > 1u) {
+        o += 4096u;
+        s1 = fma(scale, dot(w_lo, read_y4(o)) + dot(w_hi, read_y4(o + 16u)), s1);
+        if (m > 2u) {
+            o += 4096u;
+            s2 = fma(scale, dot(w_lo, read_y4(o)) + dot(w_hi, read_y4(o + 16u)), s2);
+            if (m > 3u) {
+                o += 4096u;
+                s3 = fma(scale, dot(w_lo, read_y4(o)) + dot(w_hi, read_y4(o + 16u)), s3);
+            }
+        }
+    }
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint g = gl_WorkGroupID.y;
+    uint info = x4[g >> 2u][g & 3u];
+    uint slot = info & 255u;
+    uint r0 = (info >> 8u) & 255u;
+    uint m = info >> 16u;
+    uint sh0 = (lane & 4u) * 2u + 8u;
+    uint e_off0 = lane & 4u;
+    uint e_sh0 = e_off0 << 1u;
+    uint e_sh1 = 16u + e_sh0;
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+
+    if (down == 0u) {
+        uint row = gl_WorkGroupID.x * 16u + sg;
+        uint base_w = slot * (2u * 417792u) + row * 102u;
+        uint base_v4 = 8u + r0 * 192u;
+        uint lane_off4 = (lane & 4u) * 2u + (lane & 3u);
+        for (uint q = 0u; q < 6u; ++q) {
+            uint pw = base_w + 17u * q;
+            uint a0 = packed[pw + lane];
+            uint b0 = packed[pw + lane + 1u];
+            uint eb0 = (packed[pw + e_off0] >> e_sh0) & 255u;
+            uint a1 = packed[pw + 8u + lane];
+            uint b1 = packed[pw + 9u + lane];
+            uint eb1 = (packed[pw + 8u + e_off0] >> e_sh1) & 255u;
+            uint u0 = (a0 >> sh0) | (b0 << (32u - sh0));
+            uint u1 = (lane < 4u) ? ((a1 >> 24u) | (b1 << 8u)) : b1;
+            uint off4 = q * 32u + lane_off4;
+            accum_up(u0, e8m0_half(eb0), base_v4, off4, m, s0, s1, s2, s3);
+            accum_up(u1, e8m0_half(eb1), base_v4, off4 + 16u, m, s0, s1, s2, s3);
+        }
+        s0 = subgroupAdd(s0);
+        if (m > 1u) s1 = subgroupAdd(s1);
+        if (m > 2u) s2 = subgroupAdd(s2);
+        if (m > 3u) s3 = subgroupAdd(s3);
+        if (lane == 0u) {
+            uint out_idx = r0 * 4096u + row;
+            y[out_idx] = act(s0);
+            if (m > 1u) y[out_idx + 4096u] = act(s1);
+            if (m > 2u) y[out_idx + 8192u] = act(s2);
+            if (m > 3u) y[out_idx + 12288u] = act(s3);
+        }
+    } else {
+        uint local_row = sg >> 2u;
+        uint sg_k = sg & 3u;
+        uint row = gl_WorkGroupID.x * 4u + local_row;
+        uint base_w = slot * (2u * 417792u) + 417792u + row * 544u;
+        uint base_y = r0 * 4096u;
+        uint lane_off = (lane & 4u) * 8u + (lane & 3u) * 4u;
+        uint q0 = sg_k * 8u;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint q = q0 + k;
+            uint pw = base_w + 17u * q;
+            uint a0 = packed[pw + lane];
+            uint b0 = packed[pw + lane + 1u];
+            uint eb0 = (packed[pw + e_off0] >> e_sh0) & 255u;
+            uint a1 = packed[pw + 8u + lane];
+            uint b1 = packed[pw + 9u + lane];
+            uint eb1 = (packed[pw + 8u + e_off0] >> e_sh1) & 255u;
+            uint u0 = (a0 >> sh0) | (b0 << (32u - sh0));
+            uint u1 = (lane < 4u) ? ((a1 >> 24u) | (b1 << 8u)) : b1;
+            uint off = q * 128u + lane_off;
+            accum_down(u0, e8m0_half(eb0), base_y, off, m, s0, s1, s2, s3);
+            accum_down(u1, e8m0_half(eb1), base_y, off + 64u, m, s0, s1, s2, s3);
+        }
+        s0 = subgroupAdd(s0);
+        if (m > 1u) s1 = subgroupAdd(s1);
+        if (m > 2u) s2 = subgroupAdd(s2);
+        if (m > 3u) s3 = subgroupAdd(s3);
+        if (lane == 0u) {
+            uint sidx = (local_row * 4u + sg_k) * 4u;
+            partial[sidx] = s0;
+            if (m > 1u) partial[sidx + 1u] = s1;
+            if (m > 2u) partial[sidx + 2u] = s2;
+            if (m > 3u) partial[sidx + 3u] = s3;
+        }
+        barrier();
+        if (sg_k == 0u && lane == 0u) {
+            uint bs = local_row * 16u;
+            uint out_idx = routes * 4096u + r0 * 768u + row;
+            y[out_idx] = (partial[bs] + partial[bs + 4u]) + (partial[bs + 8u] + partial[bs + 12u]);
+            if (m > 1u)
+                y[out_idx + 768u] = (partial[bs + 1u] + partial[bs + 5u]) + (partial[bs + 9u] + partial[bs + 13u]);
+            if (m > 2u)
+                y[out_idx + 1536u] = (partial[bs + 2u] + partial[bs + 6u]) + (partial[bs + 10u] + partial[bs + 14u]);
+            if (m > 3u)
+                y[out_idx + 2304u] = (partial[bs + 3u] + partial[bs + 7u]) + (partial[bs + 11u] + partial[bs + 15u]);
+        }
+    }
+}
+#else
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint g = gl_WorkGroupID.y;
+    uint info = x4[g >> 2u][g & 3u];
+    uint slot = info & 255u;
+    uint r0 = (info >> 8u) & 255u;
+    uint m = info >> 16u;
+    uint blocks = down == 0u ? 24u : 128u;
+    uint base = (slot * 2u + down) * 1671168u + row * blocks * 17u;
+    uint x_base_v4 = 8u + r0 * 192u;
+    uint y_base = r0 * 4096u;
+    uint code_off = 1u + (lane & 15u);
+    bool hi_nib = lane >= 16u;
+    vec4 sum = vec4(0.0);
+
+    for (uint b = 0u; b < blocks; ++b) {
+        uint p = base + 17u * b;
+        uint e = (packed[p >> 2u] >> ((p & 3u) << 3u)) & 255u;
+        float scale = e8m0_half(e);
+        uint cp = p + code_off;
+        uint cb = (packed[cp >> 2u] >> ((cp & 3u) << 3u)) & 255u;
+        float w = hi_nib
+            ? e2m1_lut((cb >> 2u) & 28u, (cb << 24u) & 0x80000000u)
+            : e2m1_lut((cb << 2u) & 28u, (cb << 28u) & 0x80000000u);
+        float sw = scale * w;
+        uint i = 32u * b + lane;
+        if (down == 0u) {
+            uint i4 = i >> 2u;
+            uint ic = i & 3u;
+            sum.x = fma(sw, uintBitsToFloat(x4[x_base_v4 + i4][ic]), sum.x);
+            if (m > 1u) sum.y = fma(sw, uintBitsToFloat(x4[x_base_v4 + 192u + i4][ic]), sum.y);
+            if (m > 2u) sum.z = fma(sw, uintBitsToFloat(x4[x_base_v4 + 384u + i4][ic]), sum.z);
+            if (m > 3u) sum.w = fma(sw, uintBitsToFloat(x4[x_base_v4 + 576u + i4][ic]), sum.w);
+        } else {
+            sum.x = fma(sw, y[y_base + i], sum.x);
+            if (m > 1u) sum.y = fma(sw, y[y_base + 4096u + i], sum.y);
+            if (m > 2u) sum.z = fma(sw, y[y_base + 8192u + i], sum.z);
+            if (m > 3u) sum.w = fma(sw, y[y_base + 12288u + i], sum.w);
+        }
+    }
+    partial[lane] = sum;
+    for (uint d = 16u; d > 0u; d >>= 1u) {
+        barrier();
+        if (lane < d) partial[lane] += partial[lane + d];
+    }
+    if (lane == 0u) {
+        vec4 r = partial[0];
+        if (down == 0u) {
+            uint out_idx = y_base + row;
+            y[out_idx] = act(r.x);
+            if (m > 1u) y[out_idx + 4096u] = act(r.y);
+            if (m > 2u) y[out_idx + 8192u] = act(r.z);
+            if (m > 3u) y[out_idx + 12288u] = act(r.w);
+        } else {
+            uint out_idx = routes * 4096u + r0 * 768u + row;
+            y[out_idx] = r.x;
+            if (m > 1u) y[out_idx + 768u] = r.y;
+            if (m > 2u) y[out_idx + 1536u] = r.z;
+            if (m > 3u) y[out_idx + 2304u] = r.w;
+        }
+    }
+}
+#endif

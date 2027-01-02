@@ -63,21 +63,42 @@ class LogStore:
         self.recs, self.off, self.buf, self.loaded = [], 0, b"", False
         self.lock = threading.Lock()
 
+    @classmethod
+    def normalize(cls, r):
+        if not isinstance(r, dict):
+            return None
+        d = {k: r[k] for k in cls.KEEP if k in r}
+        ph = r.get("phases") or {}
+        d["think"] = ph.get("think", r.get("think", 0))
+        d["content"] = ph.get("content", r.get("content", 0))
+        d["tool"] = ph.get("tool", r.get("tool", 0))
+        return d
+
+    def set_path(self, path):
+        with self.lock:
+            if path != self.path:
+                self.path = path
+                self.recs, self.off, self.buf, self.loaded = [], 0, b"", False
+
     def refresh(self):
         with self.lock:
             try:
                 size = os.path.getsize(self.path)
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError, OSError):
                 self.recs, self.off, self.buf, self.loaded = [], 0, b"", False
                 return
             if size < self.off:                        # truncated / rotated -> reload
                 self.off, self.buf, self.recs = 0, b"", []
             if size == self.off and self.loaded:       # nothing new
                 return
-            with open(self.path, "rb") as f:
-                f.seek(self.off)
-                self.buf += f.read()
-                self.off = f.tell()
+            try:
+                with open(self.path, "rb") as f:
+                    f.seek(self.off)
+                    self.buf += f.read()
+                    self.off = f.tell()
+            except (FileNotFoundError, PermissionError, OSError):
+                self.recs, self.off, self.buf, self.loaded = [], 0, b"", False
+                return
             parts = self.buf.split(b"\n")
             self.buf = parts.pop()                     # trailing partial line stays buffered
             for ln in parts:
@@ -88,12 +109,9 @@ class LogStore:
                     r = json.loads(ln)
                 except Exception:
                     continue
-                if not isinstance(r, dict):
-                    continue
-                d = {k: r[k] for k in self.KEEP if k in r}
-                ph = r.get("phases") or {}
-                d["think"], d["content"], d["tool"] = ph.get("think", 0), ph.get("content", 0), ph.get("tool", 0)
-                self.recs.append(d)
+                d = self.normalize(r)
+                if d is not None:
+                    self.recs.append(d)
             self.loaded = True
             if len(self.recs) > self.cap:
                 self.recs = self.recs[-self.cap:]
@@ -315,14 +333,15 @@ def scan_ssd_cache(cache_dir):
 
 
 _ssd_lock = threading.Lock()
-_ssd_cache = {"t": 0.0, "data": None}
+_ssd_cache = {"t": 0.0, "dir": None, "data": None}
 
 
-def ssd_stats():
+def ssd_stats(srv=None):
+    target_dir = (srv.get("cache_dir") or A.cache_dir) if (srv and srv.get("online")) else A.cache_dir
     now = time.time()
     with _ssd_lock:
-        if _ssd_cache["data"] is None or now - _ssd_cache["t"] >= A.ssd_ttl:
-            _ssd_cache["t"], _ssd_cache["data"] = now, scan_ssd_cache(A.cache_dir)
+        if _ssd_cache["data"] is None or _ssd_cache.get("dir") != target_dir or now - _ssd_cache["t"] >= A.ssd_ttl:
+            _ssd_cache["t"], _ssd_cache["dir"], _ssd_cache["data"] = now, target_dir, scan_ssd_cache(target_dir)
         return _ssd_cache["data"]
 
 
@@ -412,6 +431,8 @@ def server_info(force=False):
             return _srv_cache["data"]
         online, loaded, model, ctx, last_load_s, idle_s, idle_unload_s = False, None, None, None, None, None, 0
         started = None
+        log_path = None
+        cache_dir = None
         phase, phase_s, phase_detail = "offline", None, {}
         try:
             h = _get_json(BE + "/health", timeout=2)
@@ -425,6 +446,8 @@ def server_info(force=False):
             idle_s = h.get("idle_s")
             idle_unload_s = h.get("idle_unload_s", 0)
             started = h.get("started")
+            log_path = h.get("log")
+            cache_dir = h.get("cache_dir")
         except Exception:
             pass
         if online:
@@ -445,9 +468,27 @@ def server_info(force=False):
         data = {"online": online, "loaded": loaded, "phase": phase, "phase_s": phase_s,
                 "phase_detail": phase_detail, "backend": BE, "model": model,
                 "ctx": ctx, "last_load_s": last_load_s, "idle_s": idle_s, "idle_unload_s": idle_unload_s,
-                "started": started}
+                "started": started, "log": log_path, "cache_dir": cache_dir}
         _srv_cache["t"], _srv_cache["data"] = now, data
         return data
+
+
+def resolve_log_records(srv):
+    """Tail the backend's active log file when online and readable; fall back to GET /logs if missing/unreadable."""
+    active_log = srv["log"] if (srv and srv.get("online") and srv.get("log")) else A.log
+    LOG.set_path(active_log)
+    LOG.refresh()
+    if LOG.loaded:
+        return active_log, LOG.snapshot()
+    if srv and srv.get("online"):
+        try:
+            data = _get_json(BE + "/logs", timeout=2)
+            if isinstance(data, dict) and isinstance(data.get("records"), list):
+                norm = [d for r in data["records"] if (d := LogStore.normalize(r)) is not None]
+                return data.get("log") or active_log, norm
+        except Exception:
+            pass
+    return active_log, []
 
 
 # --------------------------------------------------------------------------- aggregation
@@ -1129,13 +1170,12 @@ class H(BaseHTTPRequestHandler):
                 win = (qs.get("window") or ["all"])[0]
                 if win not in ("all", "50", "200", "24h", "restart"):
                     win = "all"
-                LOG.refresh()
-                all_recs = LOG.snapshot()
                 srv = server_info()
+                active_log, all_recs = resolve_log_records(srv)
                 recs = filter_records(all_recs, win, started=srv.get("started"))
                 agg, hist, timeline, recent = aggregate(recs)
-                self._json(200, {"now": time.time(), "log": A.log, "window": win, "total_logged": len(all_recs),
-                                 "server": srv, "cache": cache_stats(srv), "ssd": ssd_stats(),
+                self._json(200, {"now": time.time(), "log": active_log, "window": win, "total_logged": len(all_recs),
+                                 "server": srv, "cache": cache_stats(srv), "ssd": ssd_stats(srv),
                                  "prefix": prefix_metrics(recs), "gpu": gpu_stats(),
                                  "agg": agg, "hist": hist, "timeline": timeline, "recent": recent})
             else:

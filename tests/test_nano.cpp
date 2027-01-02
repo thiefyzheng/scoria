@@ -234,26 +234,56 @@ void tile_test() {
 // Exercise singleton, pair, four-row and uneven expert groups, including
 // a token with no CPU work. Inputs are in token order, jobs in expert order.
 void grouped_expert_test() {
-    constexpr int n = 9, topk = 3, width = n*topk, hidden = 768, inter = 4096;
+    constexpr int n = 12, topk = 6, width = n*topk, hidden = 768, inter = 4096;
     constexpr int bytes = hidden*inter/32*17;
-    std::vector<uint8_t> bank(3*bytes);
+    std::vector<uint8_t> bank(9*bytes);
     std::mt19937 gen(111);
     for (size_t i = 0; i < bank.size(); ++i)
         bank[i] = i%17 ? gen() : 120 + gen()%3;
+    // Give expert 4 zero UP nibbles in rows 0..2047 while keeping its DOWN weights
+    // random, so blocks 0..63 of the intermediate activation are exact +0.0f and
+    // blocks 64..127 stay active for singleton DOWN compaction.
+    std::vector<uint8_t> up_bank = bank;
+    constexpr size_t up_row_bytes = (size_t)hidden / 32 * 17;
+    for (size_t r = 0; r < (size_t)inter / 2; ++r) {
+        uint8_t* row = up_bank.data() + 4 * (size_t)bytes + r * up_row_bytes;
+        for (size_t b = 0; b < (size_t)hidden / 32; ++b) {
+            row[b * 17] = 127;
+            std::fill_n(row + b * 17 + 1, 16, uint8_t(0));
+        }
+    }
     Vec latent = random_data(n*hidden), weights = random_data(width);
+    // Token 10 has all-zero latent (singleton all-zero DOWN fast return).
+    std::fill_n(latent.data() + 10 * hidden, hidden, 0.f);
     Vec scratch(width*(inter+hidden)), reference(n*hidden), actual(n*hidden,-1);
     std::vector<int> ids(width), routes;
+    // Expert counts: 0 -> 9 (8+1), 1 -> 7, 2 -> 6, 3 -> 1 (all-zero),
+    // 4 -> 1 (half-zero), 5 -> 5, 6 -> 4, 7 -> 3, 8 -> 2.
+    const std::vector<std::vector<int>> assign = {
+        {},                  // 0: empty token
+        {0, 1, 2, 5, 6, 7},  // 1
+        {0, 1, 2, 5, 6, 7},  // 2
+        {0, 1, 2, 5, 6, 7},  // 3
+        {0, 1, 2, 5, 6, 8},  // 4
+        {0, 1, 2, 5, 8},     // 5
+        {0, 1, 2},           // 6
+        {0, 1},              // 7
+        {0},                 // 8
+        {0},                 // 9
+        {3},                 // 10: all-zero singleton
+        {4},                 // 11: half-zero singleton
+    };
     for (int i = 0; i < n; ++i) {
-        const int count = i == 0 ? 0 : i == 1 ? 3 : i <= 3 ? 2 : 1;
+        const int count = (int)assign[i].size();
         for (int j = 0; j < count; ++j) {
-            ids[i*topk+j] = count-1-j;
+            ids[i*topk+j] = assign[i][j];
             routes.push_back(i*topk+j);
         }
-        scoria::nano_cpu_moe_avx2(bank.data(),bank.data(),latent.data()+i*hidden,
+        scoria::nano_cpu_moe_avx2(up_bank.data(),bank.data(),latent.data()+i*hidden,
             ids.data()+i*topk,weights.data()+i*topk,count,4,scratch.data(),reference.data()+i*hidden);
     }
     std::sort(routes.begin(),routes.end(),[&](int a, int b){ return ids[a] < ids[b]; });
-    scoria::nano_cpu_prefill(bank.data(),bank.data(),latent.data(),ids.data(),weights.data(),
+    scoria::nano_cpu_prefill(up_bank.data(),bank.data(),latent.data(),ids.data(),weights.data(),
         routes.data(),routes.size(),n,topk,4,scratch.data(),actual.data());
     for (size_t i = 0; i < actual.size(); ++i) {
         if (!std::isfinite(actual[i]) ||
@@ -306,6 +336,117 @@ void q8_test(int rows, int cols, bool grouped, int k = 128) {
     if (!grouped) copy.compare(expected);
 }
 
+void batch_sparse_test(int pos0) {
+    using namespace scoria::nano;
+    constexpr int B = 16;
+    const int max_n = pos0 + B;
+    Vec q_idx = random_data(B * 512), w_idx = random_data(B * 4), k_idx = random_data(max_n * 128);
+    Vec q_att = random_data(B * 4096), k_att = random_data(max_n * 256), v_att = random_data(max_n * 256);
+    Device dq_idx(q_idx), dw_idx(w_idx), dk_idx(k_idx);
+    Device dq_att(q_att), dk_att(k_att), dv_att(v_att);
+    int blocks = std::min(128, (max_n + 255) / 256);
+    size_t work_stride = (size_t)blocks * 256 + 2;
+    unsigned *b_keys, *b_work, *s_keys, *s_work;
+    int *b_ids, *s_ids;
+    check(hipMalloc(&b_keys, (size_t)B * max_n * sizeof(unsigned)));
+    check(hipMalloc(&b_work, (size_t)B * work_stride * sizeof(unsigned)));
+    check(hipMalloc(&b_ids, (size_t)B * 2048 * sizeof(int)));
+    check(hipMalloc(&s_keys, (size_t)max_n * sizeof(unsigned)));
+    check(hipMalloc(&s_work, work_stride * sizeof(unsigned)));
+    check(hipMalloc(&s_ids, 2048 * sizeof(int)));
+    Device dy_batch(Vec(B * 4096)), dy_ref(Vec(B * 4096));
+
+    index_score_batch<<<dim3((max_n + 7) / 8, B), 256>>>(dq_idx.p, dk_idx.p, dw_idx.p, pos0, max_n, b_keys);
+    select_positions_batch(b_keys, pos0, max_n, B, b_work, b_ids, nullptr);
+    attention_gather_batch<<<dim3(16, B), 256>>>(dq_att.p, dk_att.p, dv_att.p, b_ids, dy_batch.p);
+
+    std::vector<int> got_ids((size_t)B * 2048), ref_ids(2048);
+    check(hipMemcpy(got_ids.data(), b_ids, got_ids.size() * sizeof(int), hipMemcpyDeviceToHost));
+    for (int r = 0; r < B; ++r) {
+        int n = pos0 + r + 1;
+        index_score<<<(n + 7) / 8, 256>>>(dq_idx.p + (size_t)r * 512, dk_idx.p, dw_idx.p + (size_t)r * 4, n, s_keys);
+        select_positions(s_keys, n, s_work, s_ids, nullptr);
+        attention<<<16, 256>>>(dq_att.p + (size_t)r * 4096, dk_att.p, dv_att.p, 2048, dy_ref.p + (size_t)r * 4096, s_ids);
+        check(hipMemcpy(ref_ids.data(), s_ids, 2048 * sizeof(int), hipMemcpyDeviceToHost));
+        for (int j = 0; j < 2048; ++j)
+            if (got_ids[(size_t)r * 2048 + j] != ref_ids[j])
+                throw std::runtime_error("batched sparse selection mismatch");
+    }
+    Vec ref_out(B * 4096);
+    check(hipMemcpy(ref_out.data(), dy_ref.p, ref_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+    printf("batched sparse %d+%d: ", pos0, B);
+    dy_batch.compare(ref_out);
+    check(hipFree(b_keys));
+    check(hipFree(b_work));
+    check(hipFree(b_ids));
+    check(hipFree(s_keys));
+    check(hipFree(s_work));
+    check(hipFree(s_ids));
+}
+
+void kv_stream_test() {
+    using namespace scoria::nano;
+    constexpr int cap = 12288, cache_pos = 4096, mask = cache_pos - 1, nk = 2048;
+    Vec full_k = random_data((size_t)cap * 256);
+    Vec full_v = random_data((size_t)cap * 256);
+    Vec q = random_data(4096);
+    Device dfk(full_k), dfv(full_v), dq(q);
+    Device dc_k(Vec((size_t)cache_pos * 256)), dc_v(Vec((size_t)cache_pos * 256));
+    Device dg_k(Vec((size_t)nk * 256)), dg_v(Vec((size_t)nk * 256));
+    Device dy_ref(Vec(4096)), dy_got(Vec(4096)), dy_split(Vec(4096));
+    Device d_scratch(Vec(attention_scratch_bytes / sizeof(float)));
+    int *d_tags = nullptr, *d_claim = nullptr, *d_ids = nullptr;
+    void *hk = nullptr, *hv = nullptr;
+    float *dk_h = nullptr, *dv_h = nullptr;
+    check(hipMalloc(&d_tags, (size_t)cache_pos * sizeof(int)));
+    check(hipMalloc(&d_claim, (size_t)cache_pos * sizeof(int)));
+    check(hipMalloc(&d_ids, (size_t)nk * sizeof(int)));
+    check(hipMemset(d_tags, 0xff, (size_t)cache_pos * sizeof(int)));
+    const size_t hbytes = (size_t)cap * 256 * sizeof(float);
+    check(hipHostMalloc(&hk, hbytes, hipHostMallocMapped));
+    check(hipHostMalloc(&hv, hbytes, hipHostMallocMapped));
+    check(hipHostGetDevicePointer((void**)&dk_h, hk, 0));
+    check(hipHostGetDevicePointer((void**)&dv_h, hv, 0));
+
+    // Store all 12288 rows in 512-row batches (3 full wrap-arounds of the 4K hot cache).
+    for (int base = 0; base < cap; base += 512) {
+        kv_store_cached<<<512, 256>>>(dfk.p + (size_t)base * 256, dfv.p + (size_t)base * 256,
+                                      dc_k.p, dc_v.p, d_tags, dk_h, dv_h, base, mask);
+    }
+
+    // Build 2048 positions intentionally containing modulo-4096 collisions (i, i+4096, i+8192).
+    std::vector<int> ids;
+    ids.reserve(nk);
+    for (int i = 0; i < 600; ++i) {
+        ids.push_back(i);
+        ids.push_back(i + 4096);
+        ids.push_back(i + 8192);
+    }
+    for (int i = 600; i < 600 + (nk - 1800); ++i) ids.push_back(i + 8192);
+    check(hipMemcpy(d_ids, ids.data(), (size_t)nk * sizeof(int), hipMemcpyHostToDevice));
+
+    attention<<<16, 256>>>(dq.p, dfk.p, dfv.p, nk, dy_ref.p, d_ids);
+    Vec ref_out(4096);
+    check(hipMemcpy(ref_out.data(), dy_ref.p, ref_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    for (int pass = 0; pass < 2; ++pass) {
+        kv_gather_read<<<nk, 256>>>(dc_k.p, dc_v.p, d_tags, dk_h, dv_h, d_ids,
+                                    dg_k.p, dg_v.p, d_claim, mask);
+        kv_cache_fill<<<nk, 256>>>(dc_k.p, dc_v.p, d_tags, dg_k.p, dg_v.p, d_ids, d_claim, mask);
+        attention<<<16, 256>>>(dq.p, dg_k.p, dg_v.p, nk, dy_got.p, nullptr);
+        split_attention(dq.p, dg_k.p, dg_v.p, nk, dy_split.p, nullptr, d_scratch.p, nullptr);
+        printf("kv_stream pass %d attention: ", pass + 1);
+        dy_got.compare(ref_out);
+        printf("kv_stream pass %d split_attention: ", pass + 1);
+        dy_split.compare(ref_out);
+    }
+    check(hipHostFree(hk));
+    check(hipHostFree(hv));
+    check(hipFree(d_tags));
+    check(hipFree(d_claim));
+    check(hipFree(d_ids));
+}
+
 int main() {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
@@ -321,6 +462,9 @@ int main() {
     sparse_test(262144);
     sparse_test(524288);
     index_test();
+    batch_sparse_test(2048);
+    batch_sparse_test(4096);
+    kv_stream_test();
     attention_test();
     recurrent_test();
 }

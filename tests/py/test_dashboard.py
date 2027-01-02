@@ -489,3 +489,92 @@ def test_dashboard_telemetry_fixes(monkeypatch):
     state["started"], state["model"] = 200.0, "model-b"
     assert D.server_info(force=True)["model"] == "model-b"
 
+
+def test_dashboard_follows_backend_log_path(http, tmp_path, monkeypatch):
+    other_log = tmp_path / "external.jsonl"
+    other_log.write_text(json.dumps(rec(150.0, prompt=2000, reused=500, tok_s=77.5)) + "\n")
+    srv_state = {"online": True, "loaded": True, "phase": "idle", "phase_s": 1.0,
+                 "phase_detail": {}, "backend": D.BE, "model": "ext-model",
+                 "ctx": 65536, "last_load_s": 5.0, "idle_s": 1.0, "idle_unload_s": 0,
+                 "started": 100.0, "log": str(other_log), "cache_dir": ""}
+    monkeypatch.setattr(D, "server_info", lambda force=False: dict(srv_state))
+    with urllib.request.urlopen(http + "/api/stats?window=restart", timeout=10) as r:
+        d = json.load(r)
+    assert d["log"] == str(other_log)
+    assert d["agg"]["requests"] == 1
+    assert d["recent"][0]["tok_s"] == 77.5
+
+    # When backend goes offline, dashboard falls back to configured A.log
+    srv_state["online"] = False
+    srv_state["log"] = None
+    with urllib.request.urlopen(http + "/api/stats?window=all", timeout=10) as r:
+        d2 = json.load(r)
+    assert d2["log"] == D.A.log
+    assert d2["agg"]["requests"] == 3
+
+
+def test_dashboard_falls_back_to_backend_logs_endpoint(http, monkeypatch):
+    remote_path = "/nonexistent/remote/serve.jsonl"
+    srv_state = {"online": True, "loaded": True, "phase": "idle", "phase_s": 1.0,
+                 "phase_detail": {}, "backend": D.BE, "model": "ext-model",
+                 "ctx": 65536, "last_load_s": 5.0, "idle_s": 1.0, "idle_unload_s": 0,
+                 "started": 100.0, "log": remote_path, "cache_dir": ""}
+    monkeypatch.setattr(D, "server_info", lambda force=False: dict(srv_state))
+
+    def fake_get(url, timeout=2):
+        if url.endswith("/logs"):
+            return {"log": remote_path, "started": 100.0,
+                    "records": [rec(120.0, prompt=800, reused=200, tok_s=64.0)]}
+        raise urllib.error.URLError("unexpected")
+
+    monkeypatch.setattr(D, "_get_json", fake_get)
+    with urllib.request.urlopen(http + "/api/stats?window=restart", timeout=10) as r:
+        d = json.load(r)
+    assert d["log"] == remote_path
+    assert d["agg"]["requests"] == 1
+    assert d["recent"][0]["tok_s"] == 64.0
+    assert d["agg"]["phases"]["think"] == 10
+
+
+def test_ssd_stats_follows_backend_cache_dir(tmp_path, monkeypatch):
+    d1 = tmp_path / "kv1"
+    d2 = tmp_path / "kv2"
+    mk_ssd(d1, snaps=[("a.sckv", 16)])
+    mk_ssd(d2, snaps=[("b.sckv", 16), ("c.sckv", 16)])
+    monkeypatch.setattr(D.A, "cache_dir", str(d1))
+    monkeypatch.setattr(D.A, "ssd_ttl", 3600)
+    monkeypatch.setitem(D._ssd_cache, "data", None)
+    monkeypatch.setitem(D._ssd_cache, "dir", None)
+    monkeypatch.setitem(D._ssd_cache, "t", 0.0)
+    assert D.ssd_stats({"online": True, "cache_dir": str(d1)})["snapshots"] == 1
+    # Switching backend cache_dir invalidates the cached scan immediately despite long TTL
+    assert D.ssd_stats({"online": True, "cache_dir": str(d2)})["snapshots"] == 2
+    assert D.ssd_stats({"online": False, "cache_dir": str(d2)})["snapshots"] == 1
+
+
+def test_serve_health_and_logs_endpoint(tmp_path, monkeypatch):
+    import serve as S
+
+    log_path = tmp_path / "custom.jsonl"
+    kv_path = tmp_path / "kv"
+    monkeypatch.setattr(S, "A", S.build_parser().parse_args(
+        ["--log", str(log_path), "--cache-dir", str(kv_path)]))
+    monkeypatch.setattr(S, "RECENT_LOGS", S.deque(maxlen=2000))
+    S.log({"t": 123.0, "prompt": 50, "text": "drop", "ids": [1, 2], "gen": [3]})
+    assert len(S.RECENT_LOGS) == 1
+    entry = S.RECENT_LOGS[0]
+    assert entry["t"] == 123.0 and entry["prompt"] == 50
+    for big in ("text", "ids", "gen"):
+        assert big not in entry
+    eng = S.Engine.__new__(S.Engine)
+    eng.is_loaded = lambda: False
+    eng.phase = "unloaded"
+    eng.phase_since = 0.0
+    eng.phase_detail = {}
+    eng.ctx = 4096
+    eng.last_used = 0.0
+    eng.last_load_s = None
+    st = eng.status()
+    assert st["log"] == str(log_path)
+    assert st["cache_dir"] == str(kv_path)
+

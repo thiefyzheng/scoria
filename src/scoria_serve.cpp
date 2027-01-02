@@ -1045,7 +1045,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (scoria::peek_arch(pack) == "nemochonk") {
-        return scoria::serve_nano(pack, ctx_set ? opt.max_ctx : 2048, poll_cancel, nano_lookup, opt.dflash_dir.c_str());
+        return scoria::serve_nano(pack, ctx_set ? opt.max_ctx : 2048, poll_cancel, nano_lookup,
+                                  opt.dflash_dir.c_str(), kv_stream_arg > 0);
     }
     if (scoria::peek_arch(pack) == "muse-glimmer") {
         return serve_glimmer(pack, opt.max_ctx, opt.kv_bits, opt.dflash_dir);

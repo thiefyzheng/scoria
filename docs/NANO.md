@@ -359,8 +359,11 @@ Do not treat this as a general decode improvement.
   subsequent work is submitted. `SCORIA_NANO_CPU_POOL=1` replaces scalar
   OpenMP work with persistent workers (`SCORIA_NANO_CPU_SPIN_US=0..5000`).
   Neither the split schedule nor the pool reliably improved throughput here.
-- `SCORIA_NANO_PREFILL_ROWS=128` or `256` enables larger tiles when staging
-  memory permits. RTX work is still chunked at 64. `SCORIA_NANO_PF_GROUP4=1`
+- `SCORIA_NANO_PREFILL_ROWS=128`, `256`, `512` or `1024` enables larger tiles
+  when staging memory permits. The XTX schedules across the full tile but
+  reuses 10 MiB of expert intermediate storage in waves of at most 640 routes.
+  Other scratch still grows with tile size and can reduce cache capacity.
+  RTX work is still chunked at 64. `SCORIA_NANO_PF_GROUP4=1`
   groups up to four resident routes per weight load. `SCORIA_NANO_PF_STREAM=1`
   uses a separate bounded XTX workspace for high-reuse misses. It compares
   estimated CPU work with transfer, repacking and GPU work, not measured
@@ -369,6 +372,32 @@ Do not treat this as a general decode improvement.
   `SCORIA_NANO_PF_STREAM_PCIE_GBS`). Check `SCORIA_NANO_STATS=1` for cumulative
   streamed expert counts. Streaming can change arithmetic and is not required
   for the table above.
+- `SCORIA_NANO_PF_BALANCE=1` is an alternative to `SCORIA_NANO_PF_STREAM=1`,
+  not an additional switch. It uses the async expert cache's existing pinned
+  staging ring and DMA stream. Without an async cache, misses stay on the host.
+  On each layer it reserves cache slots for the most reused missing experts,
+  protecting all resident hits and in-flight slots. The worker repacks and
+  transfers these experts directly into the cache while the CPU processes
+  the rest and the XTX runs resident hits. After the worker drains, the XTX
+  evaluates the promoted routes. Each transfer also warms the cache, but
+  replacing too many entries can hurt later requests. This policy replaces
+  normal admission during batched prefill only; scalar decode is unchanged.
+- The balance point uses measured preload time per pair (at least 64 pairs)
+  or `SCORIA_NANO_PF_STREAM_PCIE_GBS` as a fallback. The host estimate starts
+  at max(60 µs per expert, 26 µs per route) and is corrected using observed
+  layer timings. `SCORIA_NANO_PF_STREAM_MIN_REUSE` defaults to 3. With
+  `SCORIA_NANO_STATS=1`, `pf_balance` shows calibration and `pf_stream` counts
+  promoted experts, their routes and remaining host routes cumulatively.
+  `SCORIA_NANO_PF_PROFILE=1` separately reports CPU group sizes, exact zero
+  counts and UP/DOWN wall times per layer. Its activation scan adds overhead;
+  leave it off for throughput measurements.
+- `SCORIA_NANO_PF_FAST=1` enables opt-in AVX2 prefill UP/DOWN kernels using
+  128-bit `vpshufb` lookups, a precomputed `0.5 * e8m0` scale table,
+  register blocking (`M=1` with 4 rows, `M=2..4` with 2 rows), deferred
+  `act_sq_tanh_relu` after the strip loop, and exact-zero 32-element block
+  compaction on singleton DOWN. It preserves FP32 activations, E8M0 scales
+  and FP32 accumulators (pre-scaled `M=3,4` weights are mantissa-exact for
+  `e <= 252`), changing only reduction order.
 
 ### XTX-only coding preset and engine comparison
 
@@ -468,6 +497,118 @@ ranged from 73.9 to 87.0. Four of six generations matched the first; two
 repeats diverged at token 29. With the same settings, the short prompt
 measured 36.0 / 87.0 decode, with all six generations identical.
 
+**Balanced prefill and fast AVX2 follow-up:** keeping the same XTX-only
+preset, ranking, 12 CPU threads and bounded spinning (`GOMP_SPINCOUNT=30000`),
+three interleaved fresh processes per setting compared the 256-row baseline
+against `SCORIA_NANO_PF_BALANCE=1` at 512 rows, with and without
+`SCORIA_NANO_PF_FAST=1`, plus one trial adding `SCORIA_NANO_MISSES=hybrid`:
+
+| Configuration | Trials | Ready s | Prefill first / repeat tok/s | Decode first / repeat tok/s | Host miss first / repeat ms | TTFT first / repeat s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (256 rows) | 3 | 4.38 | 377.56 / 605.23 | 77.65 / 86.22 | 1139.3 / 680.8 | 1.36 / 0.85 |
+| `PF_BALANCE=1`, 512 rows | 3 | 4.37 | 575.82 / 785.14 | 79.58 / 88.20 | 648.5 / 430.9 | 0.89 / 0.65 |
+| + `PF_FAST=1` | 3 | 4.40 | **619.41 / 862.25** | 79.52 / 87.06 | 587.6 / 383.7 | 0.83 / 0.59 |
+| + `PF_FAST=1` + `hybrid` (5%) | 1 | 4.53 | 615.19 / 831.34 | 81.53 / 86.56 | 585.6 / 389.6 | 0.83 / 0.62 |
+
+- `PF_BALANCE=1` with 512 rows plus `PF_FAST=1` improved median coding
+  prefill by **64.1% first / 42.5% repeat** over baseline (+7.6% / +9.8%
+  over `PF_BALANCE=1` alone), with zero trial overlap (`ffast` 609.2–621.5
+  / 819.4–865.6 vs `fbal` 575.3–577.2 / 765.8–786.4). First/repeat decode
+  remained roughly unchanged and faster than Pyroclast's earlier coding
+  medians (65.2 / 60.9).
+- Adding `SCORIA_NANO_MISSES=hybrid` on top of `PF_BALANCE=1` did not
+  improve prefill because balanced promotion already moves high-reuse
+  misses to the XTX, leaving lower-reuse routes on CPU where the iGPU
+  contends for system RAM bandwidth.
+- Token differences match the baseline pattern: some trials diverged at
+  token 29 or 55 relative to the first baseline run (including baseline
+  repeats themselves).
+- Single-trial 1024-token prompt check with `PF_BALANCE=1` and
+  `SCORIA_NANO_PREFILL_ROWS=1024` (before `PF_FAST=1`) reached
+  729.08 / 783.58 tok/s prefill and 80.56 / 81.90 tok/s decode (cache
+  dropped from 5621 to 5586 slots, identical outputs across both passes).
+- Pyroclast (`8ffb066`) still leads prefill at ~790 / 1131 tok/s from the
+  earlier table; Scoria closed more than half of the first-prefill gap
+  while keeping CPU misses as the default and all new flags opt-in.
+
+**Direct-DMA pinning, progressive promotion overlap, and batched sparse
+attention (Phases A–E):**
+
+Opt-in controls added for high-throughput prefill:
+- `SCORIA_NANO_PF_THREADS=1..256` (defaults to `SCORIA_NANO_THREADS`):
+  separate OpenMP thread count for batched prefill (`14` = 6P+8E on Core
+  Ultra 7 255H while scalar decode stays at `12`).
+- `SCORIA_NANO_PIN_EXPERTS=0|1` (default `0`): registers mmap'd GGUF shards
+  via `hipHostRegister(..., hipHostRegisterReadOnly)` for zero-copy direct
+  PCIe DMA straight into the GPU repack ring (~1.7–2.0 s one-time setup),
+  eliminating worker `memcpy` contention with CPU OpenMP threads. When `0`,
+  the worker uses non-temporal AVX2 streaming copies (`_mm256_stream_si256`)
+  into the pinned staging ring to avoid cache pollution.
+- `SCORIA_NANO_PROMO_CHUNK=1..16` (default `4`): experts per GPU repack
+  chunk before launching promoted compute on `st_promo` concurrently with
+  resident hits on `st` and CPU misses.
+- `SCORIA_NANO_PF_WAVE=0..N` (default `0`, flat 2-barrier compact scratch):
+  optional route cap per UP+DOWN wave in `nano_cpu_prefill`.
+
+Additional unconditional fast paths (exact FP32 math):
+- F16C binary16 high-byte LUT MXFP4 decode (`#else` int8 fallback) and
+  single-pass `M = 5..8` (`R = 1`) grouped CPU kernels under
+  `SCORIA_NANO_PF_FAST=1`, with flat compact `scratch` indexing and
+  stack-buffered `REDUCE`.
+- O(N) counting sort, O(1) protected-slot epoch marks, zero-alloc
+  promotion packing, separate `d_promo_moe_h`, and `ev_res_done` recorded
+  before resident hits (`host` time down to ~3.5 ms across 28 layers,
+  `promo` submit wait `0.2–0.6 ms`).
+- Tiled FP32 `k_f32_gemv_tiled<8/4>` for batched router/indexer projections.
+- Batched sparse indexer and gathered attention past 2,048 positions
+  (bit-identical `max error 0` vs single-row reference at 2048+16 and
+  4096+16).
+- Eliminated the 4-token scalar prefill tail when drafting is disabled by
+  running `lm_head` directly on the last prefill row.
+
+Matched **XTX-only (`--layers 0`)** post-reboot medians (Core Ultra 7 255H +
+RX 7900 XTX, `SCORIA_NANO_CPU_POOL=1 SCORIA_NANO_CPU_SPIN_US=1500
+SCORIA_NANO_THREADS=12 SCORIA_NANO_PF_THREADS=14 SCORIA_NANO_CACHE_MIB=20480
+SCORIA_NANO_PF_FAST=1 SCORIA_NANO_PF_BALANCE=1 SCORIA_NANO_PF_GROUP4=1
+SCORIA_NANO_PREFILL_ROWS=512 SCORIA_NANO_PF_WMMA=1 SCORIA_NANO_WAVE_GEMV=1
+SCORIA_NANO_CACHE_ADAPT=1 SCORIA_NANO_PRELOAD=/tmp/p7/ranked.txt
+SCORIA_NANO_PRELOAD_LIMIT=5400`, 512-tok code prompt, 64 greedy outputs):
+
+| Configuration (XTX-only) | Trials | Ready s | Prefill first / repeat tok/s | Decode first / repeat tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-Phase-A baseline (`/tmp/p7/base_serve`) | 3 | 4.45 | 644.1 / 844.9 | 83.5 / 87.2 |
+| Pyroclast 0.7.6 `8ffb066` (reference) | 4 | 19.95 | 790 / 1,131 | 65.2 / 60.9 |
+| Scoria `PIN_EXPERTS=0` (NT-memcpy) | 3 | 4.45 | 824.4 / 1,020.7 | 57.4 / 62.3 |
+| Scoria `PIN_EXPERTS=1` (direct DMA) | 3 | 6.16 | **885.6 / 1,038.8** | **76.9 / 75.5** |
+
+- With `PIN_EXPERTS=1`, Pass 1 coding prefill is **+12.1% faster than
+  Pyroclast** (`578.1 ms` vs `647 ms`), Pass 2 is within **8.2%** (`492.9 ms`
+  vs `452 ms`), decode is **+18% / +24% faster**, and startup is **3.2×
+  faster** (`6.16 s` vs `19.95 s`).
+- On the **4,096-token sparse coding prompt** (`--ctx 8192`, `src/nano.cpp`,
+  2 trials, `PIN_EXPERTS=1`), prefill jumped from **598.4 / 611.6 tok/s**
+  (`6.85 / 6.70 s`) to **978.9 / 965.7 tok/s** (`4.18 / 4.24 s`, **+63.6% /
+  +57.9%**, decode `57.4 / 57.3 tok/s`, all 4 outputs identical).
+- On the **6-token short France prompt** (3 trials, `PIN_EXPERTS=1`),
+  prefill was `110.5 / 63.6 ms` and decode `60.1 / 81.5 tok/s` (all 6
+  outputs identical).
+
+Separate **XTX + RTX 5060M (`--layers 4`)** medians (fresh 4-layer held-out
+calibration `/tmp/p7/ranked_rtx.txt`, same Scoria flags; **not** apples-to-apples
+with XTX-only above):
+
+| Workload (`--layers 4`) | Trials | Ready s | Prefill first / repeat tok/s | Decode first / repeat tok/s | RTX 5060M ms (P1) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512-tok coding, `PIN_EXPERTS=0` | 3 | 5.64 | 561.9 / 578.0 | 77.4 / 79.1 | 458.5 |
+| 512-tok coding, `PIN_EXPERTS=1` | 3 | 7.23 | 563.2 / 574.6 | **79.3 / 79.1** | 458.7 |
+| 4,096-tok sparse coding, `PIN_EXPERTS=1` | 1 | 7.27 | 553.0 / 552.1 | 56.6 / 56.4 | 3,669.4 |
+
+With `--layers 4`, RTX 5060M improves XTX cache hit rate (84.3% / 87.9%) and
+512-tok decode (`79.3 / 79.1 tok/s`), but synchronous 64-row batch execution
+on the 5060M (`458.7 ms` for 512 tok, `3,669 ms` for 4,096 tok) limits
+prefill throughput compared to `--layers 0` (`885.6 / 1,038.8 tok/s` on
+512-tok and `978.9 / 965.7 tok/s` on 4,096-tok).
+
 ### Integrated GPU expert misses
 
 CPU execution remains the default. To free CPU cores during text generation,
@@ -481,20 +622,52 @@ build/test_nano_igpu
 bin/scoria serve "$model" --nano-misses igpu
 ```
 
-For the native binaries and benchmarks set `SCORIA_NANO_MISSES=igpu` or
-`cpu`. An explicit server flag takes precedence. Selection fails if the
+To execute misses concurrently during batched prefill, use **hybrid**:
+
+```bash
+SCORIA_NANO_IGPU_PCT=5 bin/scoria serve "$model" --nano-misses hybrid
+```
+
+For native binaries and benchmarks set `SCORIA_NANO_MISSES=hybrid`, `igpu`
+or `cpu`. An explicit server flag takes precedence. Selection fails if the
 build or device lacks support. `SCORIA_IGPU_NAME` filters Vulkan devices.
 `SCORIA_IGPU_PORTABLE=1` forces the portable shader on Intel. The NPU
 vision backend does not execute text experts.
 
+Hybrid keeps scalar decode on CPU. For each batched layer it sends at most
+`SCORIA_NANO_IGPU_PCT` percent (1–99, default 5) of the remaining host miss
+routes to Vulkan, preferring complete groups with the most expert reuse.
+Singletons and groups that do not fit stay on CPU. The CPU runs the other
+routes concurrently, then adds the iGPU partial sums before returning the
+result to HIP. With `SCORIA_NANO_STATS=1` the server prints cumulative CPU
+and iGPU route counts. This is a route budget, not a time or core share.
+Both devices use system RAM, so concurrency can increase total latency.
+
 The CPU stages raw MXFP4 blocks in a 102 MiB buffer and combines weighted
 results. Up to 32 routes share a dispatch, with one copy per adjacent group
-of identical experts. Intel SIMD8 subgroups compute each output row on the
-tested device. The portable shader uses workgroup reduction. Both paths
+of identical experts. The shader reuses decoded weights for up to four
+routes. On Intel, one SIMD8 subgroup computes each UP row and four subgroups
+share a DOWN row. The portable shader uses workgroup reduction. Both paths
 produced relative RMS error below 0.000002 against AVX2 in the scalar and
 multi-dispatch tests. Different reduction orders can change generated IDs.
 
-A single 64-token code prompt with 16 greedy outputs, 8192 context, 16 GiB
+On the XTX-only coding preset above (Intel 255H, 12 CPU threads, 512 prompt
+and 64 generated tokens), three interleaved fresh processes per setting gave
+these medians with full prefill on both requests:
+
+| Host miss policy | Prefill first / repeat tok/s | Decode first / repeat tok/s |
+| --- | ---: | ---: |
+| CPU | 355 / 533 | 71.3 / 78.4 |
+| Hybrid, 2% | 357 / 534 | 74.8 / 75.1 |
+| Hybrid, 5% | 357 / 556 | 71.8 / 80.2 |
+
+First prefill was essentially unchanged. The modest repeat gain at 5% is
+workload-specific; decode still uses CPU and varied between trials. Both
+CPU and hybrid runs sometimes diverged at generated token 29. The CPU
+remains the recommended default.
+
+For historical context, before grouped shader reuse and hybrid execution,
+a single 64-token code prompt with 16 greedy outputs, 8192 context, 16 GiB
 XTX cache and four RTX layers gave the following results on the 255H.
 CPU time sums user and system time across threads for the entire process,
 including startup. Decode excludes the first token.
@@ -518,7 +691,7 @@ head, and tiles stop at recurrent checkpoints. Above position 2047, sparse
 selection still runs separately per row.
 
 Set `SCORIA_NANO_PREFILL_ROWS=0` for the older paired path, or use multiples
-of four through 256 to select tile size (64 by default). DFlash2 uses complete 16-row tiles
+of four through 1024 to select tile size (64 by default). DFlash2 uses complete 16-row tiles
 for target readout and KV injection, then pairs or single rows for the tail.
 Limits below 16 disable batched adapter prefill. Unavailable mapped
 host memory, tiny synchronous expert caches and optional FP16 RTX staging

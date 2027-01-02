@@ -2,8 +2,8 @@
 // to share the engine's HIP stream and move-only device buffers.
 __global__ void nano_capture(const float* x, const float* w, float* dst) {
     const int c = blockIdx.x * 256 + threadIdx.x;
-    x += blockIdx.y * kStreams;
-    dst += blockIdx.y * 5 * kEmb;
+    x += (size_t)blockIdx.y * kStreams;
+    dst += (size_t)blockIdx.y * 5 * kEmb;
     dst[c] = x[3*c] * w[0] + x[3*c+1] * w[1] + x[3*c+2] * w[2];
 }
 
@@ -157,14 +157,16 @@ struct NanoDraft {
         float theta;
     } layers[5];
     hipStream_t st;
+    int cap_rows = B;
     Matrix fc, hidden;
     Codes prev, next;
     F enc_norm, out_norm;
-    F captured{B*5*H}, residual{B*H}, norm{B*H}, dyn{B*DYN}, conv{B*H};
+    F captured, residual{B*H}, norm{B*H}, dyn{B*DYN}, conv{B*H};
     F qkv{B*QKV}, qrot{B*H}, attn{B*H}, proj{B*H}, gu{B*2*FF}, mid{B*FF};
     Half k_block{B*KV}, v_block{B*KV};
 
-    NanoDraft(const string& dir, int ctx, hipStream_t stream) : st(stream) {
+    NanoDraft(const string& dir, int ctx, hipStream_t stream, int max_cap_rows = B)
+        : st(stream), cap_rows(std::max(B, max_cap_rows)), captured((size_t)cap_rows * 5 * H) {
         std::ifstream config(dir + "/config.json");
         if (!config) throw std::runtime_error("Missing Nano DFlash2 config.json in " + dir);
         const auto cfg = nlohmann::json::parse(config);
@@ -214,24 +216,34 @@ struct NanoDraft {
     }
 
     void capture(int layer, int row, const float* streams, const float* hc_head_read, int rows = 1) {
+        if (row < 0 || rows <= 0 || row + rows > cap_rows)
+            throw std::logic_error("Nano DFlash2 capture out of bounds");
         for (int i = 0; i < 5; ++i) {
             if (layer == taps[i])
-                nano_capture<<<dim3(H/256,rows), 256, 0, st>>>(streams, hc_head_read, captured.data() + (5*row+i)*H);
+                nano_capture<<<dim3(H/256,rows), 256, 0, st>>>(streams, hc_head_read, captured.data() + ((size_t)5*row+i)*H);
         }
     }
 
     // Only the verified prefix is visible to propose(). A rejected row will
     // be overwritten by the next real token at the same absolute position.
     void inject(int pos, int rows) {
-        if (rows != 1 && rows != 2 && rows != 4 && rows != 8 && rows != B) throw std::logic_error("Invalid Nano DFlash2 injection size");
-        fc.apply(st, captured.data(), proj.data(), rows);
-        glimmer::rms_norm_f32<<<rows, 256, 0, st>>>(norm.data(), proj.data(), enc_norm.data(), H, eps);
-        for (auto& l : layers) {
-            l.k.apply(st, norm.data(), qkv.data(), rows, 2*KV);
-            l.v.apply(st, norm.data(), qkv.data()+KV, rows, 2*KV);
-            glimmer::dflash2_inject_kv<<<dim3(rows, 8), HD, 0, st>>>(
-                qkv.data(), 2*KV, l.k_norm.data(), l.keys.data(), l.values.data(),
-                8, HD, pos, l.window + glimmer::rewind_guard, l.theta, eps);
+        if (rows <= 0 || rows > cap_rows)
+            throw std::logic_error("Invalid Nano DFlash2 injection size");
+        int done = 0;
+        while (done < rows) {
+            const int rem = rows - done;
+            const int c = rem >= B ? B : rem >= 8 ? 8 : rem >= 4 ? 4 : rem;
+            const float* src = captured.data() + (size_t)done * 5 * H;
+            fc.apply(st, src, proj.data(), c);
+            glimmer::rms_norm_f32<<<c, 256, 0, st>>>(norm.data(), proj.data(), enc_norm.data(), H, eps);
+            for (auto& l : layers) {
+                l.k.apply(st, norm.data(), qkv.data(), c, 2*KV);
+                l.v.apply(st, norm.data(), qkv.data()+KV, c, 2*KV);
+                glimmer::dflash2_inject_kv<<<dim3(c, 8), HD, 0, st>>>(
+                    qkv.data(), 2*KV, l.k_norm.data(), l.keys.data(), l.values.data(),
+                    8, HD, pos + done, l.window + glimmer::rewind_guard, l.theta, eps);
+            }
+            done += c;
         }
     }
 

@@ -53,8 +53,10 @@ def build_parser():
                          "ram32 (32 GiB host RAM: no PLE mlock + VRAM-only 65K INT8 KV)")
     ap.add_argument("--ctx", type=int, default=None,
                     help="max context length (default 65536, or 262144 with --profile iq5|q5-stream|q5k-max|desktop)")
-    ap.add_argument("--nano-misses", choices=("cpu", "igpu"),
-                    help="Nano expert cache misses (default SCORIA_NANO_MISSES or cpu, igpu requires Vulkan)")
+    ap.add_argument("--nano-misses", choices=("cpu", "igpu", "hybrid"),
+                    help="Nano expert cache misses (default SCORIA_NANO_MISSES or cpu). "
+                         "hybrid splits batched prefill between CPU and iGPU, keeping decode on CPU. "
+                         "igpu and hybrid require Vulkan.")
     ap.add_argument("--nano-lookup", action="store_true", help="experimental Nano prompt-lookup speculation")
     ap.add_argument("--kv", type=int, default=0, help="KV cache precision in bits (8, 16, or 0 for auto)")
     ap.add_argument("--kv-stream", action=argparse.BooleanOptionalAction, default=None,
@@ -123,6 +125,12 @@ VisionEncoder5060M = VisionEncoderCPU = compute_mrope_3d = None
 
 
 STARTED = time.time()   # wall clock at server start: the dashboard's "since restart" window
+RECENT_LOGS = deque(maxlen=2000)
+RECENT_LOGS_LOCK = threading.Lock()
+
+
+def _light_log_record(rec):
+    return {k: v for k, v in rec.items() if k not in ("text", "ids", "gen")}
 
 # Cover prompt construction and streaming as well as native engine access.
 REQUEST_LOCK = threading.Lock()
@@ -583,6 +591,8 @@ class Engine:
             "idle_unload_s": A.idle_unload,
             "last_load_s": self.last_load_s,
             "started": STARTED,
+            "log": os.path.abspath(os.path.expanduser(A.log)) if A.log else "",
+            "cache_dir": os.path.abspath(os.path.expanduser(A.cache_dir)) if A.cache_dir else "",
         }
 
     def _watchdog(self):
@@ -1551,7 +1561,7 @@ def init(argv=None):
     if A.nano_lookup and arch != "nemochonk":
         raise ValueError("--nano-lookup requires Nano")
     if arch == "nemochonk":
-        if (A.dflash and A.nano_lookup) or A.mtp or A.profile or A.kv or A.kv_stream:
+        if (A.dflash and A.nano_lookup) or A.mtp or A.profile or A.kv:
             raise ValueError("NemoChonk requires the default engine settings (with optional --mmproj / --vision-device)")
         if A.ctx > 524288:
             raise ValueError("Nano supports up to 524288 tokens")
@@ -1567,9 +1577,13 @@ def init(argv=None):
 
 
 def log(rec):
-    os.makedirs(os.path.dirname(os.path.abspath(A.log)), exist_ok=True)
-    with open(A.log, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+    light = _light_log_record(rec)
+    with RECENT_LOGS_LOCK:
+        RECENT_LOGS.append(light)
+    if A.log:
+        os.makedirs(os.path.dirname(os.path.abspath(A.log)), exist_ok=True)
+        with open(A.log, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 
 
 def _render_chat(body):
@@ -1678,6 +1692,14 @@ class H(BaseHTTPRequestHandler):
             }]})
         if self.path.startswith("/health"):
             return self._json(200, ENGINE.status())
+        if self.path.rstrip("/") == "/logs":
+            with RECENT_LOGS_LOCK:
+                recs = list(RECENT_LOGS)
+            return self._json(200, {
+                "log": os.path.abspath(os.path.expanduser(A.log)) if A.log else "",
+                "started": STARTED,
+                "records": recs,
+            })
         if self.path.rstrip("/") == "/cache":
             return self._json(200, ENGINE.cache_stats())
         self._json(404, {"error": "not found"})

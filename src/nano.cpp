@@ -13,7 +13,7 @@
 #include "kernels/nano_wave_gemv.h"
 #include "nano_cpu.h"
 #ifdef SCORIA_VULKAN_MOE
-#include "vision/vulkan.h"
+#include "nano_hybrid.h"
 #endif
 #include "nano_5060m.h"
 #include "gguf_loader.h"
@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -45,6 +46,12 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#if __has_include(<unistd.h>)
+#include <unistd.h>
+#endif
 
 namespace scoria {
 namespace {
@@ -65,7 +72,7 @@ constexpr int kInter = 4096;
 constexpr int kExperts = 512;
 constexpr int kTopK = 10;
 constexpr int kBatch = kNanoPrefillRows;
-constexpr int kMaxPrefillRows = 256;
+constexpr int kMaxPrefillRows = 1024;
 constexpr int kRoutes = kBatch * kTopK;
 
 // Separate from the scalar exchange buffers at the start of stage_buf.
@@ -129,6 +136,8 @@ struct PrefillStageView {
 
 struct PrefillConfig {
     bool group4 = false;
+    bool balance = false;
+    double dma_us = 0, cpu_scale = 1;
     bool stream_misses = false;
     int stream_slots = 4;
     size_t stream_mib = 64;
@@ -346,6 +355,58 @@ __global__ void __launch_bounds__(256) k_f32_gemv(
     }
     sum = warp_sum(sum);
     if (lane == 0) y[row] = sum;
+}
+
+template<int T>
+__global__ void __launch_bounds__(256) k_f32_gemv_tiled(
+    const float4* __restrict__ w,
+    const float* __restrict__ x,
+    int N, int K,
+    float* __restrict__ y) {
+    static_assert(T == 4 || T == 8);
+    __shared__ __align__(16) float4 xs[T][32];
+    const int first = blockIdx.y * T;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    const int k4 = K >> 2;
+    const float4* wr = w + (size_t)row * k4;
+    float sum[T] = {};
+    for (int k0 = 0; k0 < k4; k0 += 32) {
+        if constexpr (T == 8) {
+            xs[warp][lane] = reinterpret_cast<const float4*>(x + (size_t)(first + warp) * K)[k0 + lane];
+        } else if (warp < 4) {
+            xs[warp][lane] = reinterpret_cast<const float4*>(x + (size_t)(first + warp) * K)[k0 + lane];
+        }
+        __syncthreads();
+        if (row < N) {
+            const float4 a = wr[k0 + lane];
+            #pragma unroll
+            for (int r = 0; r < T; ++r) {
+                const float4 b = xs[r][lane];
+                sum[r] = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, sum[r]))));
+            }
+        }
+        __syncthreads();
+    }
+    if (row < N) {
+        #pragma unroll
+        for (int r = 0; r < T; ++r) {
+            float v = warp_sum(sum[r]);
+            if (lane == 0) y[(size_t)(first + r) * N + row] = v;
+        }
+    }
+}
+
+static inline void launch_f32_gemv(const float4* w, const float* x, int N, int K,
+                                   int rows, float* y, hipStream_t st) {
+    if ((K & 127) == 0 && (rows & 7) == 0) {
+        k_f32_gemv_tiled<8><<<dim3((N + 7) / 8, rows / 8), 256, 0, st>>>(w, x, N, K, y);
+    } else if ((K & 127) == 0 && (rows & 3) == 0) {
+        k_f32_gemv_tiled<4><<<dim3((N + 7) / 8, rows / 4), 256, 0, st>>>(w, x, N, K, y);
+    } else {
+        k_f32_gemv<<<dim3((N + 7) / 8, rows), 256, 0, st>>>(w, x, N, K, y);
+    }
 }
 
 __global__ void k_broadcast_emb(const float* __restrict__ emb, float* __restrict__ streams) {
@@ -772,14 +833,30 @@ struct GlobalExpertCache {
         const uint8_t* dn_src = nullptr;
     };
     struct RingSlot {
-        uint8_t* up_c = nullptr;
-        uint8_t* up_s = nullptr;
-        uint8_t* dn_c = nullptr;
-        uint8_t* dn_s = nullptr;
+        uint8_t* raw_up = nullptr;
+        uint8_t* raw_dn = nullptr;
         hipEvent_t ev = nullptr;
         bool in_use = false;
         int key = -1;
         int slot = -1;
+    };
+    struct PromoSpan {
+        int offset = 0;
+        int quads = 0;
+        int pairs = 0;
+        int singles = 0;
+    };
+    struct PromoBatch {
+        std::vector<PromoJob> jobs;
+        std::vector<PromoSpan> spans;
+        const int* gpu_slots = nullptr;
+        const int* gpu_order = nullptr;
+        const float* gpu_wts = nullptr;
+        const float* d_latent = nullptr;
+        float* d_moe_h = nullptr;
+        float* d_routed_parts = nullptr;
+        hipEvent_t ev_res_done = nullptr;
+        int chunk_size = 4;
     };
 
     int cap = 0;
@@ -794,6 +871,11 @@ struct GlobalExpertCache {
     std::vector<uint8_t> freq;                          // [40 * 512], used when adaptive_admission
     std::vector<uint8_t> slot_in_dma;                   // [cap]
     std::vector<uint8_t> key_in_dma;                    // [40 * 512]
+    std::vector<uint32_t> slot_prot_gen;                // [cap], O(1) protected-slot mark
+    uint32_t prot_epoch = 0;
+    bool direct_dma = false;                            // true when GGUF shards are hipHostRegistered
+    double last_batch_dma_ms = 0.0;
+    int last_batch_n = 0;
     DevBuf up_codes, up_scales, down_codes, down_scales;
 
     // Adaptive admission state (opt-in via SCORIA_NANO_CACHE_ADAPT=1)
@@ -808,16 +890,24 @@ struct GlobalExpertCache {
     // Background promoter state
     bool async_enabled = false;
     hipStream_t st_dma = nullptr;
+    hipStream_t st_promo = nullptr;
+    hipEvent_t ev_dma_chunk = nullptr;
+    hipEvent_t ev_promo_done = nullptr;
+    DevBuf d_promo_raw;
     RingSlot ring[kPromoRing]{};
     int next_ring = 0;
     std::mutex mu;
     std::condition_variable cv_work;
     std::condition_variable cv_drain;
+    std::condition_variable cv_submit;
     std::deque<PromoJob> job_q;
+    std::deque<PromoBatch> batch_q;
+    bool promo_submitted = true;
     std::vector<std::pair<int, int>> done_q;
     bool stop_req = false;
     bool drain_req = false;
     std::thread worker;
+    std::exception_ptr dma_error;  // published under mu, rethrown on the inference thread
 
     std::vector<uint64_t> route_counts;
 
@@ -894,6 +984,8 @@ struct GlobalExpertCache {
         }
         node_of_slot.resize(cap);
         slot_in_dma.assign(cap, 0);
+        slot_prot_gen.assign(cap, 0);
+        prot_epoch = 0;
         slot_is_hot.assign(cap, 0);
         hot_cap = 0;
         if (hot_pct > 0 && cap >= 64) {
@@ -913,16 +1005,27 @@ struct GlobalExpertCache {
         if (cap > 0) {
             HIPCK(hipStreamCreateWithFlags(&st_dma, hipStreamNonBlocking));
             const int n_ring = (cap >= 64) ? kPromoRing : 1;
+            d_promo_raw = DevBuf((size_t)n_ring * 2 * kExpRawBytes);
             for (int r = 0; r < n_ring; ++r) {
-                HIPCK(hipHostMalloc(&ring[r].up_c, kExpCodesBytes, hipHostMallocDefault));
-                HIPCK(hipHostMalloc(&ring[r].up_s, kExpScalesBytes, hipHostMallocDefault));
-                HIPCK(hipHostMalloc(&ring[r].dn_c, kExpCodesBytes, hipHostMallocDefault));
-                HIPCK(hipHostMalloc(&ring[r].dn_s, kExpScalesBytes, hipHostMallocDefault));
+                HIPCK(hipHostMalloc(&ring[r].raw_up, kExpRawBytes, hipHostMallocDefault));
+                HIPCK(hipHostMalloc(&ring[r].raw_dn, kExpRawBytes, hipHostMallocDefault));
                 HIPCK(hipEventCreateWithFlags(&ring[r].ev, hipEventDisableTiming));
             }
             if (cap >= 64) {
+                HIPCK(hipStreamCreateWithFlags(&st_promo, hipStreamNonBlocking));
+                HIPCK(hipEventCreateWithFlags(&ev_dma_chunk, hipEventDisableTiming));
+                HIPCK(hipEventCreateWithFlags(&ev_promo_done, hipEventDisableTiming));
                 async_enabled = true;
-                worker = std::thread([this] { worker_loop(); });
+                worker = std::thread([this] {
+                    try { worker_loop(); }
+                    catch (...) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        dma_error = std::current_exception();
+                        promo_submitted = true;
+                        cv_drain.notify_all();
+                        cv_submit.notify_all();
+                    }
+                });
             }
         }
     }
@@ -932,14 +1035,11 @@ struct GlobalExpertCache {
         for (int r = 0; r < kPromoRing; ++r) {
             auto& rs = ring[r];
             if (!rs.in_use) continue;
-            if (wait_all) {
-                (void)hipEventSynchronize(rs.ev);
-                ready.emplace_back(rs.key, rs.slot);
-                rs.in_use = false;
-            } else if (hipEventQuery(rs.ev) == hipSuccess) {
-                ready.emplace_back(rs.key, rs.slot);
-                rs.in_use = false;
-            }
+            auto status = wait_all ? hipEventSynchronize(rs.ev) : hipEventQuery(rs.ev);
+            if (!wait_all && status == hipErrorNotReady) continue;
+            HIPCK(status);
+            ready.emplace_back(rs.key, rs.slot);
+            rs.in_use = false;
         }
         if (!ready.empty()) {
             std::lock_guard<std::mutex> lk(mu);
@@ -947,29 +1047,99 @@ struct GlobalExpertCache {
         }
     }
 
+    static void copy_nt_aligned(uint8_t* dst, const uint8_t* src, size_t bytes) {
+#if defined(__AVX2__)
+        if (((uintptr_t)dst & 31u) == 0 && (bytes & 31u) == 0) {
+            for (size_t i = 0; i < bytes; i += 32) {
+                __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v);
+            }
+            _mm_sfence();
+            return;
+        }
+#endif
+        std::memcpy(dst, src, bytes);
+    }
+
+    void dma_repack_job(const PromoJob& job) {
+        int r = next_ring++ & (kPromoRing - 1);
+        auto& rs = ring[r];
+        if (rs.in_use) {
+            HIPCK(hipEventSynchronize(rs.ev));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                done_q.emplace_back(rs.key, rs.slot);
+            }
+            rs.in_use = false;
+        }
+        const uint8_t* up_src = job.up_src;
+        const uint8_t* dn_src = job.dn_src;
+        if (!direct_dma) {
+            copy_nt_aligned(rs.raw_up, job.up_src, kExpRawBytes);
+            copy_nt_aligned(rs.raw_dn, job.dn_src, kExpRawBytes);
+            up_src = rs.raw_up;
+            dn_src = rs.raw_dn;
+        }
+        uint8_t* d_ur = d_promo_raw.p + (size_t)r * 2 * kExpRawBytes;
+        uint8_t* d_dr = d_ur + kExpRawBytes;
+        HIPCK(hipMemcpyAsync(d_ur, up_src, kExpRawBytes, hipMemcpyHostToDevice, st_dma));
+        HIPCK(hipMemcpyAsync(d_dr, dn_src, kExpRawBytes, hipMemcpyHostToDevice, st_dma));
+        k_repack_mxfp4_soa_pair<<<dim3((kExpBlocks + 255) / 256, 2), 256, 0, st_dma>>>(
+            d_ur, d_dr,
+            (uint4*)(up_codes.p + (size_t)job.slot * kExpCodesBytes),
+            up_scales.p + (size_t)job.slot * kExpScalesBytes,
+            (uint4*)(down_codes.p + (size_t)job.slot * kExpCodesBytes),
+            down_scales.p + (size_t)job.slot * kExpScalesBytes);
+        HIPCK(hipEventRecord(rs.ev, st_dma));
+        rs.key = job.key;
+        rs.slot = job.slot;
+        rs.in_use = true;
+    }
+
+    template<int M>
+    void launch_promo_wave(const PromoBatch& b, int offset, int n) {
+        static_assert(kRoutes % M == 0);
+        const auto* up_c = (const uint4*)up_codes.p;
+        const auto* dn_c = (const uint4*)down_codes.p;
+        for (; n > 0; n -= kRoutes, offset += kRoutes) {
+            int blocks = std::min(n, kRoutes) / M;
+            k_moe_up_cached<M><<<dim3(kInter / 32, blocks), 256, 0, st_promo>>>(
+                up_c, up_scales.p, b.d_latent, b.gpu_slots + offset, b.d_moe_h, b.gpu_order + offset);
+            k_moe_down_cached<M><<<dim3(kHidden / 16, blocks), 256, 0, st_promo>>>(
+                dn_c, down_scales.p, b.d_moe_h, b.gpu_slots + offset, b.gpu_wts + offset,
+                b.d_routed_parts, b.gpu_order + offset);
+        }
+    }
+
     void worker_loop() {
-        (void)hipSetDevice(0);
+        HIPCK(hipSetDevice(0));
         for (;;) {
             PromoJob job;
+            PromoBatch batch;
             bool has_job = false;
+            bool has_batch = false;
             bool do_drain = false;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                while (!stop_req && !drain_req && job_q.empty()) {
+                while (!stop_req && !drain_req && job_q.empty() && batch_q.empty()) {
                     bool any_in_use = false;
                     for (int r = 0; r < kPromoRing; ++r) any_in_use |= ring[r].in_use;
                     if (any_in_use) {
                         lk.unlock();
                         reap_ring_locked_or_free(false);
                         lk.lock();
-                        if (!stop_req && !drain_req && job_q.empty()) {
+                        if (!stop_req && !drain_req && job_q.empty() && batch_q.empty()) {
                             cv_work.wait_for(lk, std::chrono::microseconds(200));
                         }
                     } else {
                         cv_work.wait(lk);
                     }
                 }
-                if (!job_q.empty()) {
+                if (!batch_q.empty()) {
+                    batch = std::move(batch_q.front());
+                    batch_q.pop_front();
+                    has_batch = true;
+                } else if (!job_q.empty()) {
                     job = job_q.front();
                     job_q.pop_front();
                     has_job = true;
@@ -979,28 +1149,45 @@ struct GlobalExpertCache {
                     break;
                 }
             }
-            if (has_job) {
-                reap_ring_locked_or_free(false);
-                int r = next_ring++ & (kPromoRing - 1);
-                auto& rs = ring[r];
-                if (rs.in_use) {
-                    (void)hipEventSynchronize(rs.ev);
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        done_q.emplace_back(rs.key, rs.slot);
+            if (has_batch) {
+                const int total = (int)batch.jobs.size();
+                const auto t_b0 = (total > kPromoRing) ? clk::now() : clk::time_point{};
+                int launched = 0;
+                bool waited_res = false;
+                for (int i = 0; i < total; ++i) {
+                    reap_ring_locked_or_free(false);
+                    dma_repack_job(batch.jobs[i]);
+                    if ((i + 1) % batch.chunk_size == 0 || i + 1 == total) {
+                        HIPCK(hipEventRecord(ev_dma_chunk, st_dma));
+                        if (!waited_res && batch.ev_res_done) {
+                            HIPCK(hipStreamWaitEvent(st_promo, batch.ev_res_done, 0));
+                            waited_res = true;
+                        }
+                        HIPCK(hipStreamWaitEvent(st_promo, ev_dma_chunk, 0));
+                        for (int j = launched; j <= i; ++j) {
+                            const auto& sp = batch.spans[j];
+                            int off = sp.offset;
+                            if (sp.quads) { launch_promo_wave<4>(batch, off, sp.quads * 4); off += sp.quads * 4; }
+                            if (sp.pairs) { launch_promo_wave<2>(batch, off, sp.pairs * 2); off += sp.pairs * 2; }
+                            if (sp.singles) launch_promo_wave<1>(batch, off, sp.singles);
+                        }
+                        launched = i + 1;
                     }
-                    rs.in_use = false;
                 }
-                nano_repack_mxfp4_soa_expert(job.up_src, rs.up_c, rs.up_s);
-                nano_repack_mxfp4_soa_expert(job.dn_src, rs.dn_c, rs.dn_s);
-                (void)hipMemcpyAsync(up_codes.p + (size_t)job.slot * kExpCodesBytes, rs.up_c, kExpCodesBytes, hipMemcpyHostToDevice, st_dma);
-                (void)hipMemcpyAsync(up_scales.p + (size_t)job.slot * kExpScalesBytes, rs.up_s, kExpScalesBytes, hipMemcpyHostToDevice, st_dma);
-                (void)hipMemcpyAsync(down_codes.p + (size_t)job.slot * kExpCodesBytes, rs.dn_c, kExpCodesBytes, hipMemcpyHostToDevice, st_dma);
-                (void)hipMemcpyAsync(down_scales.p + (size_t)job.slot * kExpScalesBytes, rs.dn_s, kExpScalesBytes, hipMemcpyHostToDevice, st_dma);
-                (void)hipEventRecord(rs.ev, st_dma);
-                rs.key = job.key;
-                rs.slot = job.slot;
-                rs.in_use = true;
+                HIPCK(hipEventRecord(ev_promo_done, st_promo));
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (total > kPromoRing) {
+                        last_batch_dma_ms = std::chrono::duration<double, std::milli>(clk::now() - t_b0).count();
+                        last_batch_n = total - kPromoRing;
+                    }
+                    promo_submitted = true;
+                }
+                cv_submit.notify_all();
+                reap_ring_locked_or_free(false);
+            } else if (has_job) {
+                reap_ring_locked_or_free(false);
+                dma_repack_job(job);
                 reap_ring_locked_or_free(false);
             } else if (do_drain) {
                 reap_ring_locked_or_free(true);
@@ -1019,6 +1206,7 @@ struct GlobalExpertCache {
         std::vector<std::pair<int, int>> ready;
         {
             std::lock_guard<std::mutex> lk(mu);
+            if (dma_error) std::rethrow_exception(dma_error);
             if (done_q.empty()) return;
             ready.swap(done_q);
         }
@@ -1038,9 +1226,16 @@ struct GlobalExpertCache {
             std::unique_lock<std::mutex> lk(mu);
             drain_req = true;
             cv_work.notify_all();
-            cv_drain.wait(lk, [this] { return !drain_req; });
+            cv_drain.wait(lk, [this] { return !drain_req || dma_error; });
         }
         poll_completed();
+    }
+
+    void wait_promo_submitted() {
+        if (!async_enabled) return;
+        std::unique_lock<std::mutex> lk(mu);
+        cv_submit.wait(lk, [this] { return promo_submitted || dma_error; });
+        if (dma_error) std::rethrow_exception(dma_error);
     }
 
     void stop_promoter() {
@@ -1053,20 +1248,20 @@ struct GlobalExpertCache {
             worker.join();
         }
         async_enabled = false;
-        poll_completed();
+        // A failed worker may not have recorded the last ring event.
+        if (st_promo) (void)hipStreamSynchronize(st_promo);
+        if (st_dma) (void)hipStreamSynchronize(st_dma);
         for (int r = 0; r < kPromoRing; ++r) {
-            if (ring[r].ev)   { (void)hipEventDestroy(ring[r].ev); ring[r].ev = nullptr; }
-            if (ring[r].up_c) { (void)hipHostFree(ring[r].up_c); ring[r].up_c = nullptr; }
-            if (ring[r].up_s) { (void)hipHostFree(ring[r].up_s); ring[r].up_s = nullptr; }
-            if (ring[r].dn_c) { (void)hipHostFree(ring[r].dn_c); ring[r].dn_c = nullptr; }
-            if (ring[r].dn_s) { (void)hipHostFree(ring[r].dn_s); ring[r].dn_s = nullptr; }
+            if (ring[r].ev)     { (void)hipEventDestroy(ring[r].ev); ring[r].ev = nullptr; }
+            if (ring[r].raw_up) { (void)hipHostFree(ring[r].raw_up); ring[r].raw_up = nullptr; }
+            if (ring[r].raw_dn) { (void)hipHostFree(ring[r].raw_dn); ring[r].raw_dn = nullptr; }
             ring[r].in_use = false;
         }
-        if (st_dma) {
-            (void)hipStreamSynchronize(st_dma);
-            (void)hipStreamDestroy(st_dma);
-            st_dma = nullptr;
-        }
+        if (ev_dma_chunk)  { (void)hipEventDestroy(ev_dma_chunk); ev_dma_chunk = nullptr; }
+        if (ev_promo_done) { (void)hipEventDestroy(ev_promo_done); ev_promo_done = nullptr; }
+        if (st_promo)      { (void)hipStreamDestroy(st_promo); st_promo = nullptr; }
+        if (st_dma)        { (void)hipStreamDestroy(st_dma); st_dma = nullptr; }
+        d_promo_raw = DevBuf();
     }
 
     void adapt_and_decay() {
@@ -1196,7 +1391,7 @@ struct GlobalExpertCache {
     }
 
     bool enqueue_async(int layer, int expert, const uint8_t* up_bank, const uint8_t* down_bank,
-                       const int* protected_slots, int n_prot, uint32_t& evictions, size_t limit=kPromoMaxQ) {
+                       const int* protected_slots, int n_prot, uint32_t& evictions, size_t limit=kPromoMaxQ, int* reserved=nullptr) {
         if (!async_enabled) return false;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -1206,6 +1401,7 @@ struct GlobalExpertCache {
         int slot = pick_victim_slot(protected_slots, n_prot, evictions, vit);
         if (slot < 0) return false;
         int key = layer * kExperts + expert;
+        if (reserved) *reserved = slot;
         slot_in_dma[slot] = 1;
         key_in_dma[key] = 1;
         misses[key] = 0;
@@ -1220,19 +1416,84 @@ struct GlobalExpertCache {
         return true;
     }
 
+    void mark_protected(const int* protected_slots, int n_prot) {
+        if (++prot_epoch == 0) {
+            std::fill(slot_prot_gen.begin(), slot_prot_gen.end(), 0u);
+            prot_epoch = 1;
+        }
+        for (int p = 0; p < n_prot; ++p) {
+            int s = protected_slots[p];
+            if (s >= 0 && s < cap) slot_prot_gen[s] = prot_epoch;
+        }
+    }
+
+    int pick_victim_slot_marked(uint32_t& evictions, std::list<SlotNode>::iterator& out_vit) {
+        if (cap <= 0) return -1;
+        auto rit = lru.rbegin();
+        for (; rit != lru.rend(); ++rit) {
+            if (slot_in_dma[rit->slot] || slot_prot_gen[rit->slot] == prot_epoch) continue;
+            break;
+        }
+        if (rit == lru.rend()) return -1;
+        out_vit = std::prev(rit.base());
+        int old_key = out_vit->key;
+        if (old_key >= 0) {
+            slot_of[old_key] = -1;
+            out_vit->key = -1;
+            ++evictions;
+        } else {
+            ++n_used;
+        }
+        return out_vit->slot;
+    }
+
+    int reserve_promo_slot(int layer, int expert, uint32_t& evictions) {
+        if (!async_enabled) return -1;
+        std::list<SlotNode>::iterator vit;
+        int slot = pick_victim_slot_marked(evictions, vit);
+        if (slot < 0) return -1;
+        int key = layer * kExperts + expert;
+        slot_in_dma[slot] = 1;
+        key_in_dma[key] = 1;
+        misses[key] = 0;
+        lru.splice(lru.begin(), lru, vit);
+        return slot;
+    }
+
+    void submit_promo_batch(PromoBatch&& batch) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            promo_submitted = false;
+            batch_q.push_back(std::move(batch));
+        }
+        cv_work.notify_one();
+    }
+
     int promote_sync(int layer, int expert, const uint8_t* up_bank, const uint8_t* down_bank,
                      const int* protected_slots, int n_prot, uint32_t& evictions, hipStream_t st) {
         std::list<SlotNode>::iterator vit;
         int slot = pick_victim_slot(protected_slots, n_prot, evictions, vit);
         if (slot < 0) return -1;
         int key = layer * kExperts + expert;
-        auto& rs = ring[0];
-        nano_repack_mxfp4_soa_expert(up_bank + (size_t)expert * kExpRawBytes, rs.up_c, rs.up_s);
-        nano_repack_mxfp4_soa_expert(down_bank + (size_t)expert * kExpRawBytes, rs.dn_c, rs.dn_s);
-        HIPCK(hipMemcpyAsync(up_codes.p + (size_t)slot * kExpCodesBytes, rs.up_c, kExpCodesBytes, hipMemcpyHostToDevice, st));
-        HIPCK(hipMemcpyAsync(up_scales.p + (size_t)slot * kExpScalesBytes, rs.up_s, kExpScalesBytes, hipMemcpyHostToDevice, st));
-        HIPCK(hipMemcpyAsync(down_codes.p + (size_t)slot * kExpCodesBytes, rs.dn_c, kExpCodesBytes, hipMemcpyHostToDevice, st));
-        HIPCK(hipMemcpyAsync(down_scales.p + (size_t)slot * kExpScalesBytes, rs.dn_s, kExpScalesBytes, hipMemcpyHostToDevice, st));
+        const uint8_t* up_src = up_bank + (size_t)expert * kExpRawBytes;
+        const uint8_t* dn_src = down_bank + (size_t)expert * kExpRawBytes;
+        if (!direct_dma) {
+            auto& rs = ring[0];
+            copy_nt_aligned(rs.raw_up, up_src, kExpRawBytes);
+            copy_nt_aligned(rs.raw_dn, dn_src, kExpRawBytes);
+            up_src = rs.raw_up;
+            dn_src = rs.raw_dn;
+        }
+        uint8_t* d_ur = d_promo_raw.p;
+        uint8_t* d_dr = d_ur + kExpRawBytes;
+        HIPCK(hipMemcpyAsync(d_ur, up_src, kExpRawBytes, hipMemcpyHostToDevice, st));
+        HIPCK(hipMemcpyAsync(d_dr, dn_src, kExpRawBytes, hipMemcpyHostToDevice, st));
+        k_repack_mxfp4_soa_pair<<<dim3((kExpBlocks + 255) / 256, 2), 256, 0, st>>>(
+            d_ur, d_dr,
+            (uint4*)(up_codes.p + (size_t)slot * kExpCodesBytes),
+            up_scales.p + (size_t)slot * kExpScalesBytes,
+            (uint4*)(down_codes.p + (size_t)slot * kExpCodesBytes),
+            down_scales.p + (size_t)slot * kExpScalesBytes);
         vit->key = key;
         slot_of[key] = slot;
         misses[key] = 0;
@@ -1381,6 +1642,7 @@ struct NanoEngine {
     hipStream_t st = nullptr;
     hipEvent_t ev_router = nullptr;
     hipEvent_t ev_latent = nullptr;
+    hipEvent_t ev_res_done = nullptr;
 
     LayerWeights L[kLayers];
     F32Vec hc_head_read, output_norm;
@@ -1390,8 +1652,18 @@ struct NanoEngine {
     // State buffers
     DevBuf d_streams, d_x, d_shortcut, d_y, d_qkv, d_gate, d_alpha, d_beta;
     DevBuf d_q_attn, d_y_attn, d_split_scores;
-    DevBuf d_ffn_h, d_rlogits, d_latent, d_routed, d_routed_parts, d_shared, d_moe_h, d_logits;
+    DevBuf d_ffn_h, d_rlogits, d_latent, d_routed, d_routed_parts, d_shared, d_moe_h, d_promo_moe_h, d_logits;
     DevBuf d_conv, d_state, d_kv_k, d_kv_v;
+    bool kv_stream = false;
+    int kv_cache_pos = 8192;
+    int kv_stage_pos = 0;
+    int kv_max_pos = 0;
+    void* kv_host_k = nullptr;
+    void* kv_host_v = nullptr;
+    float* kv_dev_k = nullptr;
+    float* kv_dev_v = nullptr;
+    DevBuf d_kv_tag, d_kv_claim, d_kv_gather_k, d_kv_gather_v, d_kv_tmp_k, d_kv_tmp_v;
+    DevBuf d_kv_stage_k, d_kv_stage_v;
     DevBuf d_hits;
     DevBuf d_arg_i, d_arg_v, d_arg_out, d_pair;
     DevBuf d_ids_fb, d_wts_fb, d_lat_fb, d_slot_fb, d_hwts_fb, d_cpu_fb;
@@ -1426,12 +1698,18 @@ struct NanoEngine {
 
     // Global shared Tier-1 XTX expert cache for non-5060M MoE layers
     GlobalExpertCache cache;
+    bool pin_experts = false;
+    std::vector<void*> pinned_shards;
+    int promo_chunk = 4;
 
     // CPU Tier-3 scratch
 #ifdef SCORIA_VULKAN_MOE
     std::unique_ptr<VulkanVision> igpu;
+    int hybrid_pct = 0;
+    uint64_t hybrid_cpu_routes = 0, hybrid_igpu_routes = 0;
 #endif
     int cpu_threads = 14;
+    int pf_cpu_threads = 14;
     std::vector<float> cpu_scratch;
     std::vector<float> emb_tmp;
     const float* vis_rows = nullptr;
@@ -1439,6 +1717,7 @@ struct NanoEngine {
     int pos = 0;
     int capacity;
     DevBuf index_cache, index_tmp, index_keys, index_work, index_ids;
+    DevBuf index_q_batch, index_w_batch, index_keys_batch, index_work_batch, index_ids_batch;
 
     // Stats & telemetry
     bool print_stats = false;
@@ -1447,7 +1726,7 @@ struct NanoEngine {
     bool prefetch_misses = false;
     bool defer_promo = false;
     DecodeProfile dec_prof;
-    double wait_ms = 0, cpu_ms = 0, cuda_ms = 0;
+    double wait_ms = 0, wait_latent_ms = 0, wait_promo_ms = 0, pf_host_ms = 0, cpu_ms = 0, cuda_ms = 0;
     static double since(clk::time_point t) {
         return std::chrono::duration<double,std::milli>(clk::now()-t).count();
     }
@@ -1517,13 +1796,15 @@ struct NanoEngine {
         }
     }
 
-    explicit NanoEngine(std::unique_ptr<GgufState> m, int ctx, const string& adapter = {}) : model(std::move(m)), capacity(ctx) {
+    explicit NanoEngine(std::unique_ptr<GgufState> m, int ctx, const string& adapter = {},
+                        bool req_kv_stream = false) : model(std::move(m)), capacity(ctx) {
         auto t0 = clk::now();
         (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
         HIPCK(hipSetDevice(0));
         HIPCK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
         HIPCK(hipEventCreateWithFlags(&ev_router, hipEventDisableTiming));
         HIPCK(hipEventCreateWithFlags(&ev_latent, hipEventDisableTiming));
+        HIPCK(hipEventCreateWithFlags(&ev_res_done, hipEventDisableTiming));
 
         // Validate & parse Codex-compatible environment flags upfront.
         if (const char* overlap = std::getenv("SCORIA_NANO_OVERLAP")) {
@@ -1560,6 +1841,19 @@ struct NanoEngine {
             }
         }
         fp16_5060m = std::getenv("SCORIA_NANO_FP16_5060M") && std::atoi(std::getenv("SCORIA_NANO_FP16_5060M")) != 0;
+        pf_cfg.balance = parse_bool_env("SCORIA_NANO_PF_BALANCE");
+        const bool want_kv_stream = req_kv_stream || parse_bool_env("SCORIA_NANO_KV_STREAM");
+        if (const char* v = std::getenv("SCORIA_NANO_KV_CACHE_POS"); v && *v) {
+            size_t p = parse_nonneg_env("SCORIA_NANO_KV_CACHE_POS", v);
+            if (p < 2048 || p > 32768 || (p & (p - 1)) != 0)
+                throw std::runtime_error("SCORIA_NANO_KV_CACHE_POS must be a power of 2 in 2048..32768");
+            kv_cache_pos = (int)p;
+        }
+        kv_stream = want_kv_stream && capacity > kv_cache_pos;
+        pin_experts = parse_bool_env("SCORIA_NANO_PIN_EXPERTS");
+        if (const char* v = std::getenv("SCORIA_NANO_PROMO_CHUNK"); v && *v) {
+            promo_chunk = std::clamp<int>((int)parse_nonneg_env("SCORIA_NANO_PROMO_CHUNK", v), 1, 16);
+        }
         if (const char* v = std::getenv("SCORIA_NANO_PF_GROUP4")) {
             if (std::string_view(v) != "0" && std::string_view(v) != "1")
                 throw std::runtime_error("SCORIA_NANO_PF_GROUP4 must be 0 or 1");
@@ -1590,6 +1884,9 @@ struct NanoEngine {
         if (const char* v = std::getenv("SCORIA_NANO_PF_STREAM_GPU_US_ROW"))
             pf_cfg.gpu_us_per_row = (double)parse_nonneg_env("SCORIA_NANO_PF_STREAM_GPU_US_ROW", v);
 
+        if (pf_cfg.balance && pf_cfg.stream_misses)
+            throw std::runtime_error("Nano PF_BALANCE and PF_STREAM are mutually exclusive");
+        pf_cfg.dma_us = kPairBytes / (pf_cfg.pcie_gbps * 1e3);
         if (const char* v = std::getenv("SCORIA_NANO_PREFILL_ROWS")) {
             size_t req = parse_nonneg_env("SCORIA_NANO_PREFILL_ROWS", v);
             if (req > (size_t)kBatch) {
@@ -1598,16 +1895,34 @@ struct NanoEngine {
             }
         }
         cpu_threads = nano_cpu_default_threads();
+        pf_cpu_threads = cpu_threads;
+        if (const char* v = std::getenv("SCORIA_NANO_PF_THREADS"); v && *v) {
+            size_t t = parse_nonneg_env("SCORIA_NANO_PF_THREADS", v);
+            if (t < 1 || t > 256)
+                throw std::runtime_error("SCORIA_NANO_PF_THREADS must be in 1..256");
+            pf_cpu_threads = (int)t;
+        }
         if (const char* device = std::getenv("SCORIA_NANO_MISSES")) {
-            if (std::string(device) == "igpu") {
+            if (std::string_view(device) == "igpu" || std::string_view(device) == "hybrid") {
 #ifdef SCORIA_VULKAN_MOE
+                if (std::string_view(device) == "hybrid") {
+                    const char* key = "SCORIA_NANO_IGPU_PCT";
+                    const char* value = std::getenv(key);
+                    size_t pct = value ? parse_nonneg_env(key, value) : 5;
+                    if (pct < 1 || pct > 99)
+                        throw std::runtime_error("SCORIA_NANO_IGPU_PCT must be in 1..99");
+                    hybrid_pct = int(pct);
+                }
                 igpu = std::make_unique<VulkanVision>();
-                fprintf(stderr, "Nano expert misses on Vulkan iGPU\n");
+                if (hybrid_pct)
+                    fprintf(stderr, "Nano hybrid misses: prefill CPU + Vulkan iGPU (up to %d%%), decode CPU\n", hybrid_pct);
+                else
+                    fprintf(stderr, "Nano expert misses on Vulkan iGPU\n");
 #else
-                throw std::runtime_error("Nano igpu misses require SCORIA_VULKAN_VISION=ON");
+                throw std::runtime_error("Nano igpu and hybrid misses require SCORIA_VULKAN_VISION=ON");
 #endif
             } else if (std::string(device) != "cpu")
-                throw std::runtime_error("SCORIA_NANO_MISSES expects cpu or igpu");
+                throw std::runtime_error("SCORIA_NANO_MISSES expects cpu, igpu or hybrid");
         }
         cpu_scratch.resize((size_t)max_prefill_rows * kTopK * (kInter+kHidden));
         emb_tmp.resize((size_t)max_prefill_rows * kEmb);
@@ -1800,19 +2115,48 @@ struct NanoEngine {
         d_routed   = DevBuf(pf_rows * (kHidden * sizeof(float)));
         d_routed_parts = DevBuf(pf_routes * (kHidden * sizeof(float)));
         d_shared   = DevBuf(pf_rows * (kEmb * sizeof(float)));
-        d_moe_h    = DevBuf(pf_routes * (kInter * sizeof(float)));
+        d_moe_h    = DevBuf(kRoutes * (kInter * sizeof(float)));
+        d_promo_moe_h = DevBuf(kRoutes * (kInter * sizeof(float)));
         d_logits   = DevBuf(2ull*kVocab*sizeof(float));
         d_pair = DevBuf(pf_rows * (kEmb * sizeof(float)));
         d_conv     = DevBuf((size_t)gdn_n * 3 * 16896 * sizeof(float));
         d_state    = DevBuf((size_t)gdn_n * 24 * 64 * 128 * sizeof(float));
-        d_kv_k     = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
-        d_kv_v     = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
+        if (kv_stream) {
+            d_kv_k = DevBuf((size_t)attn_n * kv_cache_pos * 256 * sizeof(float));
+            d_kv_v = DevBuf((size_t)attn_n * kv_cache_pos * 256 * sizeof(float));
+            d_kv_tag = DevBuf((size_t)attn_n * kv_cache_pos * sizeof(int));
+            d_kv_claim = DevBuf((size_t)kv_cache_pos * sizeof(int));
+            d_kv_gather_k = DevBuf(2048ull * 256 * sizeof(float));
+            d_kv_gather_v = DevBuf(2048ull * 256 * sizeof(float));
+            d_kv_tmp_k = DevBuf(pf_rows * 256 * sizeof(float));
+            d_kv_tmp_v = DevBuf(pf_rows * 256 * sizeof(float));
+            kv_stage_pos = std::min(capacity, 65536);
+            d_kv_stage_k = DevBuf((size_t)kv_stage_pos * 256 * sizeof(float));
+            d_kv_stage_v = DevBuf((size_t)kv_stage_pos * 256 * sizeof(float));
+            const size_t hbytes = (size_t)attn_n * capacity * 256 * sizeof(float);
+            HIPCK(hipHostMalloc(&kv_host_k, hbytes, hipHostMallocMapped));
+            HIPCK(hipHostMalloc(&kv_host_v, hbytes, hipHostMallocMapped));
+            HIPCK(hipHostGetDevicePointer((void**)&kv_dev_k, kv_host_k, 0));
+            HIPCK(hipHostGetDevicePointer((void**)&kv_dev_v, kv_host_v, 0));
+            fprintf(stderr, "Nano KV stream: host %.2f GiB, VRAM hot cache %d pos/layer + stage %d (%.1f MiB)\n",
+                    2.0 * (double)hbytes / 1073741824.0, kv_cache_pos, kv_stage_pos,
+                    (double)(d_kv_k.bytes + d_kv_v.bytes + d_kv_tag.bytes +
+                             d_kv_stage_k.bytes + d_kv_stage_v.bytes) / (double)kMiB);
+        } else {
+            d_kv_k = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
+            d_kv_v = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
+        }
         if (capacity > 2048) {
             index_cache = DevBuf((size_t)attn_n * capacity * 128 * sizeof(float));
             index_tmp = DevBuf((kEmb+512+4)*sizeof(float));
             index_keys = DevBuf(capacity*sizeof(unsigned));
             index_work = DevBuf((128*256+2)*sizeof(unsigned));
             index_ids = DevBuf(2048*sizeof(int));
+            index_q_batch = DevBuf((size_t)pf_rows * 512 * sizeof(float));
+            index_w_batch = DevBuf((size_t)pf_rows * 4 * sizeof(float));
+            index_keys_batch = DevBuf(8ull * kMiB);
+            index_work_batch = DevBuf(32ull * (128 * 256 + 2) * sizeof(unsigned));
+            index_ids_batch = DevBuf(32ull * 2048 * sizeof(int));
         }
         d_arg_i    = DevBuf(256 * sizeof(int));
         d_arg_v    = DevBuf(256 * sizeof(float));
@@ -1826,13 +2170,61 @@ struct NanoEngine {
 
         // Global shared Tier-1 XTX SoA expert cache (dense weights are already uploaded)
         if (!adapter.empty()) {
-            draft = std::make_unique<NanoDraft>(adapter,ctx,st);
+            draft = std::make_unique<NanoDraft>(adapter, ctx, st, max_prefill_rows);
             draft_input.resize(16*kEmb);
             gguf_dequant_row(emb_host + 3264*999, 8, kEmb, draft_input.data()+kEmb);
             for (int i=2; i<16; ++i)
                 std::copy_n(draft_input.data()+kEmb,kEmb,draft_input.data()+i*kEmb);
         }
         cache.init(requested_mib);
+        bool allow_pin = pin_experts && cache.cap > 0;
+        if (allow_pin && kv_stream) {
+            size_t shard_bytes = 0;
+            for (const auto& sh : model->shards)
+                if (sh) shard_bytes += sh->len;
+            const size_t kv_host_total = 2ull * (size_t)attn_n * capacity * 256 * sizeof(float);
+            size_t phys_ram = 0;
+#ifdef _SC_PHYS_PAGES
+            const long pages = sysconf(_SC_PHYS_PAGES);
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (pages > 0 && page_size > 0)
+                phys_ram = (size_t)pages * (size_t)page_size;
+#endif
+            constexpr size_t kHeadroomBytes = 10ull * 1024 * 1024 * 1024;
+            if (phys_ram > 0 && shard_bytes + kv_host_total + kHeadroomBytes > phys_ram) {
+                fprintf(stderr,
+                        "NemoChonk: skipping shard pinning with KV stream (%.1f + %.1f GiB vs %.1f GiB RAM); "
+                        "using staged NT-memcpy DMA\n",
+                        (double)shard_bytes / 1073741824.0,
+                        (double)kv_host_total / 1073741824.0,
+                        (double)phys_ram / 1073741824.0);
+                allow_pin = false;
+                cache.direct_dma = false;
+            }
+        }
+        if (allow_pin) {
+            auto t_pin = clk::now();
+            bool ok = true;
+            for (const auto& sh : model->shards) {
+                if (!sh || !sh->map || !sh->len) continue;
+                hipError_t e = hipHostRegister(sh->map, sh->len, hipHostRegisterReadOnly);
+                if (e != hipSuccess) {
+                    fprintf(stderr, "NemoChonk: hipHostRegister failed (%s), falling back to staged DMA\n",
+                            hipGetErrorString(e));
+                    (void)hipGetLastError();
+                    for (void* p : pinned_shards) (void)hipHostUnregister(p);
+                    pinned_shards.clear();
+                    ok = false;
+                    break;
+                }
+                pinned_shards.push_back(sh->map);
+            }
+            cache.direct_dma = ok && !pinned_shards.empty();
+            if (print_stats && cache.direct_dma) {
+                fprintf(stderr, "Nano pinned %zu GGUF shards for direct DMA in %.1f ms\n",
+                        pinned_shards.size(), since(t_pin));
+            }
+        }
         if (pf_cfg.stream_misses && hip_mapped && !fp16_5060m) {
             pf_stream.init(pf_cfg);
             if (!pf_stream.n_slots)
@@ -1908,6 +2300,9 @@ struct NanoEngine {
                 throw std::runtime_error("Nano expert preload failed");
         }
         cache.drain_promotions();
+        // Preload uses the same repack worker, pinned ring and DMA stream as prefill.
+        if (pf_cfg.balance && keys.size() >= 64)
+            pf_cfg.dma_us = std::max(1.0, since(start)*1000.0/keys.size());
         if (cache.hot_cap || cache.adaptive_admission || max_preload > (size_t)cache.cap/2)
             cache.arrange_preloaded(keys);
         fprintf(stderr, "Nano preloaded %zu experts in %.1f ms (cap=%d hot=%d)\n",
@@ -1920,6 +2315,10 @@ struct NanoEngine {
                 fprintf(stderr, "nano_route %zu %llu\n", key, (unsigned long long)cache.route_counts[key]);
         cache.stop_promoter();
         if (st) (void)hipStreamSynchronize(st);
+        for (void* p : pinned_shards) (void)hipHostUnregister(p);
+        pinned_shards.clear();
+        if (kv_host_k) { (void)hipHostFree(kv_host_k); kv_host_k = nullptr; kv_dev_k = nullptr; }
+        if (kv_host_v) { (void)hipHostFree(kv_host_v); kv_host_v = nullptr; kv_dev_v = nullptr; }
         pf_stream.release();
         if (prefill_stage_buf) {
             (void)hipHostUnregister(prefill_stage_buf);
@@ -1931,12 +2330,15 @@ struct NanoEngine {
         }
         if (ev_router) (void)hipEventDestroy(ev_router);
         if (ev_latent) (void)hipEventDestroy(ev_latent);
+        if (ev_res_done) (void)hipEventDestroy(ev_res_done);
         if (st) (void)hipStreamDestroy(st);
     }
 
     void reset_state() {
         pos = 0;
+        kv_max_pos = 0;
         cache.drain_promotions();
+        if (kv_stream) HIPCK(hipMemsetAsync(d_kv_tag.p, 0xff, d_kv_tag.bytes, st));
         HIPCK(hipMemsetAsync(d_conv.p, 0, d_conv.bytes, st));
         HIPCK(hipMemsetAsync(d_state.p, 0, d_state.bytes, st));
         HIPCK(hipStreamSynchronize(st));
@@ -1975,7 +2377,14 @@ struct NanoEngine {
                     hr, (unsigned long long)stat_hits, (unsigned long long)total_xtx,
                     (unsigned long long)stat_5060m_calls, (unsigned long long)stat_promos);
         }
-        if (print_stats && pf_stream.n_slots)
+#ifdef SCORIA_VULKAN_MOE
+        if (print_stats && hybrid_pct)
+            fprintf(stderr, "[Nano %s] hybrid prefill misses: %llu CPU, %llu iGPU routes\n", tag,
+                    (unsigned long long)hybrid_cpu_routes, (unsigned long long)hybrid_igpu_routes);
+#endif
+        if (print_stats && pf_cfg.balance)
+            fprintf(stderr,"[Nano %s] pf_balance: %.1f us/pair CPU scale %.2f\n",tag,pf_cfg.dma_us,pf_cfg.cpu_scale);
+        if (print_stats && (pf_stream.n_slots || pf_cfg.balance))
             fprintf(stderr, "[Nano %s] pf_stream: %llu exps, %llu routes on XTX, %llu host routes\n",
                     tag, (unsigned long long)stat_pf_stream_exps,
                     (unsigned long long)stat_pf_stream_routes, (unsigned long long)stat_pf_cpu_routes);
@@ -2090,9 +2499,28 @@ struct NanoEngine {
                 gate, (const float*)lw.ssm_norm.data.p);
             if (rows <= 2) launch_q8(lw.attn_output, gate, (float*)d_y.p);
         } else {
-            float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * capacity * 256;
-            float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * capacity * 256;
-            if (!row && (rows == 1 || verifying)) {
+            const int stride_pos = kv_stream ? kv_cache_pos : capacity;
+            float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * stride_pos * 256;
+            float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * stride_pos * 256;
+            int* tags_l = kv_stream ? (int*)d_kv_tag.p + (size_t)lw.attn_idx * kv_cache_pos : nullptr;
+            float* hk_l = kv_stream ? kv_dev_k + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+            float* hv_l = kv_stream ? kv_dev_v + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+            if (!row && kv_stream) {
+                if (rows == 1 || verifying) {
+                    decode_inputs(rows,ProjectionGroup<3>{{
+                        projection(lw.attn_q,d_q_attn),
+                        projection(lw.attn_k,d_kv_tmp_k),
+                        projection(lw.attn_v,d_kv_tmp_v)}});
+                } else {
+                    project_inputs(lw.attn_q, (float*)d_q_attn.p, rows);
+                    project_inputs(lw.attn_k, (float*)d_kv_tmp_k.p, rows);
+                    project_inputs(lw.attn_v, (float*)d_kv_tmp_v.p, rows);
+                }
+                nano::kv_store_cached<<<rows, 256, 0, st>>>(
+                    (float*)d_kv_tmp_k.p, (float*)d_kv_tmp_v.p, kc, vc, tags_l, hk_l, hv_l,
+                    pos, kv_cache_pos - 1);
+                kv_max_pos = std::max(kv_max_pos, pos + rows);
+            } else if (!row && (rows == 1 || verifying)) {
                 const size_t offset = ((size_t)lw.attn_idx * capacity + pos) * 256;
                 decode_inputs(rows,ProjectionGroup<3>{{
                     projection(lw.attn_q,d_q_attn),
@@ -2103,6 +2531,7 @@ struct NanoEngine {
                 project_inputs(lw.attn_k, kc + (size_t)pos * 256, rows);
                 project_inputs(lw.attn_v, vc + (size_t)pos * 256, rows);
             }
+            const bool wrapped = kv_stream && kv_max_pos > kv_cache_pos;
             if (rows > 2 && pos+rows <= 2048) {
                 if (capacity > 2048) {
                     auto* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
@@ -2112,7 +2541,8 @@ struct NanoEngine {
                         tmp, (float*)lw.index_kw.data.p, (float*)lw.index_kb.data.p, keys + (size_t)pos*128);
                 }
                 nano::attention<<<dim3(16,rows),256,0,st>>>(
-                    (float*)d_q_attn.p, kc, vc, pos+1, (float*)d_y_attn.p);
+                    (float*)d_q_attn.p, wrapped ? hk_l : kc, wrapped ? hv_l : vc,
+                    pos+1, (float*)d_y_attn.p);
                 return;
             }
             float* input = (float*)d_pair.p + row*kEmb;
@@ -2139,11 +2569,125 @@ struct NanoEngine {
             const int nk = std::min(pos+1, 2048);
             auto* q = (const float*)d_q_attn.p + row*4096;
             auto* y = (float*)d_y_attn.p + (rows > 2 ? row*4096 : 0);
+            const float* ak = kc;
+            const float* av = vc;
+            const int* aids = selected;
+            if (wrapped && selected) {
+                auto* gk = (float*)d_kv_gather_k.p;
+                auto* gv = (float*)d_kv_gather_v.p;
+                auto* claim = (int*)d_kv_claim.p;
+                nano::kv_gather_read<<<2048, 256, 0, st>>>(
+                    kc, vc, tags_l, hk_l, hv_l, selected, gk, gv, claim, kv_cache_pos - 1);
+                nano::kv_cache_fill<<<2048, 256, 0, st>>>(
+                    kc, vc, tags_l, gk, gv, selected, claim, kv_cache_pos - 1);
+                ak = gk;
+                av = gv;
+                aids = nullptr;
+            } else if (wrapped) {
+                ak = hk_l;
+                av = hv_l;
+            }
             if (d_split_scores.p && nk >= 96)
-                nano::split_attention(q,kc,vc,nk,y,selected,(float*)d_split_scores.p,st);
+                nano::split_attention(q,ak,av,nk,y,aids,(float*)d_split_scores.p,st);
             else
-                nano::attention<<<16,256,0,st>>>(q,kc,vc,nk,y,selected);
+                nano::attention<<<16,256,0,st>>>(q,ak,av,nk,y,aids);
             if (rows <= 2) launch_q8(lw.attn_output, (float*)d_y_attn.p, (float*)d_y.p);
+        }
+    }
+
+    void run_batched_sparse_attn(const LayerWeights& lw, int base, int rows) {
+        const int stride_pos = kv_stream ? kv_cache_pos : capacity;
+        float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * stride_pos * 256;
+        float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * stride_pos * 256;
+        int* tags_l = kv_stream ? (int*)d_kv_tag.p + (size_t)lw.attn_idx * kv_cache_pos : nullptr;
+        float* hk_l = kv_stream ? kv_dev_k + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+        float* hv_l = kv_stream ? kv_dev_v + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+        float* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
+        k_hc_read_norm<<<dim3(1,rows),256,0,st>>>(
+            (float*)d_streams.p, (float*)lw.hc_attn_read.data.p,
+            (float*)lw.attn_norm.data.p, (float*)d_pair.p);
+        project_inputs(lw.attn_q, (float*)d_q_attn.p, rows);
+        if (kv_stream) {
+            project_inputs(lw.attn_k, (float*)d_kv_tmp_k.p, rows);
+            project_inputs(lw.attn_v, (float*)d_kv_tmp_v.p, rows);
+            nano::kv_store_cached<<<rows, 256, 0, st>>>(
+                (float*)d_kv_tmp_k.p, (float*)d_kv_tmp_v.p, kc, vc, tags_l, hk_l, hv_l,
+                base, kv_cache_pos - 1);
+            kv_max_pos = std::max(kv_max_pos, base + rows);
+        } else {
+            project_inputs(lw.attn_k, kc + (size_t)base * 256, rows);
+            project_inputs(lw.attn_v, vc + (size_t)base * 256, rows);
+        }
+        const bool wrapped = kv_stream && kv_max_pos > kv_cache_pos;
+        const bool staged = wrapped && rows >= 32 && base + rows <= kv_stage_pos;
+        const float* stage_k = kc;
+        const float* stage_v = vc;
+        if (staged) {
+            const size_t layer_elems = (size_t)lw.attn_idx * capacity * 256;
+            const size_t copy_bytes = (size_t)(base + rows) * 256 * sizeof(float);
+            HIPCK(hipMemcpyAsync(d_kv_stage_k.p, (const float*)kv_host_k + layer_elems,
+                                 copy_bytes, hipMemcpyHostToDevice, st));
+            HIPCK(hipMemcpyAsync(d_kv_stage_v.p, (const float*)kv_host_v + layer_elems,
+                                 copy_bytes, hipMemcpyHostToDevice, st));
+            stage_k = (const float*)d_kv_stage_k.p;
+            stage_v = (const float*)d_kv_stage_v.p;
+        }
+        project_inputs(lw.index_k, (float*)d_y.p, rows);
+        nano::index_norm<128><<<dim3(1,rows),256,0,st>>>(
+            (float*)d_y.p, (float*)lw.index_kw.data.p, (float*)lw.index_kb.data.p,
+            keys + (size_t)base * 128);
+        if (base < 2048) {
+            int n_dense = std::min(rows, 2048 - base);
+            nano::attention<<<dim3(16,n_dense),256,0,st>>>(
+                (float*)d_q_attn.p,
+                staged ? stage_k : (wrapped ? hk_l : kc),
+                staged ? stage_v : (wrapped ? hv_l : vc),
+                base + 1, (float*)d_y_attn.p);
+        }
+        int s0 = std::max(0, 2048 - base);
+        if (s0 < rows) {
+            nano::index_norm<kEmb><<<dim3(1,rows),256,0,st>>>(
+                (float*)d_pair.p, (float*)lw.index_qw.data.p, (float*)lw.index_qb.data.p,
+                (float*)d_y.p);
+            project_inputs(lw.index_q, (float*)index_q_batch.p, rows);
+            launch_f32_gemv((float4*)lw.index_proj.data.p, (float*)d_pair.p, 4, kEmb,
+                            rows, (float*)index_w_batch.p, st);
+            for (int s = s0; s < rows; ) {
+                int pos0 = base + s;
+                int rem = rows - s;
+                int max_n_cap = pos0 + std::min(rem, 32);
+                int B = std::min({rem, 32, std::max(1, (int)(index_keys_batch.bytes / ((size_t)max_n_cap * sizeof(unsigned))))});
+                int max_n = pos0 + B;
+                nano::index_score_batch<<<dim3((max_n + 7) / 8, B), 256, 0, st>>>(
+                    (float*)index_q_batch.p + (size_t)s * 512, keys,
+                    (float*)index_w_batch.p + (size_t)s * 4, pos0, max_n,
+                    (unsigned*)index_keys_batch.p);
+                nano::select_positions_batch(
+                    (unsigned*)index_keys_batch.p, pos0, max_n, B,
+                    (unsigned*)index_work_batch.p, (int*)index_ids_batch.p, st);
+                if (!wrapped || staged) {
+                    nano::attention_gather_batch<<<dim3(16, B), 256, 0, st>>>(
+                        (float*)d_q_attn.p + (size_t)s * 4096,
+                        staged ? stage_k : kc,
+                        staged ? stage_v : vc,
+                        (int*)index_ids_batch.p, (float*)d_y_attn.p + (size_t)s * 4096);
+                } else {
+                    auto* gk = (float*)d_kv_gather_k.p;
+                    auto* gv = (float*)d_kv_gather_v.p;
+                    auto* claim = (int*)d_kv_claim.p;
+                    for (int r = 0; r < B; ++r) {
+                        const int* ids_r = (const int*)index_ids_batch.p + (size_t)r * 2048;
+                        nano::kv_gather_read<<<2048, 256, 0, st>>>(
+                            kc, vc, tags_l, hk_l, hv_l, ids_r, gk, gv, claim, kv_cache_pos - 1);
+                        nano::kv_cache_fill<<<2048, 256, 0, st>>>(
+                            kc, vc, tags_l, gk, gv, ids_r, claim, kv_cache_pos - 1);
+                        nano::attention<<<16, 256, 0, st>>>(
+                            (float*)d_q_attn.p + (size_t)(s + r) * 4096, gk, gv, 2048,
+                            (float*)d_y_attn.p + (size_t)(s + r) * 4096, nullptr);
+                    }
+                }
+                s += B;
+            }
         }
     }
 
@@ -2390,7 +2934,7 @@ struct NanoEngine {
                         if (split_router) {
                             if (prefetch_misses) {
 #ifdef SCORIA_VULKAN_MOE
-                                if (!igpu)
+                                if (!igpu || hybrid_pct)
 #endif
                                 nano_cpu_prefetch_experts(lw.up_exps_host, miss_ids, n_miss);
                             }
@@ -2400,7 +2944,7 @@ struct NanoEngine {
                         }
                         const auto t_cpu = profile_decode ? clk::now() : clk::time_point{};
 #ifdef SCORIA_VULKAN_MOE
-                        if (igpu)
+                        if (igpu && !hybrid_pct)
                             igpu->nano_moe(lw.up_exps_host, lw.down_exps_host, h_lat_f32,
                                            miss_ids, miss_wts, nullptr, n_miss, 1, n_miss, h_cpu_out);
                         else
@@ -2710,9 +3254,9 @@ static int lookup_draft(const std::vector<int>& history, int* guesses, int limit
     return count;
 }
 
-int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const char* adapter) try {
+int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const char* adapter, bool kv_stream) try {
     if (ctx < 2 || ctx > kMaxCtx) throw std::runtime_error("expected context between 2 and 524288");
-    NanoEngine model(load_nano(path), ctx, adapter);
+    NanoEngine model(load_nano(path), ctx, adapter, kv_stream);
     auto elapsed = [](auto start) {
         return std::chrono::duration<double, std::milli>(clk::now() - start).count();
     };
@@ -2917,15 +3461,20 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         model.vis_rows = vis_buf.empty() ? nullptr : vis_buf.data();
         model.vis_n_rows = n_rows;
         for (int i = reused; i < n; ++i) {
-            // Keep the final token on the scalar head path. Never cross a
+            // Keep the final token on the scalar head path only for draft mode;
+            // otherwise run lm_head directly on the last prefill row. Never cross a
             // requested recurrent-state snapshot, even for an odd prefix.
-            const int limit = i < boundary ? std::min(boundary, n-1) : n-1;
+            const int end_pos = model.draft ? n - 1 : n;
+            const int limit = i < boundary ? std::min(boundary, end_pos) : end_pos;
             const int tile = model.cache.n_used < model.cache.cap/2 ? std::min(batch, 16) : batch;
-            const int rows = model.draft ? (std::min(tile, limit-i) >= NanoDraft::B ? NanoDraft::B : 0)
-                                         : std::min(tile, limit-i) / 4 * 4;
+            const int rows = std::min(tile, limit - i) / 4 * 4;
             if (rows >= 4) {
                 model.prefill(prompt.data()+i, rows);
                 i += rows-1;
+                if (i + 1 == n) {
+                    model.head_input((float*)model.d_x.p, rows - 1);
+                    model.launch_q8(model.lm_head, (const float*)model.d_x.p, (float*)model.d_logits.p);
+                }
             } else if (i + 1 == n) {
                 model.step_no_head(prompt[i]);
                 model.run_head();
@@ -2967,10 +3516,11 @@ int serve_nano(const char* path, int ctx, bool (*cancel)(), bool lookup, const c
         double pf_ms = elapsed(start);
         // Exclude scalar prompt tails, retries and the initial logits from decode.
         if (model.profile_decode) model.dec_prof = {};
-        if (model.print_stats && model.wait_ms > 0) {
-            fprintf(stderr, "Nano batch host time: waits %.1f ms, miss experts %.1f ms, RTX %.1f ms\n",
-                    model.wait_ms, model.cpu_ms, model.cuda_ms);
-            model.wait_ms = model.cpu_ms = model.cuda_ms = 0;
+        if (model.print_stats && (model.wait_ms > 0 || model.cpu_ms > 0 || model.pf_host_ms > 0)) {
+            fprintf(stderr, "Nano batch host time: waits %.1f ms (lat %.1f, promo %.1f), host %.1f ms, miss experts %.1f ms, RTX %.1f ms\n",
+                    model.wait_ms, model.wait_latent_ms, model.wait_promo_ms,
+                    model.pf_host_ms, model.cpu_ms, model.cuda_ms);
+            model.wait_ms = model.wait_latent_ms = model.wait_promo_ms = model.pf_host_ms = model.cpu_ms = model.cuda_ms = 0;
         }
         std::cout << "R " << reused << " " << n - reused << " " << pf_ms << std::endl;
         start = clk::now();

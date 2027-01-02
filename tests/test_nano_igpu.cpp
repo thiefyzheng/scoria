@@ -1,5 +1,4 @@
-#include "nano_cpu.h"
-#include "vision/vulkan.h"
+#include "nano_hybrid.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -42,5 +41,35 @@ int main() {
         }
         printf("%d rows relative RMS error %.7g\n", m, std::sqrt(err/norm));
         if (!(err < 1e-8 * norm)) throw std::runtime_error("Nano Vulkan mismatch");
+    }
+    // Leave rows without misses and mix CPU/iGPU routes within other rows.
+    int count = 0;
+    for (int j=0; j<n; ++j) if (routes[j] >= 2*topk) routes[count++] = routes[j];
+    scoria::nano_cpu_prefill(up.data(),down.data(),x.data(),ids,weights.data(),routes,count,
+                             rows,topk,4,scratch.data(),ref.data());
+    for (int pct : {1,30,50,99}) {
+        std::fill(out.begin(),out.end(),-1.f);
+        int sent = scoria::nano_hybrid_prefill(gpu,pct,up.data(),down.data(),x.data(),ids,
+                weights.data(),routes,count,rows,topk,4,scratch.data(),out.data());
+        if ((pct == 1) != (sent == 0) || sent > count*pct/100)
+            throw std::runtime_error("hybrid route budget mismatch");
+        double err = 0, norm = 0;
+        for (size_t j=0; j<out.size(); ++j) {
+            err += std::pow(ref[j]-out[j],2);
+            norm += ref[j]*ref[j];
+        }
+        printf("hybrid %d/%d routes on iGPU, relative RMS error %.7g\n",sent,count,std::sqrt(err/norm));
+        if (!(err < 1e-8*norm) || (!sent && ref != out)) throw std::runtime_error("hybrid mismatch");
+    }
+    // High budgets still leave singletons on CPU and never split one expert.
+    for (int j = 0; j < experts; ++j) routes[j] = j;
+    for (int count : {experts, experts + 2}) {
+        if (count > experts) {
+            routes[4] = 7;
+            routes[5] = 11;
+        }
+        int sent = scoria::nano_hybrid_prefill(gpu, 99, up.data(), down.data(), x.data(), ids,
+                weights.data(), routes, count, rows, topk, 4, scratch.data(), out.data());
+        if (sent != (count == experts ? 0 : 3)) throw std::runtime_error("hybrid group split");
     }
 }
