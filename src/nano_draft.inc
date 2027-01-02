@@ -69,6 +69,113 @@ __global__ void nano_draft_conv(float* out, const float* x, const float* dyn, co
     out[i] = sum;
 }
 
+// GQA-tiled full noncausal attention for Nano DFlash2 Layer 4 (3 Q heads per KV head).
+// Each CTA processes QT draft query rows x 3 Q heads sharing one K/V read per token (6x reuse at QT=2),
+// preserving the exact 4-wave partition online-softmax reduction order of dflash2_attn_noncausal.
+template<int QT>
+__global__ void __launch_bounds__(128) nano_dflash2_attn_full_gqa(
+    const float* __restrict__ q_rot,
+    const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    const __half* __restrict__ k_blk, const __half* __restrict__ v_blk,
+    float* __restrict__ out,
+    int n_head, int n_kv, int hd, int ctx_len, int B, int swa, float scale) {
+    constexpr int G = 3;
+    constexpr int NS = QT * G;
+    const int kv_h = blockIdx.x;
+    const int qt0 = blockIdx.y * QT;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int q_dim = n_head * hd;
+    const int kv_dim = n_kv * hd;
+    const int kv_cap = swa + glimmer::rewind_guard;
+    const int ctx_lo = max(0, ctx_len - swa);
+    const int n_ctx = ctx_len - ctx_lo;
+    const int total_k = n_ctx + B;
+
+    float q0[NS], q1[NS], q2[NS], q3[NS];
+    float o0[NS], o1[NS], o2[NS], o3[NS];
+    float m[NS], l[NS];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+        const int qi = s / G;
+        const int gh = kv_h * G + (s % G);
+        const float* qh = q_rot + (size_t)(qt0 + qi) * q_dim + gh * hd;
+        q0[s] = qh[lane * 4 + 0];
+        q1[s] = qh[lane * 4 + 1];
+        q2[s] = qh[lane * 4 + 2];
+        q3[s] = qh[lane * 4 + 3];
+        o0[s] = o1[s] = o2[s] = o3[s] = 0.f;
+        m[s] = -1e30f;
+        l[s] = 0.f;
+    }
+
+    for (int ki = wave; ki < total_k; ki += 4) {
+        const __half* kp;
+        const __half* vp;
+        if (ki < n_ctx) {
+            const int slot = (ctx_lo + ki) % kv_cap;
+            kp = k_cache + (size_t)slot * kv_dim + kv_h * hd;
+            vp = v_cache + (size_t)slot * kv_dim + kv_h * hd;
+        } else {
+            const int bi = ki - n_ctx;
+            kp = k_blk + (size_t)bi * kv_dim + kv_h * hd;
+            vp = v_blk + (size_t)bi * kv_dim + kv_h * hd;
+        }
+        const float k0 = __half2float(kp[lane * 4 + 0]);
+        const float k1 = __half2float(kp[lane * 4 + 1]);
+        const float k2 = __half2float(kp[lane * 4 + 2]);
+        const float k3 = __half2float(kp[lane * 4 + 3]);
+        const float v0 = __half2float(vp[lane * 4 + 0]);
+        const float v1 = __half2float(vp[lane * 4 + 1]);
+        const float v2 = __half2float(vp[lane * 4 + 2]);
+        const float v3 = __half2float(vp[lane * 4 + 3]);
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            float dot = q0[s] * k0 + q1[s] * k1 + q2[s] * k2 + q3[s] * k3;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+            dot *= scale;
+            const float m_new = fmaxf(m[s], dot);
+            const float alpha = expf(m[s] - m_new);
+            const float beta = expf(dot - m_new);
+            l[s] = l[s] * alpha + beta;
+            o0[s] = o0[s] * alpha + beta * v0;
+            o1[s] = o1[s] * alpha + beta * v1;
+            o2[s] = o2[s] * alpha + beta * v2;
+            o3[s] = o3[s] * alpha + beta * v3;
+            m[s] = m_new;
+        }
+    }
+
+    __shared__ float sm_m[NS][4], sm_l[NS][4], sm_o[NS][4][128];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+        if (lane == 0) { sm_m[s][wave] = m[s]; sm_l[s][wave] = l[s]; }
+        sm_o[s][wave][lane * 4 + 0] = o0[s];
+        sm_o[s][wave][lane * 4 + 1] = o1[s];
+        sm_o[s][wave][lane * 4 + 2] = o2[s];
+        sm_o[s][wave][lane * 4 + 3] = o3[s];
+    }
+    __syncthreads();
+    const int d = threadIdx.x;
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+        const float mg = fmaxf(fmaxf(sm_m[s][0], sm_m[s][1]), fmaxf(sm_m[s][2], sm_m[s][3]));
+        float ls = 0.f, od = 0.f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (sm_l[s][w] > 0.f) {
+                const float ew = expf(sm_m[s][w] - mg);
+                ls += sm_l[s][w] * ew;
+                od += sm_o[s][w][d] * ew;
+            }
+        }
+        const int qi = s / G;
+        const int gh = kv_h * G + (s % G);
+        out[(size_t)(qt0 + qi) * q_dim + gh * hd + d] = (ls > 0.f) ? (od / ls) : 0.f;
+    }
+}
+
 struct NanoDraft {
     static constexpr int H = kEmb, B = 16, FF = 12288, KV = 1024, HD = 128;
     static constexpr int DYN = 8*H/16, QKV = H + 2*KV, RANK = 256;
@@ -267,9 +374,15 @@ struct NanoDraft {
             glimmer::dflash2_qkv_rope<<<dim3(B, 32), HD, 0, st>>>(
                 qkv.data(), QKV, l.q_norm.data(), l.k_norm.data(), qrot.data(), k_block.data(), v_block.data(),
                 24, 8, HD, pos, l.theta, eps);
-            glimmer::dflash2_attn_noncausal<<<dim3(24, B), HD, 0, st>>>(
-                qrot.data(), l.keys.data(), l.values.data(), k_block.data(), v_block.data(),
-                attn.data(), 24, 8, HD, pos, B, l.window, 1.f/std::sqrt(float(HD)));
+            if (l.window > 4096 && pos >= 512) {
+                nano_dflash2_attn_full_gqa<2><<<dim3(8, B / 2), HD, 0, st>>>(
+                    qrot.data(), l.keys.data(), l.values.data(), k_block.data(), v_block.data(),
+                    attn.data(), 24, 8, HD, pos, B, l.window, 1.f/std::sqrt(float(HD)));
+            } else {
+                glimmer::dflash2_attn_noncausal<<<dim3(24, B), HD, 0, st>>>(
+                    qrot.data(), l.keys.data(), l.values.data(), k_block.data(), v_block.data(),
+                    attn.data(), 24, 8, HD, pos, B, l.window, 1.f/std::sqrt(float(HD)));
+            }
             l.o.apply(st, attn.data(), proj.data());
             end_block(l.attn_base);
 

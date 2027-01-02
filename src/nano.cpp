@@ -1656,14 +1656,14 @@ struct NanoEngine {
     DevBuf d_conv, d_state, d_kv_k, d_kv_v;
     bool kv_stream = false;
     int kv_cache_pos = 8192;
-    int kv_stage_pos = 0;
     int kv_max_pos = 0;
     void* kv_host_k = nullptr;
     void* kv_host_v = nullptr;
-    float* kv_dev_k = nullptr;
-    float* kv_dev_v = nullptr;
+    __half* kv_dev_k = nullptr;
+    __half* kv_dev_v = nullptr;
     DevBuf d_kv_tag, d_kv_claim, d_kv_gather_k, d_kv_gather_v, d_kv_tmp_k, d_kv_tmp_v;
-    DevBuf d_kv_stage_k, d_kv_stage_v;
+    DevBuf d_kv_pool_k, d_kv_pool_v;
+    DevBuf d_kv_bits, d_kv_wpref, d_kv_btot, d_kv_bpref, d_kv_uniq_ids, d_kv_pos2uniq, d_kv_remap_ids, d_kv_uniq_cnt;
     DevBuf d_hits;
     DevBuf d_arg_i, d_arg_v, d_arg_out, d_pair;
     DevBuf d_ids_fb, d_wts_fb, d_lat_fb, d_slot_fb, d_hwts_fb, d_cpu_fb;
@@ -1717,7 +1717,7 @@ struct NanoEngine {
     int pos = 0;
     int capacity;
     DevBuf index_cache, index_tmp, index_keys, index_work, index_ids;
-    DevBuf index_q_batch, index_w_batch, index_keys_batch, index_work_batch, index_ids_batch;
+    DevBuf index_q_batch, index_w_batch, index_keys_batch, index_work_batch, index_ids_batch, index_tile_batch;
 
     // Stats & telemetry
     bool print_stats = false;
@@ -2105,8 +2105,11 @@ struct NanoEngine {
         d_gate     = DevBuf(pf_rows * (1536 * sizeof(float)));
         d_alpha    = DevBuf(pf_rows * (24 * sizeof(float)));
         d_beta     = DevBuf(pf_rows * (72 * sizeof(float)));
-        if (parse_bool_env("SCORIA_NANO_SPLIT_ATTN"))
-            d_split_scores = DevBuf(nano::attention_scratch_bytes);
+        {
+            const char* split_env = std::getenv("SCORIA_NANO_SPLIT_ATTN");
+            const bool use_split = split_env ? (std::atoi(split_env) != 0) : (capacity >= 8192);
+            if (use_split) d_split_scores = DevBuf(nano::attention_scratch_bytes);
+        }
         d_q_attn   = DevBuf(pf_rows * (4096 * sizeof(float)));
         d_y_attn   = DevBuf(pf_rows * (4096 * sizeof(float)));
         d_ffn_h    = DevBuf(pf_rows * (16384 * sizeof(float)));
@@ -2130,33 +2133,48 @@ struct NanoEngine {
             d_kv_gather_v = DevBuf(2048ull * 256 * sizeof(float));
             d_kv_tmp_k = DevBuf(pf_rows * 256 * sizeof(float));
             d_kv_tmp_v = DevBuf(pf_rows * 256 * sizeof(float));
-            kv_stage_pos = std::min(capacity, 65536);
-            d_kv_stage_k = DevBuf((size_t)kv_stage_pos * 256 * sizeof(float));
-            d_kv_stage_v = DevBuf((size_t)kv_stage_pos * 256 * sizeof(float));
-            const size_t hbytes = (size_t)attn_n * capacity * 256 * sizeof(float);
+            const size_t pool_pos = std::min<size_t>((size_t)capacity, 65536ull);
+            d_kv_pool_k = DevBuf(pool_pos * 256 * sizeof(__half));
+            d_kv_pool_v = DevBuf(pool_pos * 256 * sizeof(__half));
+            const size_t n_words = ((size_t)capacity + 31) / 32;
+            const size_t n_blocks = (n_words + 255) / 256;
+            d_kv_bits = DevBuf(n_words * sizeof(unsigned));
+            d_kv_wpref = DevBuf(n_words * sizeof(unsigned));
+            d_kv_btot = DevBuf(n_blocks * sizeof(unsigned));
+            d_kv_bpref = DevBuf(n_blocks * sizeof(unsigned));
+            d_kv_uniq_ids = DevBuf(pool_pos * sizeof(int));
+            d_kv_pos2uniq = DevBuf((size_t)capacity * sizeof(int));
+            d_kv_remap_ids = DevBuf(32ull * 2048 * sizeof(int));
+            d_kv_uniq_cnt = DevBuf(sizeof(unsigned));
+            const size_t hbytes = (size_t)attn_n * capacity * 256 * sizeof(__half);
             HIPCK(hipHostMalloc(&kv_host_k, hbytes, hipHostMallocMapped));
             HIPCK(hipHostMalloc(&kv_host_v, hbytes, hipHostMallocMapped));
             HIPCK(hipHostGetDevicePointer((void**)&kv_dev_k, kv_host_k, 0));
             HIPCK(hipHostGetDevicePointer((void**)&kv_dev_v, kv_host_v, 0));
-            fprintf(stderr, "Nano KV stream: host %.2f GiB, VRAM hot cache %d pos/layer + stage %d (%.1f MiB)\n",
-                    2.0 * (double)hbytes / 1073741824.0, kv_cache_pos, kv_stage_pos,
-                    (double)(d_kv_k.bytes + d_kv_v.bytes + d_kv_tag.bytes +
-                             d_kv_stage_k.bytes + d_kv_stage_v.bytes) / (double)kMiB);
+            const size_t vram_kv = d_kv_k.bytes + d_kv_v.bytes + d_kv_tag.bytes +
+                                   d_kv_pool_k.bytes + d_kv_pool_v.bytes +
+                                   d_kv_bits.bytes + d_kv_wpref.bytes + d_kv_pos2uniq.bytes;
+            fprintf(stderr, "Nano KV stream (FP16 host): host %.2f GiB, VRAM hot cache %d pos/layer + unique pool %zu (%.1f MiB)\n",
+                    2.0 * (double)hbytes / 1073741824.0, kv_cache_pos, pool_pos,
+                    (double)vram_kv / (double)kMiB);
         } else {
             d_kv_k = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
             d_kv_v = DevBuf((size_t)attn_n * capacity * 256 * sizeof(float));
         }
         if (capacity > 2048) {
-            index_cache = DevBuf((size_t)attn_n * capacity * 128 * sizeof(float));
+            index_cache = DevBuf((size_t)attn_n * capacity * 128 * sizeof(__half));
             index_tmp = DevBuf((kEmb+512+4)*sizeof(float));
             index_keys = DevBuf(capacity*sizeof(unsigned));
             index_work = DevBuf((128*256+2)*sizeof(unsigned));
             index_ids = DevBuf(2048*sizeof(int));
             index_q_batch = DevBuf((size_t)pf_rows * 512 * sizeof(float));
             index_w_batch = DevBuf((size_t)pf_rows * 4 * sizeof(float));
-            index_keys_batch = DevBuf(8ull * kMiB);
+            const size_t ik_bytes = std::min<size_t>(32ull * kMiB, 32ull * (size_t)capacity * sizeof(unsigned));
+            index_keys_batch = DevBuf(ik_bytes);
             index_work_batch = DevBuf(32ull * (128 * 256 + 2) * sizeof(unsigned));
             index_ids_batch = DevBuf(32ull * 2048 * sizeof(int));
+            const size_t tile_stride = ((size_t)capacity + 1023) / 1024;
+            index_tile_batch = DevBuf(32ull * tile_stride * sizeof(nano::TileCount));
         }
         d_arg_i    = DevBuf(256 * sizeof(int));
         d_arg_v    = DevBuf(256 * sizeof(float));
@@ -2178,11 +2196,55 @@ struct NanoEngine {
         }
         cache.init(requested_mib);
         bool allow_pin = pin_experts && cache.cap > 0;
+        // Collect page-aligned expert-bank intervals per shard (44.625 GiB vs 49.70 GiB whole shards).
+        struct PinRange { uintptr_t start, end; };
+        std::vector<PinRange> pin_ranges;
+        size_t expert_pin_bytes = 0;
+        if (allow_pin) {
+            size_t page_sz = 4096;
+#ifdef _SC_PAGESIZE
+            if (long ps = sysconf(_SC_PAGESIZE); ps > 0) page_sz = (size_t)ps;
+#endif
+            const size_t bank_bytes = (size_t)kExperts * kExpRawBytes;
+            std::vector<std::vector<PinRange>> per_shard(model->shards.size());
+            auto add_bank = [&](const uint8_t* ptr) {
+                if (!ptr) return;
+                const uintptr_t b0 = (uintptr_t)ptr;
+                const uintptr_t b1 = b0 + bank_bytes;
+                for (size_t si = 0; si < model->shards.size(); ++si) {
+                    const auto& sh = model->shards[si];
+                    if (!sh || !sh->map || !sh->len) continue;
+                    const uintptr_t s0 = (uintptr_t)sh->map;
+                    const uintptr_t s1 = s0 + sh->len;
+                    if (b0 >= s0 && b1 <= s1) {
+                        const uintptr_t a0 = std::max(s0, b0 & ~(page_sz - 1));
+                        const uintptr_t a1 = std::min(s1, (b1 + page_sz - 1) & ~(page_sz - 1));
+                        per_shard[si].push_back({a0, a1});
+                        return;
+                    }
+                }
+            };
+            for (int li = 0; li < kLayers; ++li) {
+                if (!L[li].is_moe) continue;
+                add_bank(L[li].up_exps_host);
+                add_bank(L[li].down_exps_host);
+            }
+            for (auto& vec : per_shard) {
+                if (vec.empty()) continue;
+                std::sort(vec.begin(), vec.end(), [](const PinRange& a, const PinRange& b) {
+                    return a.start < b.start;
+                });
+                PinRange cur = vec[0];
+                for (size_t i = 1; i < vec.size(); ++i) {
+                    if (vec[i].start <= cur.end) cur.end = std::max(cur.end, vec[i].end);
+                    else { pin_ranges.push_back(cur); cur = vec[i]; }
+                }
+                pin_ranges.push_back(cur);
+            }
+            for (const auto& r : pin_ranges) expert_pin_bytes += (size_t)(r.end - r.start);
+        }
         if (allow_pin && kv_stream) {
-            size_t shard_bytes = 0;
-            for (const auto& sh : model->shards)
-                if (sh) shard_bytes += sh->len;
-            const size_t kv_host_total = 2ull * (size_t)attn_n * capacity * 256 * sizeof(float);
+            const size_t kv_host_total = 2ull * (size_t)attn_n * capacity * 256 * sizeof(__half);
             size_t phys_ram = 0;
 #ifdef _SC_PHYS_PAGES
             const long pages = sysconf(_SC_PHYS_PAGES);
@@ -2191,23 +2253,24 @@ struct NanoEngine {
                 phys_ram = (size_t)pages * (size_t)page_size;
 #endif
             constexpr size_t kHeadroomBytes = 10ull * 1024 * 1024 * 1024;
-            if (phys_ram > 0 && shard_bytes + kv_host_total + kHeadroomBytes > phys_ram) {
+            if (phys_ram > 0 && expert_pin_bytes + kv_host_total + kHeadroomBytes > phys_ram) {
                 fprintf(stderr,
-                        "NemoChonk: skipping shard pinning with KV stream (%.1f + %.1f GiB vs %.1f GiB RAM); "
+                        "NemoChonk: skipping expert pinning with KV stream (%.1f + %.1f GiB vs %.1f GiB RAM); "
                         "using staged NT-memcpy DMA\n",
-                        (double)shard_bytes / 1073741824.0,
+                        (double)expert_pin_bytes / 1073741824.0,
                         (double)kv_host_total / 1073741824.0,
                         (double)phys_ram / 1073741824.0);
                 allow_pin = false;
                 cache.direct_dma = false;
             }
         }
-        if (allow_pin) {
+        if (allow_pin && !pin_ranges.empty()) {
             auto t_pin = clk::now();
             bool ok = true;
-            for (const auto& sh : model->shards) {
-                if (!sh || !sh->map || !sh->len) continue;
-                hipError_t e = hipHostRegister(sh->map, sh->len, hipHostRegisterReadOnly);
+            for (const auto& r : pin_ranges) {
+                void* base = (void*)r.start;
+                const size_t len = (size_t)(r.end - r.start);
+                hipError_t e = hipHostRegister(base, len, hipHostRegisterReadOnly);
                 if (e != hipSuccess) {
                     fprintf(stderr, "NemoChonk: hipHostRegister failed (%s), falling back to staged DMA\n",
                             hipGetErrorString(e));
@@ -2217,12 +2280,12 @@ struct NanoEngine {
                     ok = false;
                     break;
                 }
-                pinned_shards.push_back(sh->map);
+                pinned_shards.push_back(base);
             }
             cache.direct_dma = ok && !pinned_shards.empty();
             if (print_stats && cache.direct_dma) {
-                fprintf(stderr, "Nano pinned %zu GGUF shards for direct DMA in %.1f ms\n",
-                        pinned_shards.size(), since(t_pin));
+                fprintf(stderr, "Nano pinned %zu expert ranges (%.2f GiB) for direct DMA in %.1f ms\n",
+                        pinned_shards.size(), (double)expert_pin_bytes / 1073741824.0, since(t_pin));
             }
         }
         if (pf_cfg.stream_misses && hip_mapped && !fp16_5060m) {
@@ -2503,8 +2566,8 @@ struct NanoEngine {
             float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * stride_pos * 256;
             float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * stride_pos * 256;
             int* tags_l = kv_stream ? (int*)d_kv_tag.p + (size_t)lw.attn_idx * kv_cache_pos : nullptr;
-            float* hk_l = kv_stream ? kv_dev_k + (size_t)lw.attn_idx * capacity * 256 : nullptr;
-            float* hv_l = kv_stream ? kv_dev_v + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+            __half* hk_l = kv_stream ? kv_dev_k + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+            __half* hv_l = kv_stream ? kv_dev_v + (size_t)lw.attn_idx * capacity * 256 : nullptr;
             if (!row && kv_stream) {
                 if (rows == 1 || verifying) {
                     decode_inputs(rows,ProjectionGroup<3>{{
@@ -2534,24 +2597,27 @@ struct NanoEngine {
             const bool wrapped = kv_stream && kv_max_pos > kv_cache_pos;
             if (rows > 2 && pos+rows <= 2048) {
                 if (capacity > 2048) {
-                    auto* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
+                    auto* keys = (__half*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
                     auto* tmp = (float*)d_y.p;
                     project_inputs(lw.index_k, tmp, rows);
-                    nano::index_norm<128><<<dim3(1,rows),256,0,st>>>(
+                    nano::index_norm<128, __half><<<dim3(1,rows),256,0,st>>>(
                         tmp, (float*)lw.index_kw.data.p, (float*)lw.index_kb.data.p, keys + (size_t)pos*128);
                 }
-                nano::attention<<<dim3(16,rows),256,0,st>>>(
-                    (float*)d_q_attn.p, wrapped ? hk_l : kc, wrapped ? hv_l : vc,
-                    pos+1, (float*)d_y_attn.p);
+                if (wrapped)
+                    nano::attention_half<<<dim3(16,rows),256,0,st>>>(
+                        (float*)d_q_attn.p, hk_l, hv_l, pos+1, (float*)d_y_attn.p);
+                else
+                    nano::attention<<<dim3(16,rows),256,0,st>>>(
+                        (float*)d_q_attn.p, kc, vc, pos+1, (float*)d_y_attn.p);
                 return;
             }
             float* input = (float*)d_pair.p + row*kEmb;
             int* selected = nullptr;
             if (capacity > 2048) {
-                float* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
+                __half* keys = (__half*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
                 float* tmp = (float*)index_tmp.p;
                 launch_q8(lw.index_k, input, tmp);
-                nano::index_norm<128><<<1,256,0,st>>>(tmp, (float*)lw.index_kw.data.p,
+                nano::index_norm<128, __half><<<1,256,0,st>>>(tmp, (float*)lw.index_kw.data.p,
                     (float*)lw.index_kb.data.p, keys + (size_t)pos*128);
                 if (pos >= 2048) {
                     float* q = tmp+kEmb;
@@ -2562,7 +2628,7 @@ struct NanoEngine {
                     k_f32_gemv<<<1,256,0,st>>>((float4*)lw.index_proj.data.p,input,4,kEmb,weights);
                     auto* scores = (unsigned*)index_keys.p;
                     selected = (int*)index_ids.p;
-                    nano::index_score<<<(pos+8)/8,256,0,st>>>(q,keys,weights,pos+1,scores);
+                    nano::index_score_t<__half><<<(pos+8)/8,256,0,st>>>(q,keys,weights,pos+1,scores);
                     nano::select_positions(scores,pos+1,(unsigned*)index_work.p,selected,st);
                 }
             }
@@ -2572,6 +2638,7 @@ struct NanoEngine {
             const float* ak = kc;
             const float* av = vc;
             const int* aids = selected;
+            bool half_dense = false;
             if (wrapped && selected) {
                 auto* gk = (float*)d_kv_gather_k.p;
                 auto* gv = (float*)d_kv_gather_v.p;
@@ -2584,10 +2651,11 @@ struct NanoEngine {
                 av = gv;
                 aids = nullptr;
             } else if (wrapped) {
-                ak = hk_l;
-                av = hv_l;
+                half_dense = true;
             }
-            if (d_split_scores.p && nk >= 96)
+            if (half_dense)
+                nano::attention_half<<<16,256,0,st>>>(q,hk_l,hv_l,nk,y,aids);
+            else if (d_split_scores.p && nk >= 96)
                 nano::split_attention(q,ak,av,nk,y,aids,(float*)d_split_scores.p,st);
             else
                 nano::attention<<<16,256,0,st>>>(q,ak,av,nk,y,aids);
@@ -2600,9 +2668,9 @@ struct NanoEngine {
         float* kc = (float*)d_kv_k.p + (size_t)lw.attn_idx * stride_pos * 256;
         float* vc = (float*)d_kv_v.p + (size_t)lw.attn_idx * stride_pos * 256;
         int* tags_l = kv_stream ? (int*)d_kv_tag.p + (size_t)lw.attn_idx * kv_cache_pos : nullptr;
-        float* hk_l = kv_stream ? kv_dev_k + (size_t)lw.attn_idx * capacity * 256 : nullptr;
-        float* hv_l = kv_stream ? kv_dev_v + (size_t)lw.attn_idx * capacity * 256 : nullptr;
-        float* keys = (float*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
+        __half* hk_l = kv_stream ? kv_dev_k + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+        __half* hv_l = kv_stream ? kv_dev_v + (size_t)lw.attn_idx * capacity * 256 : nullptr;
+        __half* keys = (__half*)index_cache.p + (size_t)lw.attn_idx * capacity * 128;
         k_hc_read_norm<<<dim3(1,rows),256,0,st>>>(
             (float*)d_streams.p, (float*)lw.hc_attn_read.data.p,
             (float*)lw.attn_norm.data.p, (float*)d_pair.p);
@@ -2619,30 +2687,18 @@ struct NanoEngine {
             project_inputs(lw.attn_v, vc + (size_t)base * 256, rows);
         }
         const bool wrapped = kv_stream && kv_max_pos > kv_cache_pos;
-        const bool staged = wrapped && rows >= 32 && base + rows <= kv_stage_pos;
-        const float* stage_k = kc;
-        const float* stage_v = vc;
-        if (staged) {
-            const size_t layer_elems = (size_t)lw.attn_idx * capacity * 256;
-            const size_t copy_bytes = (size_t)(base + rows) * 256 * sizeof(float);
-            HIPCK(hipMemcpyAsync(d_kv_stage_k.p, (const float*)kv_host_k + layer_elems,
-                                 copy_bytes, hipMemcpyHostToDevice, st));
-            HIPCK(hipMemcpyAsync(d_kv_stage_v.p, (const float*)kv_host_v + layer_elems,
-                                 copy_bytes, hipMemcpyHostToDevice, st));
-            stage_k = (const float*)d_kv_stage_k.p;
-            stage_v = (const float*)d_kv_stage_v.p;
-        }
         project_inputs(lw.index_k, (float*)d_y.p, rows);
-        nano::index_norm<128><<<dim3(1,rows),256,0,st>>>(
+        nano::index_norm<128, __half><<<dim3(1,rows),256,0,st>>>(
             (float*)d_y.p, (float*)lw.index_kw.data.p, (float*)lw.index_kb.data.p,
             keys + (size_t)base * 128);
         if (base < 2048) {
             int n_dense = std::min(rows, 2048 - base);
-            nano::attention<<<dim3(16,n_dense),256,0,st>>>(
-                (float*)d_q_attn.p,
-                staged ? stage_k : (wrapped ? hk_l : kc),
-                staged ? stage_v : (wrapped ? hv_l : vc),
-                base + 1, (float*)d_y_attn.p);
+            if (wrapped)
+                nano::attention_half<<<dim3(16,n_dense),256,0,st>>>(
+                    (float*)d_q_attn.p, hk_l, hv_l, base + 1, (float*)d_y_attn.p);
+            else
+                nano::attention<<<dim3(16,n_dense),256,0,st>>>(
+                    (float*)d_q_attn.p, kc, vc, base + 1, (float*)d_y_attn.p);
         }
         int s0 = std::max(0, 2048 - base);
         if (s0 < rows) {
@@ -2652,39 +2708,58 @@ struct NanoEngine {
             project_inputs(lw.index_q, (float*)index_q_batch.p, rows);
             launch_f32_gemv((float4*)lw.index_proj.data.p, (float*)d_pair.p, 4, kEmb,
                             rows, (float*)index_w_batch.p, st);
+            const int tile_stride = (capacity + 1023) / 1024;
             for (int s = s0; s < rows; ) {
                 int pos0 = base + s;
                 int rem = rows - s;
                 int max_n_cap = pos0 + std::min(rem, 32);
                 int B = std::min({rem, 32, std::max(1, (int)(index_keys_batch.bytes / ((size_t)max_n_cap * sizeof(unsigned))))});
                 int max_n = pos0 + B;
-                nano::index_score_batch<<<dim3((max_n + 7) / 8, B), 256, 0, st>>>(
+                nano::index_score_batch_wave<4, __half><<<dim3((max_n + 7) / 8, (B + 3) / 4), 256, 0, st>>>(
                     (float*)index_q_batch.p + (size_t)s * 512, keys,
-                    (float*)index_w_batch.p + (size_t)s * 4, pos0, max_n,
+                    (float*)index_w_batch.p + (size_t)s * 4, pos0, max_n, B,
                     (unsigned*)index_keys_batch.p);
                 nano::select_positions_batch(
                     (unsigned*)index_keys_batch.p, pos0, max_n, B,
-                    (unsigned*)index_work_batch.p, (int*)index_ids_batch.p, st);
-                if (!wrapped || staged) {
+                    (unsigned*)index_work_batch.p, (int*)index_ids_batch.p, st,
+                    (nano::TileCount*)index_tile_batch.p, tile_stride);
+                if (!wrapped) {
                     nano::attention_gather_batch<<<dim3(16, B), 256, 0, st>>>(
                         (float*)d_q_attn.p + (size_t)s * 4096,
-                        staged ? stage_k : kc,
-                        staged ? stage_v : vc,
-                        (int*)index_ids_batch.p, (float*)d_y_attn.p + (size_t)s * 4096);
+                        kc, vc, (int*)index_ids_batch.p, (float*)d_y_attn.p + (size_t)s * 4096);
                 } else {
-                    auto* gk = (float*)d_kv_gather_k.p;
-                    auto* gv = (float*)d_kv_gather_v.p;
+                    const int total_refs = B * 2048;
+                    const int n_words = (max_n + 31) / 32;
+                    const int n_blocks = (n_words + 255) / 256;
+                    auto* bits = (unsigned*)d_kv_bits.p;
+                    auto* wpref = (unsigned*)d_kv_wpref.p;
+                    auto* btot = (unsigned*)d_kv_btot.p;
+                    auto* bpref = (unsigned*)d_kv_bpref.p;
+                    auto* uniq_ids = (int*)d_kv_uniq_ids.p;
+                    auto* pos2uniq = (int*)d_kv_pos2uniq.p;
+                    auto* remap_ids = (int*)d_kv_remap_ids.p;
+                    auto* uniq_cnt = (unsigned*)d_kv_uniq_cnt.p;
+                    auto* pool_k = (__half*)d_kv_pool_k.p;
+                    auto* pool_v = (__half*)d_kv_pool_v.p;
                     auto* claim = (int*)d_kv_claim.p;
-                    for (int r = 0; r < B; ++r) {
-                        const int* ids_r = (const int*)index_ids_batch.p + (size_t)r * 2048;
-                        nano::kv_gather_read<<<2048, 256, 0, st>>>(
-                            kc, vc, tags_l, hk_l, hv_l, ids_r, gk, gv, claim, kv_cache_pos - 1);
-                        nano::kv_cache_fill<<<2048, 256, 0, st>>>(
-                            kc, vc, tags_l, gk, gv, ids_r, claim, kv_cache_pos - 1);
-                        nano::attention<<<16, 256, 0, st>>>(
-                            (float*)d_q_attn.p + (size_t)(s + r) * 4096, gk, gv, 2048,
-                            (float*)d_y_attn.p + (size_t)(s + r) * 4096, nullptr);
-                    }
+                    HIPCK(hipMemsetAsync(bits, 0, (size_t)n_words * sizeof(unsigned), st));
+                    nano::kv_mark_positions<<<(total_refs + 255) / 256, 256, 0, st>>>(
+                        (int*)index_ids_batch.p, total_refs, bits);
+                    nano::kv_word_count<<<n_blocks, 256, 0, st>>>(bits, n_words, wpref, btot);
+                    nano::kv_scan_blocks<<<1, 32, 0, st>>>(btot, n_blocks, bpref, uniq_cnt);
+                    nano::kv_emit_unique<<<n_blocks, 256, 0, st>>>(bits, wpref, bpref, n_words, uniq_ids, pos2uniq);
+                    nano::kv_remap_ids<<<(total_refs + 255) / 256, 256, 0, st>>>(
+                        (int*)index_ids_batch.p, total_refs, pos2uniq, remap_ids);
+                    nano::kv_gather_unique_half<<<1024, 128, 0, st>>>(
+                        kc, vc, tags_l, hk_l, hv_l, uniq_ids, uniq_cnt, pool_k, pool_v, kv_cache_pos - 1);
+                    HIPCK(hipMemsetAsync(claim, 0xff, d_kv_claim.bytes, st));
+                    nano::kv_claim_unique<<<(total_refs + 255) / 256, 256, 0, st>>>(
+                        uniq_ids, uniq_cnt, tags_l, claim, kv_cache_pos - 1);
+                    nano::kv_fill_unique_half<<<1024, 128, 0, st>>>(
+                        kc, vc, tags_l, pool_k, pool_v, uniq_ids, uniq_cnt, claim, kv_cache_pos - 1);
+                    nano::attention_gather_batch_half<<<dim3(16, B), 256, 0, st>>>(
+                        (float*)d_q_attn.p + (size_t)s * 4096,
+                        pool_k, pool_v, remap_ids, (float*)d_y_attn.p + (size_t)s * 4096);
                 }
                 s += B;
             }

@@ -391,18 +391,25 @@ void kv_stream_test() {
     Vec full_v = random_data((size_t)cap * 256);
     Vec q = random_data(4096);
     Device dfk(full_k), dfv(full_v), dq(q);
+    // Compute FP16-round-tripped reference K/V (matching canonical host KV precision).
+    Vec ref_k((size_t)cap * 256), ref_v((size_t)cap * 256);
+    for (size_t i = 0; i < ref_k.size(); ++i) {
+        ref_k[i] = __half2float(__float2half_rn(full_k[i]));
+        ref_v[i] = __half2float(__float2half_rn(full_v[i]));
+    }
+    Device drk(ref_k), drv(ref_v);
     Device dc_k(Vec((size_t)cache_pos * 256)), dc_v(Vec((size_t)cache_pos * 256));
     Device dg_k(Vec((size_t)nk * 256)), dg_v(Vec((size_t)nk * 256));
     Device dy_ref(Vec(4096)), dy_got(Vec(4096)), dy_split(Vec(4096));
     Device d_scratch(Vec(attention_scratch_bytes / sizeof(float)));
     int *d_tags = nullptr, *d_claim = nullptr, *d_ids = nullptr;
     void *hk = nullptr, *hv = nullptr;
-    float *dk_h = nullptr, *dv_h = nullptr;
+    __half *dk_h = nullptr, *dv_h = nullptr;
     check(hipMalloc(&d_tags, (size_t)cache_pos * sizeof(int)));
     check(hipMalloc(&d_claim, (size_t)cache_pos * sizeof(int)));
     check(hipMalloc(&d_ids, (size_t)nk * sizeof(int)));
     check(hipMemset(d_tags, 0xff, (size_t)cache_pos * sizeof(int)));
-    const size_t hbytes = (size_t)cap * 256 * sizeof(float);
+    const size_t hbytes = (size_t)cap * 256 * sizeof(__half);
     check(hipHostMalloc(&hk, hbytes, hipHostMallocMapped));
     check(hipHostMalloc(&hv, hbytes, hipHostMallocMapped));
     check(hipHostGetDevicePointer((void**)&dk_h, hk, 0));
@@ -425,7 +432,7 @@ void kv_stream_test() {
     for (int i = 600; i < 600 + (nk - 1800); ++i) ids.push_back(i + 8192);
     check(hipMemcpy(d_ids, ids.data(), (size_t)nk * sizeof(int), hipMemcpyHostToDevice));
 
-    attention<<<16, 256>>>(dq.p, dfk.p, dfv.p, nk, dy_ref.p, d_ids);
+    attention<<<16, 256>>>(dq.p, drk.p, drv.p, nk, dy_ref.p, d_ids);
     Vec ref_out(4096);
     check(hipMemcpy(ref_out.data(), dy_ref.p, ref_out.size() * sizeof(float), hipMemcpyDeviceToHost));
 
@@ -440,11 +447,101 @@ void kv_stream_test() {
         printf("kv_stream pass %d split_attention: ", pass + 1);
         dy_split.compare(ref_out);
     }
+
+    // Test batched deduplicated FP16 unique-ID gather pool across B=32 rows with collisions.
+    constexpr int B = 32, total_refs = B * nk, n_words = (cap + 31) / 32, n_blocks = (n_words + 255) / 256;
+    std::vector<int> b_ids_h(total_refs);
+    for (int r = 0; r < B; ++r)
+        for (int j = 0; j < nk; ++j)
+            b_ids_h[(size_t)r * nk + j] = (ids[j] + r * 3) % cap;
+    Vec q_b = random_data((size_t)B * 4096);
+    Device dq_b(q_b), dy_b_ref(Vec((size_t)B * 4096)), dy_b_got(Vec((size_t)B * 4096));
+    int *d_bids, *d_uniq, *d_p2u, *d_remap;
+    unsigned *d_bits, *d_wp, *d_bt, *d_bp, *d_ucnt;
+    __half *d_pk, *d_pv;
+    check(hipMalloc(&d_bids, (size_t)total_refs * sizeof(int)));
+    check(hipMalloc(&d_uniq, (size_t)cap * sizeof(int)));
+    check(hipMalloc(&d_p2u, (size_t)cap * sizeof(int)));
+    check(hipMalloc(&d_remap, (size_t)total_refs * sizeof(int)));
+    check(hipMalloc(&d_bits, (size_t)n_words * sizeof(unsigned)));
+    check(hipMalloc(&d_wp, (size_t)n_words * sizeof(unsigned)));
+    check(hipMalloc(&d_bt, (size_t)n_blocks * sizeof(unsigned)));
+    check(hipMalloc(&d_bp, (size_t)n_blocks * sizeof(unsigned)));
+    check(hipMalloc(&d_ucnt, sizeof(unsigned)));
+    check(hipMalloc(&d_pk, (size_t)cap * 256 * sizeof(__half)));
+    check(hipMalloc(&d_pv, (size_t)cap * 256 * sizeof(__half)));
+    check(hipMemcpy(d_bids, b_ids_h.data(), (size_t)total_refs * sizeof(int), hipMemcpyHostToDevice));
+    attention_gather_batch<<<dim3(16, B), 256>>>(dq_b.p, drk.p, drv.p, d_bids, dy_b_ref.p);
+    check(hipMemset(d_bits, 0, (size_t)n_words * sizeof(unsigned)));
+    kv_mark_positions<<<(total_refs + 255) / 256, 256>>>(d_bids, total_refs, d_bits);
+    kv_word_count<<<n_blocks, 256>>>(d_bits, n_words, d_wp, d_bt);
+    kv_scan_blocks<<<1, 32>>>(d_bt, n_blocks, d_bp, d_ucnt);
+    kv_emit_unique<<<n_blocks, 256>>>(d_bits, d_wp, d_bp, n_words, d_uniq, d_p2u);
+    kv_remap_ids<<<(total_refs + 255) / 256, 256>>>(d_bids, total_refs, d_p2u, d_remap);
+    kv_gather_unique_half<<<256, 128>>>(dc_k.p, dc_v.p, d_tags, dk_h, dv_h, d_uniq, d_ucnt, d_pk, d_pv, mask);
+    check(hipMemset(d_claim, 0xff, (size_t)cache_pos * sizeof(int)));
+    kv_claim_unique<<<(total_refs + 255) / 256, 256>>>(d_uniq, d_ucnt, d_tags, d_claim, mask);
+    kv_fill_unique_half<<<256, 128>>>(dc_k.p, dc_v.p, d_tags, d_pk, d_pv, d_uniq, d_ucnt, d_claim, mask);
+    attention_gather_batch_half<<<dim3(16, B), 256>>>(dq_b.p, d_pk, d_pv, d_remap, dy_b_got.p);
+    check(hipGetLastError());
+    Vec ref_b((size_t)B * 4096);
+    check(hipMemcpy(ref_b.data(), dy_b_ref.p, ref_b.size() * sizeof(float), hipMemcpyDeviceToHost));
+    printf("kv_stream dedup batch B=32: ");
+    dy_b_got.compare(ref_b);
+
+    check(hipFree(d_pv)); check(hipFree(d_pk)); check(hipFree(d_ucnt));
+    check(hipFree(d_bp)); check(hipFree(d_bt)); check(hipFree(d_wp)); check(hipFree(d_bits));
+    check(hipFree(d_remap)); check(hipFree(d_p2u)); check(hipFree(d_uniq)); check(hipFree(d_bids));
     check(hipHostFree(hk));
     check(hipHostFree(hv));
     check(hipFree(d_tags));
     check(hipFree(d_claim));
     check(hipFree(d_ids));
+}
+
+void index_wave_half_test() {
+    using namespace scoria::nano;
+    constexpr int pos0 = 8192, B = 32, max_n = pos0 + B;
+    constexpr int tile_stride = (max_n + 1023) / 1024;
+    Vec q_idx = random_data((size_t)B * 512), k_idx_f = random_data((size_t)max_n * 128), w_idx = random_data((size_t)B * 4);
+    std::vector<__half> k_idx_h((size_t)max_n * 128);
+    for (size_t i = 0; i < k_idx_h.size(); ++i) k_idx_h[i] = __float2half_rn(k_idx_f[i]);
+    Device dq(q_idx), dw(w_idx);
+    __half* dk_h = nullptr;
+    unsigned *b_keys, *b_work, *s_keys, *s_work;
+    int *b_ids, *s_ids;
+    TileCount* d_tiles;
+    const size_t work_stride = 128 * 256 + 2;
+    check(hipMalloc(&dk_h, k_idx_h.size() * sizeof(__half)));
+    check(hipMemcpy(dk_h, k_idx_h.data(), k_idx_h.size() * sizeof(__half), hipMemcpyHostToDevice));
+    check(hipMalloc(&b_keys, (size_t)B * max_n * sizeof(unsigned)));
+    check(hipMalloc(&b_work, (size_t)B * work_stride * sizeof(unsigned)));
+    check(hipMalloc(&b_ids, (size_t)B * 2048 * sizeof(int)));
+    check(hipMalloc(&d_tiles, (size_t)B * tile_stride * sizeof(TileCount)));
+    check(hipMalloc(&s_keys, (size_t)max_n * sizeof(unsigned)));
+    check(hipMalloc(&s_work, work_stride * sizeof(unsigned)));
+    check(hipMalloc(&s_ids, 2048 * sizeof(int)));
+
+    index_score_batch_wave<4, __half><<<dim3((max_n + 7) / 8, (B + 3) / 4), 256>>>(
+        dq.p, dk_h, dw.p, pos0, max_n, B, b_keys);
+    select_positions_batch(b_keys, pos0, max_n, B, b_work, b_ids, nullptr, d_tiles, tile_stride);
+    check(hipGetLastError());
+
+    std::vector<int> got((size_t)B * 2048), ref(2048);
+    check(hipMemcpy(got.data(), b_ids, got.size() * sizeof(int), hipMemcpyDeviceToHost));
+    for (int r = 0; r < B; ++r) {
+        int n = pos0 + r + 1;
+        index_score_t<__half><<<(n + 7) / 8, 256>>>(dq.p + (size_t)r * 512, dk_h, dw.p + (size_t)r * 4, n, s_keys);
+        select_positions(s_keys, n, s_work, s_ids, nullptr);
+        check(hipMemcpy(ref.data(), s_ids, 2048 * sizeof(int), hipMemcpyDeviceToHost));
+        for (int j = 0; j < 2048; ++j) {
+            if (got[(size_t)r * 2048 + j] != ref[j])
+                throw std::runtime_error("index_score_batch_wave / parallel select mismatch");
+        }
+    }
+    check(hipFree(dk_h)); check(hipFree(b_keys)); check(hipFree(b_work)); check(hipFree(b_ids));
+    check(hipFree(d_tiles)); check(hipFree(s_keys)); check(hipFree(s_work)); check(hipFree(s_ids));
+    printf("index_score_batch_wave<4, half> + parallel select 8192+32: EXACT MATCH\n");
 }
 
 int main() {
@@ -464,6 +561,7 @@ int main() {
     index_test();
     batch_sparse_test(2048);
     batch_sparse_test(4096);
+    index_wave_half_test();
     kv_stream_test();
     attention_test();
     recurrent_test();
