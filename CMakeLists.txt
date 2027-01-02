@@ -139,6 +139,11 @@ set_source_files_properties(tests/test_qsa_pf.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_qsa_pf PRIVATE hip::host)
 target_include_directories(test_qsa_pf PRIVATE src)
 
+add_executable(test_kvbits tests/test_kvbits.cpp)
+set_source_files_properties(tests/test_kvbits.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_kvbits PRIVATE hip::host)
+target_include_directories(test_kvbits PRIVATE src)
+
 add_executable(scoria-run src/scoria_run.cpp)
 set_source_files_properties(src/scoria_run.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(scoria-run PRIVATE scoria_core)
