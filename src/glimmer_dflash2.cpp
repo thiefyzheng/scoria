@@ -385,7 +385,7 @@ struct GlimmerDFlash2::Impl {
         // 3. Final norm + shared target lm_head + top-16 + selector_hidden
         // (dflash-Muse-Glimmer-1.5-30B has no dflash.logit_scale / softcap; llama.cpp uses raw lm_head logits)
         glimmer::rms_norm_f32<<<B, 256, 0, st>>>(norm_d, res_d, output_norm, H, rms_eps);
-        glimmer::launch_gemm(target.lm_head_mat(), norm_d, H, logits_d, vocab, B, st);
+        glimmer::launch_gemm(target.lm_head_mat(), norm_d, H, logits_d, vocab, B, st, packed_d);
     }
 
     void draft(int anchor_tok, int ctx_len, int* block_out, int tree_width) {

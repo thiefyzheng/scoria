@@ -213,6 +213,10 @@ struct GlimmerModel::Impl {
     glimmer::h2_t* xh_d = nullptr; // [max(H, FF)/2]
     float* xs_d = nullptr;         // [max(H, FF)/32]
     static constexpr int verify_splits = 64;
+    bool verify_shared = true;
+    int global_verify_splits = 64;
+    int pf_bqt = 8;
+    bool pf_split = true;
     float* part_m_d = nullptr;     // [n_head * 16 * verify_splits]
     float* part_l_d = nullptr;     // [n_head * 16 * verify_splits]
     float* part_o_d = nullptr;     // [n_head * 16 * verify_splits * hd]
@@ -231,6 +235,16 @@ struct GlimmerModel::Impl {
             prof_verify = std::string(pe) == "verify";
             prof_enabled = !prof_verify && (pe[0] != '\0' && pe[0] != '0');
         }
+        if (const char* e = std::getenv("SCORIA_GLIMMER_VERIFY_SHARED"))
+            verify_shared = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("SCORIA_GLIMMER_VERIFY_SPLITS"))
+            global_verify_splits = std::max(1, std::min(verify_splits, std::atoi(e)));
+        if (const char* e = std::getenv("SCORIA_GLIMMER_PF_BQT")) {
+            const int v = std::atoi(e);
+            if (v == 2 || v == 4 || v == 8 || v == 16) pf_bqt = v;
+        }
+        if (const char* e = std::getenv("SCORIA_GLIMMER_PF_SPLIT"))
+            pf_split = (std::atoi(e) != 0);
         auto cfg = nlohmann::json::parse(pack.config_json());
         auto tc = cfg.at("text_config");
         n_layers      = tc.at("num_hidden_layers").get<int>();
@@ -273,7 +287,13 @@ struct GlimmerModel::Impl {
         emb_row_bytes = gguf_row_bytes(emb_ggml_type, H);
 
         // The entire batch writes KV before the first query reads its window.
-        max_M = std::max({opt.prefill_chunk, opt.max_slots, 16});
+        int chunk_cfg = opt.prefill_chunk;
+        if (chunk_cfg == 256 && opt.max_ctx <= 524288) chunk_cfg = 512;
+        if (const char* e = std::getenv("SCORIA_GLIMMER_CHUNK")) {
+            const int v = std::atoi(e);
+            if (v >= 16 && v <= 1024) chunk_cfg = v;
+        }
+        max_M = std::max({chunk_cfg, opt.max_slots, 16});
         const int capacity = swa + max_M + (opt.max_slots == 1 ? glimmer::rewind_guard : 0);
         // Bind layer pointers
         size_t swa_kv_elems = 0;
@@ -591,18 +611,41 @@ struct GlimmerModel::Impl {
             // Group the 16 query heads sharing a KV head. Split the key range
             // to keep verification parallel even for a short batch of rows.
             if (M > 1 && M <= 16 && kv_len >= 512 && hd == 128 && n_head == n_kv * 16) {
-                const int n_splits = std::min(verify_splits, (kv_len + 63) / 64);
-                const dim3 grid(n_kv, M, n_splits);
-                if (!is_swa[l] && kv_int8) {
-                    glimmer::gqa_attn_pf_wmma_i8<1, true><<<grid, hd, 0, st>>>(
-                        q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
-                        qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale, M,
-                        part_m_d, part_l_d, part_o_d, tree, step);
+                const int n_splits = std::min(!is_swa[l] ? global_verify_splits : verify_splits, (kv_len + 63) / 64);
+                if (!is_swa[l] && verify_shared) {
+                    const dim3 grid(n_kv, 1, n_splits);
+                    if (kv_int8) {
+                        if (M > 8)
+                            glimmer::gqa_verify_shared_wmma<16, true><<<grid, 512, 0, st>>>(
+                                q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                n_head, n_kv, pos0, kq_scale, M, part_m_d, part_l_d, part_o_d, tree, step);
+                        else
+                            glimmer::gqa_verify_shared_wmma<8, true><<<grid, 256, 0, st>>>(
+                                q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                n_head, n_kv, pos0, kq_scale, M, part_m_d, part_l_d, part_o_d, tree, step);
+                    } else {
+                        if (M > 8)
+                            glimmer::gqa_verify_shared_wmma<16, false><<<grid, 512, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                n_head, n_kv, pos0, kq_scale, M, part_m_d, part_l_d, part_o_d, tree, step);
+                        else
+                            glimmer::gqa_verify_shared_wmma<8, false><<<grid, 256, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                n_head, n_kv, pos0, kq_scale, M, part_m_d, part_l_d, part_o_d, tree, step);
+                    }
                 } else {
-                    glimmer::gqa_attn_pf_wmma<1, true, true><<<grid, hd, 0, st>>>(
-                        q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
-                        n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale, M,
-                        part_m_d, part_l_d, part_o_d, tree, nullptr, nullptr, step);
+                    const dim3 grid(n_kv, M, n_splits);
+                    if (!is_swa[l] && kv_int8) {
+                        glimmer::gqa_attn_pf_wmma_i8<1, true><<<grid, hd, 0, st>>>(
+                            q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                            qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale, M,
+                            part_m_d, part_l_d, part_o_d, tree, step);
+                    } else {
+                        glimmer::gqa_attn_pf_wmma<1, true, true><<<grid, hd, 0, st>>>(
+                            q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
+                            n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale, M,
+                            part_m_d, part_l_d, part_o_d, tree, nullptr, nullptr, step);
+                    }
                 }
                 glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
                     part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
@@ -615,9 +658,55 @@ struct GlimmerModel::Impl {
                     glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
                         part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
                 } else if (M > 16 && hd == 128 && n_head == n_kv * 16) {
-                    glimmer::gqa_attn_pf_wmma_i8<2><<<dim3(n_kv, (M + 1) / 2), hd, 0, st>>>(
-                        q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
-                        qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale, M);
+                    if (pf_bqt == 4 || pf_bqt == 8 || pf_bqt == 16) {
+                        const int bqt = pf_bqt;
+                        const int q_blk = (M + bqt - 1) / bqt;
+                        const int base_ctas = n_kv * q_blk;
+                        int n_splits = 1;
+                        if (pf_split && kv_len >= 4096) {
+                            const int s_par = (192 + base_ctas - 1) / base_ctas;
+                            const int s_work = std::max(1, kv_len / 2048);
+                            const int s_scr = std::max(1, (16 * verify_splits) / M);
+                            n_splits = std::max(1, std::min({verify_splits, s_par, s_work, s_scr}));
+                        }
+                        const dim3 grid(n_kv, q_blk, n_splits);
+                        if (n_splits > 1) {
+                            if (bqt == 16)
+                                glimmer::gqa_prefill_long_wmma<16, true, true><<<grid, 512, 0, st>>>(
+                                    q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M,
+                                    part_m_d, part_l_d, part_o_d);
+                            else if (bqt == 8)
+                                glimmer::gqa_prefill_long_wmma<8, true, true><<<grid, 256, 0, st>>>(
+                                    q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M,
+                                    part_m_d, part_l_d, part_o_d);
+                            else
+                                glimmer::gqa_prefill_long_wmma<4, true, true><<<grid, 128, 0, st>>>(
+                                    q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M,
+                                    part_m_d, part_l_d, part_o_d);
+                            glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
+                                part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
+                        } else {
+                            if (bqt == 16)
+                                glimmer::gqa_prefill_long_wmma<16, true, false><<<grid, 512, 0, st>>>(
+                                    q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M);
+                            else if (bqt == 8)
+                                glimmer::gqa_prefill_long_wmma<8, true, false><<<grid, 256, 0, st>>>(
+                                    q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M);
+                            else
+                                glimmer::gqa_prefill_long_wmma<4, true, false><<<grid, 128, 0, st>>>(
+                                    q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                                    qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M);
+                        }
+                    } else {
+                        glimmer::gqa_attn_pf_wmma_i8<2><<<dim3(n_kv, (M + 1) / 2), hd, 0, st>>>(
+                            q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
+                            qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, hd, pos0, kq_scale, M);
+                    }
                 } else {
                     glimmer::gqa_attn_gated_i8<<<dim3(n_head, M), hd, 0, st>>>(
                         q_rot_d, L.k_cache8, L.v_cache8, L.k_scale, L.v_scale,
@@ -631,9 +720,55 @@ struct GlimmerModel::Impl {
                 glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
                     part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
             } else if (M > 16 && hd == 128 && n_head == n_kv * 16) {
-                glimmer::gqa_attn_pf_wmma<2, true><<<dim3(n_kv, (M + 1) / 2), hd, 0, st>>>(
-                    q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
-                    n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale, M);
+                if (!is_swa[l] && (pf_bqt == 4 || pf_bqt == 8 || pf_bqt == 16)) {
+                    const int bqt = pf_bqt;
+                    const int q_blk = (M + bqt - 1) / bqt;
+                    const int base_ctas = n_kv * q_blk;
+                    int n_splits = 1;
+                    if (pf_split && kv_len >= 4096) {
+                        const int s_par = (192 + base_ctas - 1) / base_ctas;
+                        const int s_work = std::max(1, kv_len / 2048);
+                        const int s_scr = std::max(1, (16 * verify_splits) / M);
+                        n_splits = std::max(1, std::min({verify_splits, s_par, s_work, s_scr}));
+                    }
+                    const dim3 grid(n_kv, q_blk, n_splits);
+                    if (n_splits > 1) {
+                        if (bqt == 16)
+                            glimmer::gqa_prefill_long_wmma<16, false, true><<<grid, 512, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M,
+                                part_m_d, part_l_d, part_o_d);
+                        else if (bqt == 8)
+                            glimmer::gqa_prefill_long_wmma<8, false, true><<<grid, 256, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M,
+                                part_m_d, part_l_d, part_o_d);
+                        else
+                            glimmer::gqa_prefill_long_wmma<4, false, true><<<grid, 128, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M,
+                                part_m_d, part_l_d, part_o_d);
+                        glimmer::gqa_decode_reduce<<<dim3(n_head, M), hd, 0, st>>>(
+                            part_m_d, part_l_d, part_o_d, qkvg_d, attn_out_d, n_head, n_kv, hd, n_splits);
+                    } else {
+                        if (bqt == 16)
+                            glimmer::gqa_prefill_long_wmma<16, false, false><<<grid, 512, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M);
+                        else if (bqt == 8)
+                            glimmer::gqa_prefill_long_wmma<8, false, false><<<grid, 256, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M);
+                        else
+                            glimmer::gqa_prefill_long_wmma<4, false, false><<<grid, 128, 0, st>>>(
+                                q_rot_d, L.k_cache, L.v_cache, nullptr, nullptr,
+                                qkvg_d, qkvg_dim, attn_out_d, n_head, n_kv, pos0, kq_scale, M);
+                    }
+                } else {
+                    glimmer::gqa_attn_pf_wmma<2, true><<<dim3(n_kv, (M + 1) / 2), hd, 0, st>>>(
+                        q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
+                        n_head, n_kv, hd, pos0, swa, L.kv_slots, is_swa[l], kq_scale, M);
+                }
             } else {
                 glimmer::gqa_attn_gated<<<dim3(n_head, M), hd, 0, st>>>(
                     q_rot_d, L.k_cache, L.v_cache, qkvg_d, qkvg_dim, attn_out_d,
@@ -772,10 +907,12 @@ struct GlimmerModel::Impl {
         if (M_logits == 1) {
             gemv_f32(lm_head, norm_d, logits_d);
         } else {
-            glimmer::launch_gemm(lm_head, norm_d, H, logits_d, vocab, M_logits, st);
+            glimmer::launch_gemm(lm_head, norm_d, H, logits_d, vocab, M_logits, st, packed_d);
         }
         const int total = M_logits * vocab;
-        glimmer::logit_scale_softcap<<<(total + 255) / 256, 256, 0, st>>>(logits_d, total, logit_scale, softcap);
+        const bool greedy_only = argmax_out && !logits_out && !top64_ids && logit_scale > 0.f && softcap > 0.f;
+        if (!greedy_only)
+            glimmer::logit_scale_softcap<<<(total + 255) / 256, 256, 0, st>>>(logits_d, total, logit_scale, softcap);
         if (argmax_out) {
             if (M_logits == 1) {
                 gemv::argmax<<<1, 1024, 0, st>>>(logits_d, vocab, argmax_d, nullptr);

@@ -475,6 +475,168 @@ int main() {
                 return 1;
             }
         }
+        // Differential tests for wave-per-token shared-prefix verify and long-context prefill kernels.
+        {
+            const int PF_MAX = 256;
+            const int PF_CAP = 4200 + PF_MAX;
+            std::vector<float> q_pf((size_t)PF_MAX * QDIM), qkvg_pf((size_t)PF_MAX * STRIDE);
+            for (auto& v : q_pf) v = std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng);
+            for (auto& v : qkvg_pf) v = std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng);
+            std::vector<__half> hk_pf((size_t)PF_CAP * KVDIM), hv_pf((size_t)PF_CAP * KVDIM);
+            std::vector<int8_t> hk8_pf((size_t)PF_CAP * KVDIM), hv8_pf((size_t)PF_CAP * KVDIM);
+            std::vector<__half> hs_pf((size_t)PF_CAP * NKV * 4), hvs_pf((size_t)PF_CAP * NKV * 4);
+            for (size_t i = 0; i < hk_pf.size(); ++i) {
+                int8_t a = (int8_t)((int)(rng() % 200) - 100);
+                int8_t b = (int8_t)((int)(rng() % 200) - 100);
+                hk8_pf[i] = a; hv8_pf[i] = b;
+                hk_pf[i] = __float2half((float)a * 0.01f);
+                hv_pf[i] = __float2half((float)b * 0.01f);
+            }
+            for (size_t i = 0; i < hs_pf.size(); ++i) {
+                hs_pf[i] = __float2half(0.01f);
+                hvs_pf[i] = __float2half(0.01f);
+            }
+            float *dq_p, *dqkvg_p, *dref_p, *dgot_p, *dpm_p, *dpl_p, *dpo_p;
+            __half *dk16_p, *dv16_p, *dks_p, *dvs_p;
+            int8_t *dk8_p, *dv8_p;
+            CHECK(hipMalloc(&dq_p, q_pf.size() * sizeof(float)));
+            CHECK(hipMalloc(&dqkvg_p, qkvg_pf.size() * sizeof(float)));
+            CHECK(hipMalloc(&dref_p, (size_t)PF_MAX * QDIM * sizeof(float)));
+            CHECK(hipMalloc(&dgot_p, (size_t)PF_MAX * QDIM * sizeof(float)));
+            CHECK(hipMalloc(&dpm_p, (size_t)PF_MAX * NH * 4 * sizeof(float)));
+            CHECK(hipMalloc(&dpl_p, (size_t)PF_MAX * NH * 4 * sizeof(float)));
+            CHECK(hipMalloc(&dpo_p, (size_t)PF_MAX * NH * 4 * HD * sizeof(float)));
+            CHECK(hipMalloc(&dk16_p, hk_pf.size() * sizeof(__half)));
+            CHECK(hipMalloc(&dv16_p, hv_pf.size() * sizeof(__half)));
+            CHECK(hipMalloc(&dk8_p, hk8_pf.size()));
+            CHECK(hipMalloc(&dv8_p, hv8_pf.size()));
+            CHECK(hipMalloc(&dks_p, hs_pf.size() * sizeof(__half)));
+            CHECK(hipMalloc(&dvs_p, hvs_pf.size() * sizeof(__half)));
+            CHECK(hipMemcpy(dq_p, q_pf.data(), q_pf.size() * sizeof(float), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dqkvg_p, qkvg_pf.data(), qkvg_pf.size() * sizeof(float), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dk16_p, hk_pf.data(), hk_pf.size() * sizeof(__half), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dv16_p, hv_pf.data(), hv_pf.size() * sizeof(__half), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dk8_p, hk8_pf.data(), hk8_pf.size(), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dv8_p, hv8_pf.data(), hv8_pf.size(), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dks_p, hs_pf.data(), hs_pf.size() * sizeof(__half), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(dvs_p, hvs_pf.data(), hvs_pf.size() * sizeof(__half), hipMemcpyHostToDevice));
+
+            std::vector<float> href((size_t)PF_MAX * QDIM), hgot((size_t)PF_MAX * QDIM);
+            float max_v_err = 0.f, max_pf_err = 0.f;
+            // 1. Verify shared-prefix kernel (linear + branching tree) across INT8 & FP16
+            const VerifyTree lin_tree{};
+            const VerifyTree br_tree{{1, 3, 5, 13, 29, 45, 77, 141, 269, 525, 1037, 2061, 4109, 8205, 16397, 32781}};
+            for (int use_i8 : {0, 1}) {
+                for (int br : {0, 1}) {
+                    const VerifyTree tr = br ? br_tree : lin_tree;
+                    for (int pos0 : {511, 512, 1023, 2048, 4097}) {
+                        for (int m : {5, 8, 12, 16}) {
+                            const int n_sp = std::min(NSPLIT, (pos0 + 64) / 64);
+                            if (use_i8) {
+                                gqa_attn_pf_wmma_i8<1, true><<<dim3(NKV, m, n_sp), HD>>>(
+                                    dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dw8,
+                                    NH, NKV, HD, pos0, scale, m, dpm, dpl, dpo, tr);
+                            } else {
+                                gqa_attn_pf_wmma<1, true, true><<<dim3(NKV, m, n_sp), HD>>>(
+                                    dq_p, dk16_p, dv16_p, dqkvg_p, STRIDE, dw8,
+                                    NH, NKV, HD, pos0, 4096, PF_CAP, false, scale, m, dpm, dpl, dpo, tr);
+                            }
+                            gqa_decode_reduce<<<dim3(NH, m), HD>>>(dpm, dpl, dpo, dqkvg_p, dref_p, NH, NKV, HD, n_sp);
+                            if (use_i8) {
+                                if (m > 8) gqa_verify_shared_wmma<16, true><<<dim3(NKV, 1, n_sp), 512>>>(
+                                    dq_p, dk8_p, dv8_p, dks_p, dvs_p, NH, NKV, pos0, scale, m, dpm, dpl, dpo, tr);
+                                else gqa_verify_shared_wmma<8, true><<<dim3(NKV, 1, n_sp), 256>>>(
+                                    dq_p, dk8_p, dv8_p, dks_p, dvs_p, NH, NKV, pos0, scale, m, dpm, dpl, dpo, tr);
+                            } else {
+                                if (m > 8) gqa_verify_shared_wmma<16, false><<<dim3(NKV, 1, n_sp), 512>>>(
+                                    dq_p, dk16_p, dv16_p, nullptr, nullptr, NH, NKV, pos0, scale, m, dpm, dpl, dpo, tr);
+                                else gqa_verify_shared_wmma<8, false><<<dim3(NKV, 1, n_sp), 256>>>(
+                                    dq_p, dk16_p, dv16_p, nullptr, nullptr, NH, NKV, pos0, scale, m, dpm, dpl, dpo, tr);
+                            }
+                            gqa_decode_reduce<<<dim3(NH, m), HD>>>(dpm, dpl, dpo, dqkvg_p, dgot_p, NH, NKV, HD, n_sp);
+                            CHECK(hipGetLastError());
+                            CHECK(hipMemcpy(href.data(), dref_p, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                            CHECK(hipMemcpy(hgot.data(), dgot_p, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                            for (int i = 0; i < m * QDIM; ++i) {
+                                float e = std::fabs(href[i] - hgot[i]);
+                                max_v_err = std::max(max_v_err, e);
+                                if (!std::isfinite(hgot[i]) || e >= 1e-4f) {
+                                    std::fprintf(stderr, "verify_shared mismatch i8=%d br=%d pos=%d M=%d idx=%d got=%g ref=%g err=%g\n",
+                                                 use_i8, br, pos0, m, i, hgot[i], href[i], e);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Long prefill kernel (BQT=4,8; Split=0,1; INT8 & FP16)
+            for (int use_i8 : {0, 1}) {
+                for (int bqt : {4, 8, 16}) {
+                    for (int do_split : {0, 1}) {
+                        for (int pos0 : {0, 63, 512, 4096}) {
+                            for (int m : {17, 64, 128, 256}) {
+                                if (do_split && pos0 < 512) continue;
+                                if (use_i8) {
+                                    gqa_attn_pf_wmma_i8<2><<<dim3(NKV, (m + 1) / 2), HD>>>(
+                                        dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dref_p,
+                                        NH, NKV, HD, pos0, scale, m);
+                                } else {
+                                    gqa_attn_pf_wmma<2, true><<<dim3(NKV, (m + 1) / 2), HD>>>(
+                                        dq_p, dk16_p, dv16_p, dqkvg_p, STRIDE, dref_p,
+                                        NH, NKV, HD, pos0, 4096, PF_CAP, false, scale, m);
+                                }
+                                const int qb = (m + bqt - 1) / bqt;
+                                const int n_sp = do_split ? std::min(std::max(1, (16 * NSPLIT) / m), 4) : 1;
+                                const dim3 grid(NKV, qb, n_sp);
+                                if (use_i8) {
+                                    if (do_split) {
+                                        if (bqt == 16) gqa_prefill_long_wmma<16, true, true><<<grid, 512>>>(dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m, dpm_p, dpl_p, dpo_p);
+                                        else if (bqt == 8) gqa_prefill_long_wmma<8, true, true><<<grid, 256>>>(dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m, dpm_p, dpl_p, dpo_p);
+                                        else gqa_prefill_long_wmma<4, true, true><<<grid, 128>>>(dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m, dpm_p, dpl_p, dpo_p);
+                                        gqa_decode_reduce<<<dim3(NH, m), HD>>>(dpm_p, dpl_p, dpo_p, dqkvg_p, dgot_p, NH, NKV, HD, n_sp);
+                                    } else {
+                                        if (bqt == 16) gqa_prefill_long_wmma<16, true, false><<<grid, 512>>>(dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m);
+                                        else if (bqt == 8) gqa_prefill_long_wmma<8, true, false><<<grid, 256>>>(dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m);
+                                        else gqa_prefill_long_wmma<4, true, false><<<grid, 128>>>(dq_p, dk8_p, dv8_p, dks_p, dvs_p, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m);
+                                    }
+                                } else {
+                                    if (do_split) {
+                                        if (bqt == 16) gqa_prefill_long_wmma<16, false, true><<<grid, 512>>>(dq_p, dk16_p, dv16_p, nullptr, nullptr, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m, dpm_p, dpl_p, dpo_p);
+                                        else if (bqt == 8) gqa_prefill_long_wmma<8, false, true><<<grid, 256>>>(dq_p, dk16_p, dv16_p, nullptr, nullptr, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m, dpm_p, dpl_p, dpo_p);
+                                        else gqa_prefill_long_wmma<4, false, true><<<grid, 128>>>(dq_p, dk16_p, dv16_p, nullptr, nullptr, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m, dpm_p, dpl_p, dpo_p);
+                                        gqa_decode_reduce<<<dim3(NH, m), HD>>>(dpm_p, dpl_p, dpo_p, dqkvg_p, dgot_p, NH, NKV, HD, n_sp);
+                                    } else {
+                                        if (bqt == 16) gqa_prefill_long_wmma<16, false, false><<<grid, 512>>>(dq_p, dk16_p, dv16_p, nullptr, nullptr, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m);
+                                        else if (bqt == 8) gqa_prefill_long_wmma<8, false, false><<<grid, 256>>>(dq_p, dk16_p, dv16_p, nullptr, nullptr, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m);
+                                        else gqa_prefill_long_wmma<4, false, false><<<grid, 128>>>(dq_p, dk16_p, dv16_p, nullptr, nullptr, dqkvg_p, STRIDE, dgot_p, NH, NKV, pos0, scale, m);
+                                    }
+                                }
+                                CHECK(hipGetLastError());
+                                CHECK(hipMemcpy(href.data(), dref_p, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                                CHECK(hipMemcpy(hgot.data(), dgot_p, (size_t)m * QDIM * sizeof(float), hipMemcpyDeviceToHost));
+                                for (int i = 0; i < m * QDIM; ++i) {
+                                    float e = std::fabs(href[i] - hgot[i]);
+                                    max_pf_err = std::max(max_pf_err, e);
+                                    if (!std::isfinite(hgot[i]) || e >= 1e-4f) {
+                                        std::fprintf(stderr, "prefill_long mismatch i8=%d bqt=%d sp=%d pos=%d M=%d idx=%d got=%g ref=%g err=%g\n",
+                                                     use_i8, bqt, do_split, pos0, m, i, hgot[i], href[i], e);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(hipFree(dpo_p)); CHECK(hipFree(dpl_p)); CHECK(hipFree(dpm_p));
+            CHECK(hipFree(dvs_p)); CHECK(hipFree(dks_p)); CHECK(hipFree(dv8_p)); CHECK(hipFree(dk8_p));
+            CHECK(hipFree(dv16_p)); CHECK(hipFree(dk16_p)); CHECK(hipFree(dgot_p)); CHECK(hipFree(dref_p));
+            CHECK(hipFree(dqkvg_p)); CHECK(hipFree(dq_p));
+            std::printf("Glimmer wave-per-token parity PASSED (verify_max_err=%.4g, prefill_max_err=%.4g)\n",
+                        max_v_err, max_pf_err);
+        }
+
         CHECK(hipFree(dvs)); CHECK(hipFree(dks)); CHECK(hipFree(dv8)); CHECK(hipFree(dk8));
         CHECK(hipFree(dv16)); CHECK(hipFree(dk16));
         CHECK(hipFree(dpo)); CHECK(hipFree(dpl)); CHECK(hipFree(dpm)); CHECK(hipFree(dsk));

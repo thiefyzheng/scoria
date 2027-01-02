@@ -2668,4 +2668,643 @@ static __global__ void __launch_bounds__(128) gqa_attn_gated_slots_i8(
     out[(size_t)t * q_dim + h * hd + d] = attn_v / (1.f + expf(-g));
 }
 
+// ============================================================================
+// 11. Wave-per-token shared-prefix verify & long-context prefill (gfx1100)
+// ============================================================================
+__device__ __forceinline__ int glimmer_k_vec_idx(int row, int dg) {
+    return row * 16 + (dg ^ (row & 7));
+}
+
+__device__ __forceinline__ int glimmer_vt_vec_idx(int d, int tg) {
+    return d * 8 + (tg ^ (d & 7));
+}
+
+__device__ __forceinline__ f16x8 ld_f16x8_s(const f16x8* p) {
+    return *p;
+}
+
+__device__ __forceinline__ f16x16 pack_f16x16(f16x8 lo, f16x8 hi) {
+    f16x16 r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        r[i] = lo[i];
+        r[i + 8] = hi[i];
+    }
+    return r;
+}
+
+__device__ __forceinline__ void transpose_8x8_f16(f16x8& v) {
+    uint16_t a[8];
+    __builtin_memcpy(a, &v, sizeof(a));
+    const int g = threadIdx.x & 7;
+#pragma unroll
+    for (int b = 0; b < 3; ++b) {
+        const int bit = 1 << b;
+        const bool hi = (g & bit) != 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i & bit) continue;
+            const uint32_t send = hi ? (uint32_t)a[i] : (uint32_t)a[i | bit];
+            const uint32_t recv = (uint32_t)__shfl_xor(send, bit, 32);
+            if (hi) a[i] = (uint16_t)recv;
+            else    a[i | bit] = (uint16_t)recv;
+        }
+    }
+    __builtin_memcpy(&v, a, sizeof(a));
+}
+
+// Cooperatively load [j0 .. min(j0+64, prefix_end)) of K (64x128) into swizzled sK[64*16].
+template <int THREADS, bool Int8>
+__device__ __forceinline__ void load_k_tile_swizzled(
+    f16x8* sK,
+    const void* k_cache, const __half* k_scale,
+    int n_kv, int kv_h, int j0, int prefix_end) {
+    constexpr int HD = 128;
+    const size_t kv_dim = (size_t)n_kv * HD;
+    const size_t sc_dim = (size_t)n_kv * 4;
+    const size_t kv_head = (size_t)kv_h * HD;
+    const size_t sc_head = (size_t)kv_h * 4;
+    if constexpr (Int8) {
+        const int8_t* k8 = static_cast<const int8_t*>(k_cache);
+        // 64 rows * 4 groups (32 elements each) = 256 group loads.
+        for (int idx = threadIdx.x; idx < 256; idx += THREADS) {
+            const int r = idx >> 2;
+            const int g = idx & 3;
+            const int j = j0 + r;
+            const int dg0 = g * 4;
+            if (j < prefix_end) {
+                f16x8 dec[4];
+                dequant32_i8_to_f16(
+                    k8 + (size_t)j * kv_dim + kv_head + g * 32,
+                    k_scale[(size_t)j * sc_dim + sc_head + g], dec);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) sK[glimmer_k_vec_idx(r, dg0 + q)] = dec[q];
+            } else {
+                const f16x8 z = {};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) sK[glimmer_k_vec_idx(r, dg0 + q)] = z;
+            }
+        }
+    } else {
+        const __half* k16 = static_cast<const __half*>(k_cache);
+        // 64 rows * 16 vecs (8 halfs each) = 1024 vec loads.
+        for (int idx = threadIdx.x; idx < 1024; idx += THREADS) {
+            const int r = idx >> 4;
+            const int dg = idx & 15;
+            const int j = j0 + r;
+            if (j < prefix_end) {
+                sK[glimmer_k_vec_idx(r, dg)] = *reinterpret_cast<const f16x8*>(
+                    k16 + (size_t)j * kv_dim + kv_head + dg * 8);
+            } else {
+                sK[glimmer_k_vec_idx(r, dg)] = f16x8{};
+            }
+        }
+    }
+}
+
+// Cooperatively load & transpose [j0 .. min(j0+64, prefix_end)) of V (64x128) into swizzled sVT[128*8].
+template <int THREADS, bool Int8>
+__device__ __forceinline__ void load_vt_tile_swizzled(
+    f16x8* sVT,
+    const void* v_cache, const __half* v_scale,
+    int n_kv, int kv_h, int j0, int prefix_end) {
+    constexpr int HD = 128;
+    constexpr int WAVES = THREADS / 32;
+    const size_t kv_dim = (size_t)n_kv * HD;
+    const size_t sc_dim = (size_t)n_kv * 4;
+    const size_t kv_head = (size_t)kv_h * HD;
+    const size_t sc_head = (size_t)kv_h * 4;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    // 8 tiles of (32 tokens x 32 dims): tile_t in {0,1}, tile_g in {0..3}.
+    // Each wave takes one (tile_t, tile_g) tile per iteration, doing 4x 8x8 transposes.
+    for (int tile = wave; tile < 8; tile += WAVES) {
+        const int tg_base = (tile >> 2) * 4;
+        const int g = tile & 3;
+        const int r = tg_base * 8 + lane;
+        const int j = j0 + r;
+        const int d0 = g * 32;
+        f16x8 dec[4];
+        if (j < prefix_end) {
+            if constexpr (Int8) {
+                const int8_t* v8 = static_cast<const int8_t*>(v_cache);
+                dequant32_i8_to_f16(
+                    v8 + (size_t)j * kv_dim + kv_head + d0,
+                    v_scale[(size_t)j * sc_dim + sc_head + g], dec);
+            } else {
+                const __half* v16 = static_cast<const __half*>(v_cache);
+                const f16x8* vp = reinterpret_cast<const f16x8*>(
+                    v16 + (size_t)j * kv_dim + kv_head + d0);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) dec[q] = vp[q];
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) dec[q] = f16x8{};
+        }
+        const int tg = tg_base + (lane >> 3);
+        const int d_lane = lane & 7;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            transpose_8x8_f16(dec[q]);
+            sVT[glimmer_vt_vec_idx(d0 + q * 8 + d_lane, tg)] = dec[q];
+        }
+    }
+}
+
+template <int BQT, bool Int8>
+static __global__ void __launch_bounds__(BQT * 32) gqa_verify_shared_wmma(
+    const float* __restrict__ q_rot,
+    const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const __half* __restrict__ k_scale, const __half* __restrict__ v_scale,
+    int n_head, int n_kv, int pos0, float scale, int M,
+    float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o,
+    VerifyTree tree = {}, const GraphStep* step = nullptr) {
+    if (step) {
+        pos0 = step->pos;
+        tree = step->tree;
+    }
+    constexpr int QH = 16;
+    constexpr int HD = 128;
+    constexpr int BKV = 64;
+    constexpr int THREADS = BQT * 32;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const int kv_h = blockIdx.x;
+    const int t0 = blockIdx.y * BQT;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int lr = lane & 15;
+    const int lh = lane >> 4;
+    const int t = t0 + wave;
+    const bool wave_active = (t < M);
+
+    const int q_dim = n_head * HD;
+    const size_t kv_dim = (size_t)n_kv * HD;
+    const size_t sc_dim = (size_t)n_kv * 4;
+    const float q_scale = scale * LOG2E;
+
+    __shared__ alignas(16) union {
+        f16x8 sK[BKV * 16];         // 16,384 B
+        f16x8 sVT[HD * 8];          // 16,384 B
+        float sS[BQT][2][BKV];      // <= 8,192 B (at BQT=16)
+    } u;
+    __shared__ alignas(16) _Float16 sP[BQT][QH][BKV];
+    __shared__ alignas(16) _Float16 tailK[16][HD];
+    __shared__ alignas(16) _Float16 tailV[16][HD];
+    __shared__ float sMax[BQT][QH], sL[BQT][QH], sScale[BQT][2];
+    __shared__ int s_lo, s_hi;
+
+    // Load persistent scaled Q fragments into VGPRs (64 VGPR/thread).
+    f16x16 q_reg[8];
+    if (wave_active) {
+        const int gh = kv_h * QH + lr;
+        const float4* qp = reinterpret_cast<const float4*>(q_rot + (size_t)t * q_dim + gh * HD);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 v0 = qp[4 * k + 0];
+            const float4 v1 = qp[4 * k + 1];
+            const float4 v2 = qp[4 * k + 2];
+            const float4 v3 = qp[4 * k + 3];
+            q_reg[k] = f16x16{
+                (_Float16)(v0.x * q_scale), (_Float16)(v0.y * q_scale),
+                (_Float16)(v0.z * q_scale), (_Float16)(v0.w * q_scale),
+                (_Float16)(v1.x * q_scale), (_Float16)(v1.y * q_scale),
+                (_Float16)(v1.z * q_scale), (_Float16)(v1.w * q_scale),
+                (_Float16)(v2.x * q_scale), (_Float16)(v2.y * q_scale),
+                (_Float16)(v2.z * q_scale), (_Float16)(v2.w * q_scale),
+                (_Float16)(v3.x * q_scale), (_Float16)(v3.y * q_scale),
+                (_Float16)(v3.z * q_scale), (_Float16)(v3.w * q_scale)};
+        }
+    }
+    if (tid == 0) {
+        s_lo = 0x7fffffff;
+        s_hi = 0;
+    }
+    if (wave_active && lane < QH) {
+        sMax[wave][lane] = -INFINITY;
+        sL[wave][lane] = 0.f;
+    }
+    __syncthreads();
+
+    int begin_t = 0, end_t = 0;
+    if (wave_active) {
+        end_t = pos0 + tree.depth(t) + 1;
+        split_kv_tiles<BKV>(begin_t, end_t);
+        if (lane == 0 && begin_t < end_t) {
+            atomicMin(&s_lo, begin_t);
+            atomicMax(&s_hi, end_t);
+        }
+    }
+    __syncthreads();
+
+    const int shared_begin = s_lo;
+    const int shared_end = s_hi;
+    if (shared_begin >= shared_end) return;
+
+    // Stage physical verification tail [pos0 .. pos0 + M) once if this split reaches it.
+    if (shared_end > pos0) {
+        const size_t kv_head = (size_t)kv_h * HD;
+        const size_t sc_head = (size_t)kv_h * 4;
+        if constexpr (Int8) {
+            const int8_t* k8 = static_cast<const int8_t*>(k_cache);
+            const int8_t* v8 = static_cast<const int8_t*>(v_cache);
+            const int total_g = M * 4;
+            for (int idx = tid; idx < total_g; idx += THREADS) {
+                const int r = idx >> 2;
+                const int g = idx & 3;
+                const int slot = pos0 + r;
+                f16x8 dk[4], dv[4];
+                dequant32_i8_to_f16(k8 + (size_t)slot * kv_dim + kv_head + g * 32,
+                                    k_scale[(size_t)slot * sc_dim + sc_head + g], dk);
+                dequant32_i8_to_f16(v8 + (size_t)slot * kv_dim + kv_head + g * 32,
+                                    v_scale[(size_t)slot * sc_dim + sc_head + g], dv);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    st_f16x8(&tailK[r][g * 32 + q * 8], dk[q]);
+                    st_f16x8(&tailV[r][g * 32 + q * 8], dv[q]);
+                }
+            }
+        } else {
+            const __half* k16 = static_cast<const __half*>(k_cache);
+            const __half* v16 = static_cast<const __half*>(v_cache);
+            const int total_v = M * 16;
+            for (int idx = tid; idx < total_v; idx += THREADS) {
+                const int r = idx >> 4;
+                const int dg = idx & 15;
+                const int slot = pos0 + r;
+                const f16x8 kv = *reinterpret_cast<const f16x8*>(k16 + (size_t)slot * kv_dim + kv_head + dg * 8);
+                const f16x8 vv = *reinterpret_cast<const f16x8*>(v16 + (size_t)slot * kv_dim + kv_head + dg * 8);
+                st_f16x8(&tailK[r][dg * 8], kv);
+                st_f16x8(&tailV[r][dg * 8], vv);
+            }
+        }
+        __syncthreads();
+    }
+
+    f32x8 o[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) o[d] = {};
+
+    const int c0 = lane;
+    const int c1 = lane + 32;
+
+    for (int j0 = shared_begin; j0 < shared_end; j0 += BKV) {
+        const bool pure_prefix = (j0 + BKV <= pos0);
+        const int prefix_end = min(j0 + BKV, pos0);
+        const bool row_live = wave_active && (j0 >= begin_t) && (j0 < end_t);
+
+        // 1. Load K tile cooperatively once across all waves.
+        load_k_tile_swizzled<THREADS, Int8>(u.sK, k_cache, k_scale, n_kv, kv_h, j0, prefix_end);
+        __syncthreads();
+
+        // 2. QK WMMA (per-wave, 16 heads x 64 keys).
+        f32x8 s_acc[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) s_acc[p] = {};
+        if (row_live) {
+            if (pure_prefix) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int r = p * 16 + lr;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const f16x16 kv = pack_f16x16(
+                            u.sK[glimmer_k_vec_idx(r, 2 * k)],
+                            u.sK[glimmer_k_vec_idx(r, 2 * k + 1)]);
+                        s_acc[p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[k], kv, s_acc[p]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int r = p * 16 + lr;
+                    const int j = j0 + r;
+                    const bool in_prefix = (j < pos0);
+                    const bool in_tail = (j >= pos0 && j < end_t);
+                    const int phys = in_tail ? (tree.physical(t, j, pos0) - pos0) : 0;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        f16x16 kv = {};
+                        if (in_prefix) {
+                            kv = pack_f16x16(
+                                u.sK[glimmer_k_vec_idx(r, 2 * k)],
+                                u.sK[glimmer_k_vec_idx(r, 2 * k + 1)]);
+                        } else if (in_tail) {
+                            kv = ld_f16x16(&tailK[phys][k * 16]);
+                        }
+                        s_acc[p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[k], kv, s_acc[p]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // 3. Wave-local online softmax (aliasing sS inside u).
+        if (row_live) {
+            const bool v0 = (j0 + c0 < end_t);
+            const bool v1 = (j0 + c1 < end_t);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) u.sS[wave][lh][p * 16 + lr] = s_acc[p][i];
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int h = 2 * i + sub;
+                    const float x0 = v0 ? u.sS[wave][sub][c0] : -INFINITY;
+                    const float x1 = v1 ? u.sS[wave][sub][c1] : -INFINITY;
+                    float mt = fmaxf(x0, x1);
+#pragma unroll
+                    for (int o2 = 16; o2 > 0; o2 >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o2, 32));
+                    const float m_old = sMax[wave][h];
+                    const float m_new = fmaxf(m_old, mt);
+                    const float sc = (m_old == -INFINITY) ? 0.f : exp2f(m_old - m_new);
+                    const float p0 = v0 ? exp2f(x0 - m_new) : 0.f;
+                    const float p1 = v1 ? exp2f(x1 - m_new) : 0.f;
+                    float lt = p0 + p1;
+#pragma unroll
+                    for (int o2 = 16; o2 > 0; o2 >>= 1) lt += __shfl_xor(lt, o2, 32);
+                    sP[wave][h][c0] = (_Float16)p0;
+                    sP[wave][h][c1] = (_Float16)p1;
+                    if (lane == 0) {
+                        sScale[wave][sub] = sc;
+                        sL[wave][h] = sL[wave][h] * sc + lt;
+                        sMax[wave][h] = m_new;
+                    }
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                const float rsc = sScale[wave][lh];
+#pragma unroll
+                for (int d = 0; d < 8; ++d) o[d][i] *= rsc;
+            }
+        }
+        __syncthreads();
+
+        // 4. Load & register-transpose V tile cooperatively once across all waves.
+        load_vt_tile_swizzled<THREADS, Int8>(u.sVT, v_cache, v_scale, n_kv, kv_h, j0, prefix_end);
+        __syncthreads();
+
+        // 5. PV WMMA (per-wave, 16 heads x 128 dims).
+        if (row_live) {
+            if (pure_prefix) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const f16x16 pv = ld_f16x16(&sP[wave][lr][p * 16]);
+                    const int tg0 = 2 * p;
+                    const int tg1 = tg0 + 1;
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const int dim = d * 16 + lr;
+                        const f16x16 vt = pack_f16x16(
+                            u.sVT[glimmer_vt_vec_idx(dim, tg0)],
+                            u.sVT[glimmer_vt_vec_idx(dim, tg1)]);
+                        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pv, vt, o[d]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const f16x16 pv = ld_f16x16(&sP[wave][lr][p * 16]);
+                    const int tg0 = 2 * p;
+                    const int tg1 = tg0 + 1;
+                    int phys_map[16];
+                    bool tail_mask[16];
+#pragma unroll
+                    for (int c = 0; c < 16; ++c) {
+                        const int j = j0 + p * 16 + c;
+                        tail_mask[c] = (j >= pos0 && j < end_t);
+                        phys_map[c] = tail_mask[c] ? (tree.physical(t, j, pos0) - pos0) : 0;
+                    }
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const int dim = d * 16 + lr;
+                        f16x16 vt = pack_f16x16(
+                            u.sVT[glimmer_vt_vec_idx(dim, tg0)],
+                            u.sVT[glimmer_vt_vec_idx(dim, tg1)]);
+#pragma unroll
+                        for (int c = 0; c < 16; ++c) {
+                            const int j = j0 + p * 16 + c;
+                            if (tail_mask[c]) vt[c] = tailV[phys_map[c]][dim];
+                            else if (j >= end_t) vt[c] = (_Float16)0.f;
+                        }
+                        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pv, vt, o[d]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!wave_active) return;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h = 2 * i + lh;
+        const int gh = kv_h * QH + h;
+        const int idx = (t * n_head + gh) * gridDim.z + blockIdx.z;
+        const float ls = sL[wave][h];
+        const float m_nat = sMax[wave][h] / LOG2E;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            const int dim = d * 16 + lr;
+            if (dim == 0) {
+                part_m[idx] = m_nat;
+                part_l[idx] = ls;
+            }
+            part_o[(size_t)idx * HD + dim] = o[d][i];
+        }
+    }
+}
+
+template <int BQT, bool Int8, bool Split>
+static __global__ void __launch_bounds__(BQT * 32) gqa_prefill_long_wmma(
+    const float* __restrict__ q_rot,
+    const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const __half* __restrict__ k_scale, const __half* __restrict__ v_scale,
+    const float* __restrict__ qkvg, int qkvg_stride,
+    float* __restrict__ out,
+    int n_head, int n_kv, int pos0, float scale, int M,
+    float* __restrict__ part_m = nullptr, float* __restrict__ part_l = nullptr,
+    float* __restrict__ part_o = nullptr) {
+    constexpr int QH = 16;
+    constexpr int HD = 128;
+    constexpr int BKV = 64;
+    constexpr int THREADS = BQT * 32;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const int kv_h = blockIdx.x;
+    const int t0 = blockIdx.y * BQT;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int lr = lane & 15;
+    const int lh = lane >> 4;
+    const int t = t0 + wave;
+    const bool wave_active = (t < M);
+
+    const int q_dim = n_head * HD;
+    const int kv_dim_int = n_kv * HD;
+    const float q_scale = scale * LOG2E;
+
+    __shared__ alignas(16) union {
+        f16x8 sK[BKV * 16];         // 16,384 B
+        f16x8 sVT[HD * 8];          // 16,384 B
+        float sS[BQT][2][BKV];      // <= 4,096 B (at BQT=8)
+    } u;
+    __shared__ alignas(16) _Float16 sP[BQT][QH][BKV];
+    __shared__ float sMax[BQT][QH], sL[BQT][QH], sScale[BQT][2];
+
+    f16x16 q_reg[8];
+    if (wave_active) {
+        const int gh = kv_h * QH + lr;
+        const float4* qp = reinterpret_cast<const float4*>(q_rot + (size_t)t * q_dim + gh * HD);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 v0 = qp[4 * k + 0];
+            const float4 v1 = qp[4 * k + 1];
+            const float4 v2 = qp[4 * k + 2];
+            const float4 v3 = qp[4 * k + 3];
+            q_reg[k] = f16x16{
+                (_Float16)(v0.x * q_scale), (_Float16)(v0.y * q_scale),
+                (_Float16)(v0.z * q_scale), (_Float16)(v0.w * q_scale),
+                (_Float16)(v1.x * q_scale), (_Float16)(v1.y * q_scale),
+                (_Float16)(v1.z * q_scale), (_Float16)(v1.w * q_scale),
+                (_Float16)(v2.x * q_scale), (_Float16)(v2.y * q_scale),
+                (_Float16)(v2.z * q_scale), (_Float16)(v2.w * q_scale),
+                (_Float16)(v3.x * q_scale), (_Float16)(v3.y * q_scale),
+                (_Float16)(v3.z * q_scale), (_Float16)(v3.w * q_scale)};
+        }
+    }
+    if (wave_active && lane < QH) {
+        sMax[wave][lane] = -INFINITY;
+        sL[wave][lane] = 0.f;
+    }
+
+    int start = 0;
+    int max_hi = pos0 + min(t0 + BQT, M);
+    if constexpr (Split) split_kv_tiles<BKV>(start, max_hi);
+    const int hi_t = wave_active ? min(max_hi, pos0 + t + 1) : 0;
+
+    f32x8 o[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) o[d] = {};
+
+    const int c0 = lane;
+    const int c1 = lane + 32;
+
+    for (int j0 = start; j0 < max_hi; j0 += BKV) {
+        const bool row_live = wave_active && (j0 < hi_t);
+        load_k_tile_swizzled<THREADS, Int8>(u.sK, k_cache, k_scale, n_kv, kv_h, j0, max_hi);
+        __syncthreads();
+
+        f32x8 s_acc[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) s_acc[p] = {};
+        if (row_live) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int r = p * 16 + lr;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const f16x16 kv = pack_f16x16(
+                        u.sK[glimmer_k_vec_idx(r, 2 * k)],
+                        u.sK[glimmer_k_vec_idx(r, 2 * k + 1)]);
+                    s_acc[p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[k], kv, s_acc[p]);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (row_live) {
+            const bool v0 = (j0 + c0 < hi_t);
+            const bool v1 = (j0 + c1 < hi_t);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) u.sS[wave][lh][p * 16 + lr] = s_acc[p][i];
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int h = 2 * i + sub;
+                    const float x0 = v0 ? u.sS[wave][sub][c0] : -INFINITY;
+                    const float x1 = v1 ? u.sS[wave][sub][c1] : -INFINITY;
+                    float mt = fmaxf(x0, x1);
+#pragma unroll
+                    for (int o2 = 16; o2 > 0; o2 >>= 1) mt = fmaxf(mt, __shfl_xor(mt, o2, 32));
+                    const float m_old = sMax[wave][h];
+                    const float m_new = fmaxf(m_old, mt);
+                    const float sc = (m_old == -INFINITY) ? 0.f : exp2f(m_old - m_new);
+                    const float p0 = v0 ? exp2f(x0 - m_new) : 0.f;
+                    const float p1 = v1 ? exp2f(x1 - m_new) : 0.f;
+                    float lt = p0 + p1;
+#pragma unroll
+                    for (int o2 = 16; o2 > 0; o2 >>= 1) lt += __shfl_xor(lt, o2, 32);
+                    sP[wave][h][c0] = (_Float16)p0;
+                    sP[wave][h][c1] = (_Float16)p1;
+                    if (lane == 0) {
+                        sScale[wave][sub] = sc;
+                        sL[wave][h] = sL[wave][h] * sc + lt;
+                        sMax[wave][h] = m_new;
+                    }
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                const float rsc = sScale[wave][lh];
+#pragma unroll
+                for (int d = 0; d < 8; ++d) o[d][i] *= rsc;
+            }
+        }
+        __syncthreads();
+
+        load_vt_tile_swizzled<THREADS, Int8>(u.sVT, v_cache, v_scale, n_kv, kv_h, j0, max_hi);
+        __syncthreads();
+
+        if (row_live) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const f16x16 pv = ld_f16x16(&sP[wave][lr][p * 16]);
+                const int tg0 = 2 * p;
+                const int tg1 = tg0 + 1;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    const int dim = d * 16 + lr;
+                    const f16x16 vt = pack_f16x16(
+                        u.sVT[glimmer_vt_vec_idx(dim, tg0)],
+                        u.sVT[glimmer_vt_vec_idx(dim, tg1)]);
+                    o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pv, vt, o[d]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!wave_active) return;
+    const size_t q_base = (size_t)t * q_dim;
+    const size_t g_base = (size_t)t * qkvg_stride + q_dim + 2 * kv_dim_int;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h = 2 * i + lh;
+        const int gh = kv_h * QH + h;
+        const float ls = sL[wave][h];
+        const float inv_l = (ls > 0.f) ? (1.f / ls) : 0.f;
+        const float m_nat = sMax[wave][h] / LOG2E;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            const int dim = d * 16 + lr;
+            if constexpr (Split) {
+                const int idx = (t * n_head + gh) * gridDim.z + blockIdx.z;
+                if (dim == 0) {
+                    part_m[idx] = m_nat;
+                    part_l[idx] = ls;
+                }
+                part_o[(size_t)idx * HD + dim] = o[d][i];
+            } else {
+                const float attn_v = o[d][i] * inv_l;
+                const float g = qkvg[g_base + gh * HD + dim];
+                out[q_base + gh * HD + dim] = attn_v / (1.f + expf(-g));
+            }
+        }
+    }
+}
+
 }  // namespace scoria::glimmer
