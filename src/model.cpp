@@ -75,7 +75,13 @@ __global__ void f2h(const float* __restrict__ x, __half* __restrict__ y, int n) 
 }
 template <class T> T* dalloc(size_t n) {
     T* p;
-    HIPCHECK(hipMalloc(&p, n * sizeof(T)));
+    hipError_t e = hipMalloc(&p, n * sizeof(T));
+    if (e != hipSuccess) {
+        size_t vf = 0, vt = 0;
+        (void)hipMemGetInfo(&vf, &vt);
+        throw std::runtime_error(std::string("hipMalloc(") + std::to_string(n * sizeof(T)) +
+                                 " B; free=" + std::to_string(vf >> 20) + " MiB): " + hipGetErrorString(e));
+    }
     HIPCHECK(hipMemset(p, 0, n * sizeof(T)));
     return p;
 }
@@ -87,19 +93,17 @@ float* dupload(const std::vector<float>& v) {
 }  // namespace
 
 struct Model::KVBitsState {
-    static constexpr int MAX_PF = 1024;
-    static constexpr int MB = 32;
+    static constexpr int MAX_PF = 4096;
+    static constexpr int DEC_ROWS = Model::MMAX;
     static constexpr int S_DEC = 16;
-    static constexpr int S_PF = 4;
-    static constexpr int MAX_SPLITS = 128; // >= max(MMAX*S_DEC, MB*S_PF)
+    static constexpr int MAX_SPLITS = DEC_ROWS * S_DEC;
 
     int T = 0;
     __half *W_enc = nullptr, *W_dec_K = nullptr, *W_dec_V = nullptr;
     float *mu_K = nullptr, *mu_V = nullptr;
     kvbits::CodeCache cc{};
-    // Workspace
+    // Decode/verify workspace (prefill uses PrefillBuf::kv_ws overlaid on rslot_arena_ & scratch)
     float *z_raw = nullptr;
-    __half *chunk_K = nullptr, *chunk_V = nullptr;
     float *q_z = nullptr, *q_bias = nullptr;
     float *pm = nullptr, *pl_tot = nullptr, *pl_comp = nullptr;
     float *pacc_z = nullptr, *pacc_v = nullptr;
@@ -121,7 +125,7 @@ struct Model::KVBitsState {
         auto hf = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
         hf(W_enc); hf(W_dec_K); hf(W_dec_V); hf(mu_K); hf(mu_V);
         hf(cc.codes); hf(cc.alpha); hf(cc.exact_K); hf(cc.exact_V);
-        hf(z_raw); hf(chunk_K); hf(chunk_V);
+        hf(z_raw);
         hf(q_z); hf(q_bias);
         hf(pm); hf(pl_tot); hf(pl_comp); hf(pacc_z); hf(pacc_v);
         hf(l_tot); hf(l_comp); hf(acc_z); hf(acc_v);
@@ -171,20 +175,18 @@ struct Model::KVBitsState {
         zalloc(st->cc.exact_K, (size_t)NL * EXACT_CAP * NKV * HD);
         zalloc(st->cc.exact_V, (size_t)NL * EXACT_CAP * NKV * HD);
 
-        st->z_raw = dalloc<float>((size_t)MAX_PF * C);
-        st->chunk_K = dalloc<__half>((size_t)MAX_PF * NKV * HD);
-        st->chunk_V = dalloc<__half>((size_t)MAX_PF * NKV * HD);
-        st->q_z = dalloc<float>((size_t)MB * NH * R_LAYER);
-        st->q_bias = dalloc<float>((size_t)MB * NH);
+        st->z_raw = dalloc<float>((size_t)DEC_ROWS * C);
+        st->q_z = dalloc<float>((size_t)DEC_ROWS * NH * R_LAYER);
+        st->q_bias = dalloc<float>((size_t)DEC_ROWS * NH);
         st->pm = dalloc<float>((size_t)MAX_SPLITS * NH);
         st->pl_tot = dalloc<float>((size_t)MAX_SPLITS * NH);
         st->pl_comp = dalloc<float>((size_t)MAX_SPLITS * NH);
         st->pacc_z = dalloc<float>((size_t)MAX_SPLITS * NH * R_LAYER);
         st->pacc_v = dalloc<float>((size_t)MAX_SPLITS * NH * HD);
-        st->l_tot = dalloc<float>((size_t)MB * NH);
-        st->l_comp = dalloc<float>((size_t)MB * NH);
-        st->acc_z = dalloc<float>((size_t)MB * NH * R_LAYER);
-        st->acc_v = dalloc<float>((size_t)MB * NH * HD);
+        st->l_tot = dalloc<float>((size_t)DEC_ROWS * NH);
+        st->l_comp = dalloc<float>((size_t)DEC_ROWS * NH);
+        st->acc_z = dalloc<float>((size_t)DEC_ROWS * NH * R_LAYER);
+        st->acc_v = dalloc<float>((size_t)DEC_ROWS * NH * HD);
         return st;
     }
 };
@@ -530,6 +532,8 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         L_.push_back(make_layer("layers." + std::to_string(l) + ".", layer_types_[l] == "linear_attention"));
         if (!L_.back()->gdn) L_.back()->qsa_idx = qsa_ord++;
     }
+    if (kvbits_active_ && qsa_ord != kvbits::NL)
+        throw std::runtime_error("KVBits: unexpected QSA layer count");
 
     std::vector<float> inv(32);
     for (int j = 0; j < 32; ++j) inv[j] = 1.0f / powf(1e7f, (float)(2 * j) / 64.0f);
@@ -615,7 +619,20 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
         }
         if (dvocab_.empty()) for (int i = 0; i < vocab_; ++i) dvocab_.push_back(i);
         const int K = (int)hd.shape[1], Nd = (int)dvocab_.size();
-        if (head_q6_) {
+        bool full_draft = (Nd == vocab_);
+        if (full_draft) {
+            for (int i = 0; i < Nd; ++i) {
+                if (dvocab_[i] != i) { full_draft = false; break; }
+            }
+        }
+        if (full_draft) {
+            if (head_q6_) {
+                dhead_q6_ = lm_head_q6_;
+                dhead_ = Mat{nullptr, nullptr, vocab_, K};
+            } else {
+                dhead_ = lm_head_;
+            }
+        } else if (head_q6_) {
             const int cb = K / 2, hb = K / 4, sb = K / 32;
             std::vector<uint8_t> c((size_t)Nd * cb);
             std::vector<uint8_t> h((size_t)Nd * hb);
@@ -655,8 +672,15 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
             const uint16_t* E = (const uint16_t*)pack_.t("embed_tokens.weight").part("data").host;
             std::vector<uint16_t> e((size_t)Nd * hc::NE);
             for (int i = 0; i < Nd; ++i) std::memcpy(&e[(size_t)i * hc::NE], E + (size_t)dvocab_[i] * hc::NE, hc::NE * 2);
-            dvemb_ = dalloc<uint16_t>(e.size());
-            HIPCHECK(hipMemcpy(dvemb_, e.data(), e.size() * 2, hipMemcpyHostToDevice));
+            if (kvbits_active_) {
+                const size_t bytes = e.size() * sizeof(uint16_t);
+                HIPCHECK(hipHostMalloc(reinterpret_cast<void**>(&dvemb_host_), bytes, hipHostMallocMapped));
+                std::memcpy(dvemb_host_, e.data(), bytes);
+                HIPCHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dvemb_), dvemb_host_, 0));
+            } else {
+                dvemb_ = dalloc<uint16_t>(e.size());
+                HIPCHECK(hipMemcpy(dvemb_, e.data(), e.size() * 2, hipMemcpyHostToDevice));
+            }
             chain_pos_ = dalloc<int>(MMAX);
             chain_out_ = dalloc<int>(MMAX);
             HIPCHECK(hipHostMalloc(&chain_pos_pin_, MMAX * 4));
@@ -697,8 +721,14 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     if (spec_m_ > 0) {
         int n_gdn = 0;
         for (auto* w : L_) n_gdn += w->gdn;
-        for (int i = 0; i < n_gdn * spec_m_; ++i) {
-            rslot_.push_back(dalloc<float>((size_t)gdn::NV * gdn::D * gdn::D));
+        constexpr size_t REC_ELEMS = (size_t)gdn::NV * gdn::D * gdn::D;
+        const size_t count = (size_t)n_gdn * spec_m_;
+        rslot_arena_ = dalloc<uint16_t>(count * REC_ELEMS);
+        rslot_bytes_ = count * REC_ELEMS * sizeof(uint16_t);
+        rslot_.reserve(count);
+        cslot_.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            rslot_.push_back(rslot_arena_ + i * REC_ELEMS);
             cslot_.push_back(dalloc<float>((size_t)gdn::CONV * 3));
         }
         for (int t = 0; t < spec_m_; ++t) pslot_.push_back(dalloc<float>((size_t)hc::HD * ple::ST));
@@ -758,9 +788,16 @@ Model::Model(const std::string& path, const ModelOptions& opt) : pack_(path), op
     score_ = dalloc<float>((size_t)MMAX * (T / qsa::GS + 1));
     selg_ = dalloc<int>(MMAX * qsa::BUDGET_G);
     nsel_ = dalloc<int>(MMAX);
-    pm_ = dalloc<float>(MMAX * 16 * qsa::NH);
-    pl_ = dalloc<float>(MMAX * 16 * qsa::NH);
-    pacc_ = dalloc<float>((size_t)MMAX * 16 * qsa::NH * qsa::HD);
+    if (kvbits_active_) {
+        static_assert(KVBitsState::MAX_SPLITS >= MMAX * 16);
+        pm_ = kb_->pm;
+        pl_ = kb_->pl_tot;
+        pacc_ = kb_->pacc_v;
+    } else {
+        pm_ = dalloc<float>(MMAX * 16 * qsa::NH);
+        pl_ = dalloc<float>(MMAX * 16 * qsa::NH);
+        pacc_ = dalloc<float>((size_t)MMAX * 16 * qsa::NH * qsa::HD);
+    }
     logits_h_.resize(vocab_);
     alloc_batch(b_);
     if (mtp_) alloc_batch(mb_);
@@ -825,6 +862,20 @@ Model::~Model() {
     if (ev_bor_rel_) (void)hipEventDestroy(ev_bor_rel_);
     if (ev_bor_done_) (void)hipEventDestroy(ev_bor_done_);
     if (df_taps_pin_) (void)hipHostFree(df_taps_pin_);
+    if (dvemb_host_) {
+        if (st_) (void)hipStreamSynchronize(st_);
+        (void)hipHostFree(dvemb_host_);
+        dvemb_host_ = nullptr;
+        dvemb_ = nullptr;
+    }
+    for (auto& s : snaps_) {
+        if (!s.host) continue;
+        for (float* p : s.bufs) if (p) (void)hipHostFree(p);
+        for (float* p : s.tails) if (p) (void)hipHostFree(p);
+        if (s.res) (void)hipHostFree(s.res);
+        if (s.exact_k) (void)hipHostFree(s.exact_k);
+        if (s.exact_v) (void)hipHostFree(s.exact_v);
+    }
     for (auto* w : L_) delete w;  // device buffers are released with the process (prototype)
 }
 
@@ -898,6 +949,7 @@ __global__ void fill_rand(__half* p, size_t n, uint32_t seed) {
 
 void Model::seek(int pos) {
     join_commit();
+    if (kvbits_active_) throw std::runtime_error("seek: synthetic ordinary-KV initialization is unsupported with KVBits");
     uint32_t seed = 1;
     for (auto* w : L_) {
         if (w->gdn) continue;
@@ -929,6 +981,7 @@ void Model::seek(int pos) {
 
 void Model::dump_qsa_kv(const std::string& path, int max_tok) const {
     join_commit();
+    if (kvbits_active_) throw std::runtime_error("dump_qsa_kv: unsupported with KVBits");
     std::vector<const LayerW*> qsa_layers;
     for (const auto* w : L_) if (!w->gdn) qsa_layers.push_back(w);
     const uint32_t nl = (uint32_t)qsa_layers.size();
@@ -994,6 +1047,8 @@ void Model::reset() {
     if (mtp_ && kv_stream_) HIPCHECK(hipMemset(mtp_->qc.tag, -1, (size_t)kv_cache_g_ * 4));
     HIPCHECK(hipMemset(ple_state_, 0, (size_t)hc::HD * ple::ST * 4));
     tokens_.clear();
+    vM_ = 0;
+    vpos0_ = -1;
     rope_delta_ = 0;
     HIPCHECK(hipMemset(rope_delta_d_, 0, 4));
     vis_embeds_.clear();
@@ -1094,53 +1149,77 @@ void Model::snapshot(int slot) {
     join_commit();
     if (slot >= (int)snaps_.size()) snaps_.resize(slot + 1);
     Snap& s = snaps_[slot];
+    if (s.bufs.empty()) s.host = kvbits_active_;
+    const hipMemcpyKind kind = s.host ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice;
+    auto salloc_f = [&](size_t n) -> float* {
+        if (!s.host) return dalloc<float>(n);
+        float* p = nullptr;
+        HIPCHECK(hipHostMalloc(&p, n * sizeof(float)));
+        return p;
+    };
+    auto salloc_h = [&](size_t n) -> __half* {
+        if (!s.host) return dalloc<__half>(n);
+        __half* p = nullptr;
+        HIPCHECK(hipHostMalloc(&p, n * sizeof(__half)));
+        return p;
+    };
     const auto bufs = state_bufs();
-    if (s.bufs.empty()) for (auto& [p, n] : bufs) s.bufs.push_back(dalloc<float>(n));
+    if (s.bufs.empty()) for (auto& [p, n] : bufs) s.bufs.push_back(salloc_f(n));
     for (size_t i = 0; i < bufs.size(); ++i)
-        HIPCHECK(hipMemcpyAsync(s.bufs[i], bufs[i].first, bufs[i].second * 4, hipMemcpyDeviceToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(s.bufs[i], bufs[i].first, bufs[i].second * 4, kind, st_));
     // the pieces of a host checkpoint at this position that decode overwrites (see save_host(slot))
     std::vector<const LayerW*> att;
     for (const auto* w : L_) if (!w->gdn) att.push_back(w);
     if (mtp_) att.push_back(mtp_);
-    if (s.tails.empty()) for (size_t i = 0; i < att.size(); ++i) s.tails.push_back(dalloc<float>(qsa::GS * qsa::ID));
+    if (s.tails.empty()) for (size_t i = 0; i < att.size(); ++i) s.tails.push_back(salloc_f(qsa::GS * qsa::ID));
     for (size_t i = 0; i < att.size(); ++i)
-        HIPCHECK(hipMemcpyAsync(s.tails[i], att[i]->qc.tail, (size_t)qsa::GS * qsa::ID * 4, hipMemcpyDeviceToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(s.tails[i], att[i]->qc.tail, (size_t)qsa::GS * qsa::ID * 4, kind, st_));
     s.has_res = b_.ok && b_.res;
     if (s.has_res) {
-        if (!s.res) s.res = dalloc<float>(hc::HD);
-        HIPCHECK(hipMemcpyAsync(s.res, b_.res, hc::HD * 4, hipMemcpyDeviceToDevice, st_));
+        if (!s.res) s.res = salloc_f(hc::HD);
+        HIPCHECK(hipMemcpyAsync(s.res, b_.res, hc::HD * 4, kind, st_));
     }
     if (kvbits_active_) {
         const size_t ex_n = (size_t)kvbits::NL * kvbits::EXACT_CAP * kvbits::NKV * kvbits::HD;
-        if (!s.exact_k) s.exact_k = dalloc<__half>(ex_n);
-        if (!s.exact_v) s.exact_v = dalloc<__half>(ex_n);
-        HIPCHECK(hipMemcpyAsync(s.exact_k, kb_->cc.exact_K, ex_n * 2, hipMemcpyDeviceToDevice, st_));
-        HIPCHECK(hipMemcpyAsync(s.exact_v, kb_->cc.exact_V, ex_n * 2, hipMemcpyDeviceToDevice, st_));
+        if (!s.exact_k) s.exact_k = salloc_h(ex_n);
+        if (!s.exact_v) s.exact_v = salloc_h(ex_n);
+        HIPCHECK(hipMemcpyAsync(s.exact_k, kb_->cc.exact_K, ex_n * 2, kind, st_));
+        HIPCHECK(hipMemcpyAsync(s.exact_v, kb_->cc.exact_V, ex_n * 2, kind, st_));
     }
     HIPCHECK(hipStreamSynchronize(st_));
     s.pos = (int)tokens_.size();
     s.rope_delta = rope_delta_;
+    if (kvbits_active_ || getenv("SCORIA_VERBOSE")) {
+        size_t vf = 0, vt = 0;
+        if (hipMemGetInfo(&vf, &vt) == hipSuccess)
+            fprintf(stderr, "VRAM [after snapshot %d, host=%d]: %.1f MiB free / %.1f MiB total\n",
+                    slot, (int)s.host, vf / 1048576.0, vt / 1048576.0);
+    }
 }
 
 void Model::restore(int slot) {
     join_commit();
     if (slot >= (int)snaps_.size() || snaps_[slot].pos < 0) throw std::runtime_error("restore: empty slot");
     Snap& s = snaps_[slot];
+    const hipMemcpyKind kind = s.host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice;
     const auto bufs = state_bufs();
     for (size_t i = 0; i < bufs.size(); ++i)
-        HIPCHECK(hipMemcpyAsync(bufs[i].first, s.bufs[i], bufs[i].second * 4, hipMemcpyDeviceToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(bufs[i].first, s.bufs[i], bufs[i].second * 4, kind, st_));
     if (kvbits_active_ && s.exact_k && s.exact_v) {
         const size_t ex_n = (size_t)kvbits::NL * kvbits::EXACT_CAP * kvbits::NKV * kvbits::HD;
-        HIPCHECK(hipMemcpyAsync(kb_->cc.exact_K, s.exact_k, ex_n * 2, hipMemcpyDeviceToDevice, st_));
-        HIPCHECK(hipMemcpyAsync(kb_->cc.exact_V, s.exact_v, ex_n * 2, hipMemcpyDeviceToDevice, st_));
+        HIPCHECK(hipMemcpyAsync(kb_->cc.exact_K, s.exact_k, ex_n * 2, kind, st_));
+        HIPCHECK(hipMemcpyAsync(kb_->cc.exact_V, s.exact_v, ex_n * 2, kind, st_));
     }
     HIPCHECK(hipStreamSynchronize(st_));
     tokens_.resize(s.pos);
+    vM_ = 0;
+    vpos0_ = -1;
     logits_valid_ = false;
 }
 
 HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int blk_tok) const {
     join_commit();
+    if (kvbits_active_) throw std::runtime_error("save_host: unsupported with KVBits");
     const Snap* sl = nullptr;
     if (slot >= 0) {
         if (slot >= (int)snaps_.size() || snaps_[slot].pos < 0 || snaps_[slot].pos > (int)tokens_.size())
@@ -1311,6 +1390,7 @@ HostSnapshot Model::save_host(int slot, const std::vector<bool>& need_block, int
 
 void Model::restore_host(const HostSnapshot& snap, int skip_kv_blocks) {
     join_commit();
+    if (kvbits_active_) throw std::runtime_error("restore_host: unsupported with KVBits");
     if (snap.kv8 != kv8_) throw std::runtime_error("restore_host: kv format mismatch");
     if (snap.pos < 0 || snap.pos > opt_.max_ctx) throw std::runtime_error("restore_host: pos out of range");
     if (snap.blk_tok <= 0 || (snap.blk_tok % qsa::GS) != 0) throw std::runtime_error("restore_host: bad blk_tok");
@@ -1960,15 +2040,30 @@ void Model::step_verify(const int* tokens, int M, int pos0, int* out) {
 
 // Commit as one launch (no host sync): every GDN layer's state / conv and the PLE state from token a's slots.
 struct CopyList {
-    const float* src[64];
+    const void* src[64];
     float* dst[64];
     int n4[64];   // float4 count
+    int bf16[64]; // 0 = FP32 copy, 1 = BF16 -> FP32 expansion
 };
 __global__ void __launch_bounds__(256) copy_list(CopyList L) {
     const int j = blockIdx.y;
-    const float4* s = reinterpret_cast<const float4*>(L.src[j]);
     float4* d = reinterpret_cast<float4*>(L.dst[j]);
-    for (int i = blockIdx.x * 256 + threadIdx.x; i < L.n4[j]; i += gridDim.x * 256) d[i] = s[i];
+    const int begin = blockIdx.x * 256 + threadIdx.x;
+    const int step = gridDim.x * 256;
+    if (L.bf16[j]) {
+        const uint2* s = reinterpret_cast<const uint2*>(L.src[j]);
+        for (int i = begin; i < L.n4[j]; i += step) {
+            const uint2 v = s[i];
+            d[i] = make_float4(
+                gdn::rec_from_bf16((uint16_t)v.x),
+                gdn::rec_from_bf16((uint16_t)(v.x >> 16)),
+                gdn::rec_from_bf16((uint16_t)v.y),
+                gdn::rec_from_bf16((uint16_t)(v.y >> 16)));
+        }
+    } else {
+        const float4* s = reinterpret_cast<const float4*>(L.src[j]);
+        for (int i = begin; i < L.n4[j]; i += step) d[i] = s[i];
+    }
 }
 
 void Model::commit(int a) {
@@ -1980,12 +2075,15 @@ void Model::commit(int a) {
     for (int l = 0; l < n_layers_; ++l) {
         LayerW* w = L_[l];
         if (!w->gdn) continue;
+        if (n + 2 > 64) throw std::runtime_error("commit: too many state buffers");
         const int gi = gdn_index_[l];
-        L.src[n] = rslot_[gi * spec_m_ + a]; L.dst[n] = w->rec; L.n4[n++] = gdn::NV * gdn::D * gdn::D / 4;
-        L.src[n] = cslot_[gi * spec_m_ + a]; L.dst[n] = w->conv[np & 1]; L.n4[n++] = gdn::CONV * 3 / 4;
+        L.src[n] = rslot_[gi * spec_m_ + a]; L.dst[n] = w->rec; L.bf16[n] = 1; L.n4[n++] = gdn::NV * gdn::D * gdn::D / 4;
+        L.src[n] = cslot_[gi * spec_m_ + a]; L.dst[n] = w->conv[np & 1]; L.bf16[n] = 0; L.n4[n++] = gdn::CONV * 3 / 4;
     }
-    if (has_ple_) { L.src[n] = pslot_[a]; L.dst[n] = ple_state_; L.n4[n++] = hc::HD * ple::ST / 4; }
-    if (n > 64) throw std::runtime_error("commit: too many state buffers");
+    if (has_ple_) {
+        if (n >= 64) throw std::runtime_error("commit: too many state buffers");
+        L.src[n] = pslot_[a]; L.dst[n] = ple_state_; L.bf16[n] = 0; L.n4[n++] = hc::HD * ple::ST / 4;
+    }
     if (commit_async_) {
         HIPCHECK(hipEventRecord(ev_vdone_, st_));
         HIPCHECK(hipStreamWaitEvent(cst_, ev_vdone_, 0));
@@ -2077,7 +2175,7 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         if (!skip("qkvz")) gemv_m(w->qkvz, MX(0), hc::NE, TMP(0), TS, M);
         gdn_ab_m<<<dim3(2 * gdn::NV / 8, M), 256, 0, st_>>>(w->pa, MX(0), hc::NE, TMP2(0) + 8192, TS);
         mark("gdn in");
-        if (keep && M > 1 && !getenv("SCORIA_GDN_LOOP")) {
+        if (keep) {
             gdn::Slots sl{};
             for (int t = 0; t < M; ++t) { sl.rec[t] = rslot_[gi * spec_m_ + t]; sl.conv[t] = cslot_[gi * spec_m_ + t]; }
             if (!skip("gdncore"))
@@ -2088,10 +2186,10 @@ void Model::layer_b(LayerW* w, Batch& B, int M, int parity0, int n_mix, int& mix
         for (int t = 0; t < M; ++t) {
             const int par = parity0 ^ (t & 1);
             float *qkv = TMP(t), *z = TMP(t) + gdn::CONV, *ab = TMP2(t) + 8192, *core = TMP2(t), *o = TMP2(t) + 4096;
-            const float* rin = keep && t ? rslot_[gi * spec_m_ + t - 1] : w->rec;
-            float* rout = keep ? rslot_[gi * spec_m_ + t] : w->rec;
-            const float* cin = keep && t ? cslot_[gi * spec_m_ + t - 1] : w->conv[par];
-            float* cout = keep ? cslot_[gi * spec_m_ + t] : w->conv[par ^ 1];
+            const float* rin = w->rec;
+            float* rout = w->rec;
+            const float* cin = w->conv[par];
+            float* cout = w->conv[par ^ 1];
             if (!skip("gdncore")) gdn::gdn_core<<<gdn::NV * 4, 256, 0, st_>>>(qkv, ab, ab + 32, w->conv_w, cin, cout, rin, rout, w->A_log,
                                                          w->dt_bias, core, z, w->norm_w, o, gdn_ssq_, gdn_cnt_);
         }
@@ -2511,6 +2609,11 @@ struct Model::PrefillBuf {
     float *ab, *rlogits, *scratch;
     float *iq;
     int *selg, *nsel;
+    float* kv_zraw = nullptr;
+    int kv_zcap = 0;
+    bool uses_rslot = false;
+    size_t kv_score_floats = 0;
+    kvbits::PFWorkspace kv_ws{};
     // host staging (max U-wide)
     uint16_t *emb_pin;
     float *ple_pin;
@@ -2637,10 +2740,14 @@ void Model::alloc_prefill() {
         return u_core_bytes(U) + u_aux_bytes(U) + (ov ? 0 : u_moe_bytes(U, ks));
     };
     // kept free: the server's prompt snapshot of the recurrent state (allocated on the first request, if not yet)
-    // plus slack, at least 64 MiB
+    // plus slack, at least 64 MiB. When KVBits is active, Snap stores its buffers in pinned host RAM (0 VRAM).
     size_t snap = 0;
-    if (snaps_.empty()) for (auto& [ptr, n] : state_bufs()) snap += n * 4;
+    if (!kvbits_active_ && snaps_.empty())
+        for (auto& [ptr, n] : state_bufs()) snap += n * 4;
     const size_t reserve = std::max<size_t>(64ull << 20, snap + (8ull << 20));
+    constexpr size_t KVB_Z4096 = (size_t)KVBitsState::MAX_PF * kvbits::C * sizeof(float);
+    const bool kv_slot_overlay = kvbits_active_ && rslot_arena_ != nullptr &&
+                                 rslot_bytes_ >= KVB_Z4096 + s_arena_bytes(256);
     // long-context KV staging buffer: budgeted before growing U past S
     size_t stage_b = 0, kv_b = 0, sc_b = 0;
     const bool want_stage = kv_stream_ && !kvbits_active_ && !(getenv("SCORIA_PF_STAGE") && atoi(getenv("SCORIA_PF_STAGE")) == 0);
@@ -2650,10 +2757,18 @@ void Model::alloc_prefill() {
         sc_b = kv8_ ? align256(rows * qsa::KVNG * 2) : 0;
         stage_b = 2 * (kv_b + sc_b);
     }
-    const size_t fixed = PrefillBuf::SCRATCH_FLOATS * 4 + reserve;
-    auto need = [&](int S, int U) { return fixed + s_tok * S + u_bytes(U, S); };
+    auto need = [&](int S, int U) {
+        const size_t arena_b = s_arena_bytes(S);
+        const size_t other_s = (s_tok - (size_t)(PrefillBuf::TS + 8192) * sizeof(float)) * S;
+        const size_t arena_cost = kv_slot_overlay ? 0 : arena_b;
+        const size_t z_cost = (kvbits_active_ && !kv_slot_overlay)
+            ? align256((size_t)U * kvbits::C * sizeof(float))
+            : 0;
+        return reserve + other_s + arena_cost + z_cost + u_bytes(U, S);
+    };
     int S = (vfree > (400ull << 20)) ? 1024 : 512;
     if (const char* e = getenv("SCORIA_PF_SUB"); e && atoi(e) >= 16) S = std::min(atoi(e), PMAX);
+    if (kv_slot_overlay) S = std::min(S, 256);
     while (S > 64 && need(S, S) > vfree) S /= 2;
     if (need(S, S) > vfree)   // fail before allocating anything (no half-built PrefillBuf)
         throw std::runtime_error("not enough VRAM for the prefill buffers: " + std::to_string(vfree >> 20) +
@@ -2662,11 +2777,14 @@ void Model::alloc_prefill() {
     int umax = 8192;
     if (const char* e = getenv("SCORIA_PF_UB"); e && atoi(e) > 0) umax = atoi(e);
     if (kvbits_active_) umax = std::min(umax, KVBitsState::MAX_PF);
+    int own_umax = umax;
+    if (kv_slot_overlay && bor_) own_umax = S;
     int U = S;
-    for (int u = S * 2; u <= umax; u *= 2) {
+    for (int u = S * 2; u <= own_umax; u *= 2) {
         if (need(S, u) + stage_b > vfree) break;
         U = u;
     }
+    if (kvbits_active_ && !kv_slot_overlay) umax = std::min(umax, U);
     const size_t s_ar_b = s_arena_bytes(S);
     bool own_moe_ov = false;
     const int own_ks = pick_ks(U, s_ar_b, own_moe_ov);
@@ -2694,17 +2812,32 @@ void Model::alloc_prefill() {
         if (big_stage && Ub == 0) big_stage = false;
     }
     const int cap_max = std::max(U, Ub);
-    if (getenv("SCORIA_VERBOSE") || S < 512)
-        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)%s%s\n", U,
+    if (getenv("SCORIA_VERBOSE") || S < 512 || kvbits_active_)
+        fprintf(stderr, "prefill buffers: %d tokens/call in %d-token sub-chunks (%.0f MiB; %.0f MiB VRAM free)%s%s%s\n", U,
                 S, (need(S, U) - reserve) / 1048576.0, vfree / 1048576.0, own_stage ? ", KV staging" : "",
-                own_moe_ov ? ", MoE overlaid" : "");
-    if (Ub && (getenv("SCORIA_VERBOSE") || S < 512))
+                own_moe_ov ? ", MoE overlaid" : "", kv_slot_overlay ? ", rslot overlay" : "");
+    if (Ub && (getenv("SCORIA_VERBOSE") || S < 512 || kvbits_active_))
         fprintf(stderr, "prefill: long prompts borrow the MTP experts' %.0f MiB: %d tokens/call (ks=%d)%s%s%s\n",
                 bor_bytes_ / 1048576.0, Ub, big_ks, big_stage ? " + KV staging" : "",
                 big_moe_ov ? ", MoE overlaid" : "", big_aux_in_own ? ", aux in own" : "");
     auto* p = new PrefillBuf{};
     p->sub = S;
-    uint8_t* s_arena = dalloc<uint8_t>(s_ar_b);
+    uint8_t* s_arena = nullptr;
+    if (kv_slot_overlay) {
+        uint8_t* base = reinterpret_cast<uint8_t*>(rslot_arena_);
+        if (KVB_Z4096 + s_ar_b > rslot_bytes_)
+            throw std::runtime_error("prefill: rollback overlay overflow");
+        p->uses_rslot = true;
+        p->kv_zraw = reinterpret_cast<float*>(base);
+        p->kv_zcap = KVBitsState::MAX_PF;
+        s_arena = base + KVB_Z4096;
+    } else {
+        s_arena = dalloc<uint8_t>(s_ar_b);
+        if (kvbits_active_) {
+            p->kv_zraw = dalloc<float>((size_t)U * kvbits::C);
+            p->kv_zcap = U;
+        }
+    }
     {
         size_t o = 0;
         p->tmp = reinterpret_cast<float*>(s_arena + o); o += align256((size_t)S * PrefillBuf::TS * 4);
@@ -2810,7 +2943,31 @@ void Model::alloc_prefill() {
     if (want_stage && !own_stage && !big_stage)
         fprintf(stderr, "prefill KV staging off: needs %.0f MiB, %.0f MiB VRAM free (long-context prefill reads "
                         "host RAM directly)\n", stage_b / 1048576.0, vfree / 1048576.0);
+    if (kvbits_active_) {
+        constexpr size_t SCR = PrefillBuf::SCRATCH_FLOATS * sizeof(float);
+        const size_t chunk_b = align256((size_t)p->kv_zcap * kvbits::NKV * kvbits::HD * sizeof(__half));
+        const size_t scalar_b = align256((size_t)S * kvbits::NH * sizeof(float));
+        if (2 * chunk_b + 3 * scalar_b >= SCR)
+            throw std::runtime_error("prefill: insufficient KVBits scratch");
+        uint8_t* scratch = reinterpret_cast<uint8_t*>(p->scratch);
+        size_t off = SCR;
+        off -= chunk_b;  p->kv_ws.chunk_V = reinterpret_cast<__half*>(scratch + off);
+        off -= chunk_b;  p->kv_ws.chunk_K = reinterpret_cast<__half*>(scratch + off);
+        off -= scalar_b; p->kv_ws.l_comp  = reinterpret_cast<float*>(scratch + off);
+        off -= scalar_b; p->kv_ws.l_tot   = reinterpret_cast<float*>(scratch + off);
+        off -= scalar_b; p->kv_ws.q_bias  = reinterpret_cast<float*>(scratch + off);
+        p->kv_score_floats = off / sizeof(float);
+        p->kv_ws.z_raw = p->kv_zraw;
+        p->kv_ws.z = reinterpret_cast<__half*>(p->tmp);
+        p->kv_ws.acc_v = p->tmp2 + (size_t)S * kvbits::NH * kvbits::HD;
+    }
     pf_ = p;
+    if (kvbits_active_ || getenv("SCORIA_VERBOSE")) {
+        size_t vf2 = 0, vt2 = 0;
+        HIPCHECK(hipMemGetInfo(&vf2, &vt2));
+        fprintf(stderr, "prefill ready: %.1f MiB VRAM free / %.1f MiB total (kv_zcap=%d, score_floats=%zu, rslot_ov=%d)\n",
+                vf2 / 1048576.0, vt2 / 1048576.0, p->kv_zcap, p->kv_score_floats, (int)p->uses_rslot);
+    }
 }
 
 void Model::gemm_pf(const Mat& m, const float* x, int xs, float* y, int ys, int M) {
@@ -2883,6 +3040,10 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     if (pos0 != (int)tokens_.size()) throw std::runtime_error("prefill_chunk: positions must be fed in order");
     if (pos0 + n > opt_.max_ctx) throw std::runtime_error("prefill_chunk: context full");
     PrefillBuf* p = pf_;
+    if (p->uses_rslot && vM_ != 0)
+        throw std::runtime_error("prefill: uncommitted verify window owns rollback arena");
+    if (kvbits_active_ && (n > KVBitsState::MAX_PF || n > p->kv_zcap))
+        throw std::runtime_error("KVBits prefill: macro batch too large");
     if (p->big_on) bor_dirty_ = bor_full_ = true;   // the MTP experts' VRAM is overwritten; bor_restore() before the next draft
     // staging only: rows [0, pos0 + n) at most (the prefix copy and the new rows)
     bor_mark_stage(0, pos0 + n);
@@ -2979,8 +3140,10 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
     const int tot_end = pos0 + n;
     const bool stage_call = kv_stream_ && !kvbits_active_ && p->stK && tot_end > kv_cache_g_ * qsa::GS &&
                             (int64_t)n * std::min(tot_end, qsa::BUDGET_G * qsa::GS) > (int64_t)tot_end;
-    if (kvbits_active_)
-        HIPCHECK(hipMemsetAsync(kb_->z_raw, 0, (size_t)n * kvbits::C * 4, st_));
+    if (kvbits_active_) {
+        if (n > p->kv_zcap) throw std::runtime_error("KVBits prefill exceeds z_raw capacity");
+        HIPCHECK(hipMemsetAsync(p->kv_ws.z_raw, 0, (size_t)n * kvbits::C * sizeof(float), st_));
+    }
     auto next_qsa = [&](int l) { while (l < end_layer && L_[l]->gdn) ++l; return l; };
     auto stage_prefetch = [&](int lq) {   // rows [0, pos0) of QSA layer lq -> staging buffer, on p->cs
         if (!stage_call || pos0 == 0 || lq >= end_layer) return;
@@ -3127,22 +3290,26 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                 if (use_kvb) {
                     const int ql = w->qsa_idx;
                     const kvbits::CodecLayer kl = kb_->layer(ql);
+                    const kvbits::PFWorkspace& ws = p->kv_ws;
                     kvbits::kvbits_prep_all<false><<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(
                         q, k, v, ix, w->qp, w->qc, kb_->cc, ql, pos_s, qf, qgate, p->iq, TS,
-                        kb_->chunk_K, kb_->chunk_V, pos0,
+                        ws.chunk_K, ws.chunk_V, pos0,
                         use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
                     qsa::prep_ik<<<((sp0 + m - 1) >> 2) - (sp0 >> 2) + 1, 256, 0, st_>>>(
                         ix, w->qp, w->qc, pos_s, m, TS, use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
                     qsa::prep_ik_tail<<<1, qsa::ID, 0, st_>>>(ix, w->qc, pos_s, m, TS);
-                    mark("pf qsa prep");
-                    kvbits::kvbits_encode_layer_accum<<<dim3(kvbits::R_LAYER / 8, m), 256, 0, st_>>>(
-                        kb_->cc, ql, kb_->W_enc + (size_t)ql * kvbits::R_LAYER * kvbits::KV_DIM_LAYER,
-                        kb_->mu_K + (size_t)ql * kvbits::NKV * kvbits::HD,
-                        kb_->mu_V + (size_t)ql * kvbits::NKV * kvbits::HD,
-                        pos_s, kb_->z_raw, s0, kb_->chunk_K, kb_->chunk_V, pos0);
+                    mark("pf kvb prep");
+                    kvbits::PFEncode enc{
+                        kb_->W_enc + (size_t)ql * kvbits::R_LAYER * kvbits::KV_DIM_LAYER,
+                        kl.mu_K, kl.mu_V, ws.chunk_K, ws.chunk_V, ws.z_raw, ql, s0, m
+                    };
+                    kvbits::kvbits_encode_layer_accum_pf<<<dim3(kvbits::R_LAYER / 64, (m + 63) / 64), 256, 0, st_>>>(enc);
+                    mark("pf kvb encode");
                     const int max_ng = (sp0 + m) / qsa::GS;
                     const int ss = max_ng + 1;
-                    const int sb = std::max(1, std::min(m, (int)(PrefillBuf::SCRATCH_FLOATS / std::max(1, ss))));
+                    if ((size_t)ss > p->kv_score_floats)
+                        throw std::runtime_error("KVBits score workspace overflow");
+                    const int sb = std::max(1, std::min(m, (int)(p->kv_score_floats / std::max(1, ss))));
                     for (int off = 0; off < m; off += sb) {
                         const int m_sub = std::min(sb, m - off);
                         if (max_ng > qsa::BUDGET_G) {
@@ -3153,28 +3320,25 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
                         qsa::launch_select_topk2(max_ng, m_sub, p->scratch, pos_s + off,
                                                  p->selg + (size_t)off * qsa::BUDGET_G, p->nsel + off, ss, st_);
                     }
-                    mark("pf qsa select");
-                    for (int qb = 0; qb < m; qb += KVBitsState::MB) {
-                        const int mb = std::min(KVBitsState::MB, m - qb);
-                        const float* q_mb = qf + (size_t)qb * qsa::NH * qsa::HD;
-                        const float* g_mb = qgate + (size_t)qb * qsa::NH * qsa::HD;
-                        kvbits::kvbits_project_q<<<dim3(qsa::NH, kvbits::R_LAYER / 256, mb), 256, 0, st_>>>(
-                            q_mb, kl, kb_->q_z, kb_->q_bias);
-                        kvbits::kvbits_qsa_attn_partial<<<dim3(qsa::NH / 4, KVBitsState::S_PF, mb), 192, 0, st_>>>(
-                            q_mb, kb_->q_z, kb_->q_bias, kl, kb_->cc,
-                            p->selg + (size_t)qb * qsa::BUDGET_G, p->nsel + qb, pos_s + qb,
-                            kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v,
-                            kb_->chunk_K, kb_->chunk_V, pos0);
-                        kvbits::kvbits_combine_splits<<<dim3(qsa::NH, kvbits::R_LAYER / 256, mb), 256, 0, st_>>>(
-                            kb_->pm, kb_->pl_tot, kb_->pl_comp, kb_->pacc_z, kb_->pacc_v, KVBitsState::S_PF,
-                            kb_->l_tot, kb_->l_comp, kb_->acc_z, kb_->acc_v);
-                        kvbits::kvbits_decode_v<<<dim3(qsa::NH, qsa::HD / 8, mb), 256, 0, st_>>>(
-                            kb_->acc_z, kb_->acc_v, kb_->l_tot, kb_->l_comp, g_mb, kl,
-                            att + (size_t)qb * qsa::NH * qsa::HD);
-                    }
-                    mark("pf qsa attn");
+                    mark("pf kvb select");
+                    // QKVI in tmp is now dead; ws.z aliases tmp.
+                    kvbits::PFProject proj{qf, kl, ws.z, ws.q_bias, m};
+                    kvbits::kvbits_project_q_pf<<<dim3(kvbits::R_LAYER / 64, (m * kvbits::QH + 63) / 64, kvbits::NKV), 256, 0, st_>>>(proj);
+                    mark("pf kvb project");
+                    kvbits::PFAttn ap{
+                        qf, ws.z, ws.q_bias, kl, kb_->cc, p->selg, p->nsel, pos_s,
+                        ws.chunk_K, ws.chunk_V, pos0, ws.l_tot, ws.l_comp, ws.acc_v
+                    };
+                    kvbits::kvbits_qsa_attn_pf<<<dim3(kvbits::NKV, m), 256, 0, st_>>>(ap);
+                    mark("pf kvb attn");
+                    kvbits::PFDecode dec{ws.z, ws.acc_v, ws.l_tot, ws.l_comp, qgate, kl, att, m, qsa::NH * qsa::HD};
+                    kvbits::kvbits_decode_v_pf<<<dim3(kvbits::HD / 64, (m * kvbits::QH + 63) / 64, kvbits::NKV), 256, 0, st_>>>(dec);
+                    mark("pf kvb decode");
+                    // Commit exact ring only after the final sub-chunk of this QSA layer finishes attention.
+                    if (s0 + m == n)
+                        kvbits::kvbits_commit_exact<<<n, 256, 0, st_>>>(kb_->cc, ql, ws.chunk_K, ws.chunk_V, pos0, n);
                     gemm_pf(w->o, att, qsa::NH * qsa::HD, blk_s, hc::NE, m);
-                    mark("pf qsa out");
+                    mark("pf kvb out");
                 } else {
                 qsa::prep_all<<<dim3(qsa::NH + 2 * qsa::NKV + qsa::IH, m), 256, 0, st_>>>(q, k, v, ix, w->qp, pqc, pos_s, qf, qgate, p->iq, TS,
                                                                                           use_pos3 ? p->pos3 + (size_t)s0 * 3 : nullptr, rope_delta_d_);
@@ -3285,8 +3449,6 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
             mark("pf shexp");
         }
         pending = true;
-        if (kvbits_active_ && !w->gdn && w->qsa_idx >= 0)
-            kvbits::kvbits_commit_exact<<<n, 256, 0, st_>>>(kb_->cc, w->qsa_idx, kb_->chunk_K, kb_->chunk_V, pos0, n);
         if (!w->gdn && !kvbits_active_) stage_prefetch(next_qsa(l + 1));
 
         // Routed experts: one grouped WMMA GEMM over all n tokens (128-token tiles from ~64 tokens per expert)
@@ -3323,7 +3485,7 @@ int Model::prefill_chunk(const int* tokens, int n, int pos0, bool want_logits, i
 
     // Apply final pending residual combine for all n tokens (so pf_.res holds final h for MTP)
     if (kvbits_active_)
-        kvbits::kvbits_quant_pack_pos<<<n, 256, 0, st_>>>(kb_->z_raw, kb_->cc.codes, kb_->cc.alpha, p->pos);
+        kvbits::kvbits_quant_pack_pos<<<n, 256, 0, st_>>>(p->kv_ws.z_raw, kb_->cc.codes, kb_->cc.alpha, p->pos);
     if (pending) {
         pf::hc_combine_pf<<<dim3(hc::HD / 256, n), 256, 0, st_>>>(p->res, p->blk, p->inject);
         pending = false;
@@ -3474,6 +3636,8 @@ void Model::mtp_prefill_chunk(int row0, const int* tokens, int n, int pos0) {
     if (n < 1 || row0 < 0 || row0 + n > pf_->cap || pos0 + n > opt_.max_ctx)
         throw std::runtime_error("mtp_prefill_chunk: bad window");
     PrefillBuf* p = pf_;
+    if (p->uses_rslot && vM_ != 0)
+        throw std::runtime_error("mtp_prefill_chunk: uncommitted verify window owns rollback arena");
     if (p->io_pending) {
         HIPCHECK(hipEventSynchronize(p->ev_io));
         p->io_pending = false;

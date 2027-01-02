@@ -75,6 +75,54 @@ __global__ void __launch_bounds__(256) bucket_experts_pf(
 
 using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
 
+template <int... F>
+constexpr bool pf_needs_iq5_table = ((F == moe2::FI5S) || ...);
+
+__device__ __forceinline__ uint32_t iq5_perm16(
+    uint32_t x, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    const uint32_t sel  = x & 0x07070707u;
+    const uint32_t a    = __builtin_amdgcn_perm(t1, t0, sel);
+    const uint32_t b    = __builtin_amdgcn_perm(t3, t2, sel);
+    const uint32_t pick = 0x03020100u | ((x >> 1) & 0x04040404u);
+    return __builtin_amdgcn_perm(b, a, pick);
+}
+
+__device__ __forceinline__ uint32_t iq5_perm32(uint32_t x) {
+    const uint32_t lo = iq5_perm16(x, 0xA4998E82u, 0xC7BFB6ADu, 0xE2DCD5CEu, 0xFAF4EEE8u);
+    const uint32_t hi = iq5_perm16(x, 0x110B05FFu, 0x2B241D17u, 0x4D443B33u, 0x796D6157u);
+    const uint32_t pick = 0x03020100u | ((x >> 2) & 0x04040404u);
+    return __builtin_amdgcn_perm(hi, lo, pick);
+}
+
+__device__ __forceinline__ uint32_t iq5_indices4(uint32_t u, uint32_t h) {
+    const uint32_t nib =
+          ( u        & 0x0000000fu)
+        | ((u <<  4) & 0x00000f00u)
+        | ((u <<  8) & 0x000f0000u)
+        | ((u << 12) & 0x0f000000u);
+    const uint32_t high =
+          ((h & 1u) <<  4)
+        | ((h & 2u) << 11)
+        | ((h & 4u) << 18)
+        | ((h & 8u) << 25);
+    return nib | high;
+}
+
+__device__ __forceinline__ void iq5_conv4f(
+    uint32_t q, float scale, float offset, uint32_t& out0, uint32_t& out1) {
+    const uint32_t b = q ^ 0x80808080u;
+    const f16x2 lo = {
+        (_Float16)fmaf((float)(b & 255u), scale, offset),
+        (_Float16)fmaf((float)((b >> 8) & 255u), scale, offset)
+    };
+    const f16x2 hi = {
+        (_Float16)fmaf((float)((b >> 16) & 255u), scale, offset),
+        (_Float16)fmaf((float)(b >> 24), scale, offset)
+    };
+    __builtin_memcpy(&out0, &lo, 4);
+    __builtin_memcpy(&out1, &hi, 4);
+}
+
 // Prefetched raw weight registers for 32 weights of row `row` at chunk `g`.
 template <int FMT, int K>
 struct PrefW {
@@ -112,6 +160,33 @@ __device__ __forceinline__ PrefW<FMT, K> prefetch_w32(const moe2::EW& w, size_t 
         p.d = __half2float(w.d[row * (K / 256) + (g >> 3)]);
     }
     return p;
+}
+
+template <int GROUPS_PER_STEP>
+struct IQ5KPlaneCache {
+    static_assert(GROUPS_PER_STEP == 2 || GROUPS_PER_STEP == 4);
+    uint4 hd;
+};
+
+template <int K, int G>
+__device__ __forceinline__ PrefW<moe2::FI5K, K> prefetch_iq5k_cached(
+    const moe2::EW& w, size_t row, int g, IQ5KPlaneCache<G>& C) {
+    static_assert(G == 2 || G == 4);
+    PrefW<moe2::FI5K, K> p{};
+    p.cv = *reinterpret_cast<const uint4*>(w.c + row * (K / 2) + g * 16);
+    if ((g & 7) / G == 0)
+        C.hd = *reinterpret_cast<const uint4*>(w.hd + (row * (K / 256) + (g >> 3)) * 16);
+    p.hd = C.hd;
+    p.hb0 = reinterpret_cast<const uint32_t*>(w.hb + row * (K / 8))[g];
+    return p;
+}
+
+template <int FMT, int K, int G>
+__device__ __forceinline__ PrefW<FMT, K> prefetch_pf_cached(
+    const moe2::EW& w, size_t row, int g, IQ5KPlaneCache<G>& cache) {
+    if constexpr (FMT == moe2::FI5K) return prefetch_iq5k_cached<K, G>(w, row, g, cache);
+    (void)cache;
+    return prefetch_w32<FMT, K>(w, row, g);
 }
 
 // Fast packed-fp16 dequantization of prefetched 32 weights -> 4 x 128-bit LDS stores to 16B-aligned `dst[32]`.
@@ -191,7 +266,39 @@ __device__ __forceinline__ void dequant32_pref_to_f16(const PrefW<FMT, K>& pw, i
             }
             st_f16x8(dst + j * 8, f16x8{p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1]});
         }
-    } else if constexpr (FMT == moe2::FI5S || FMT == moe2::FI5K) {
+    } else if constexpr (FMT == moe2::FI5K) {
+        const uint4 hd = pw.hd;
+        const int jg = g & 7;
+        const uint32_t sl = ((jg < 4 ? hd.z : hd.w) >> (8 * (jg & 3))) & 255u;
+        const uint32_t sh = (hd.y >> (4 * jg)) & 15u;
+        __half dh;
+        const uint16_t xd = (uint16_t)(hd.x & 0xffffu);
+        __builtin_memcpy(&dh, &xd, 2);
+        const float d = __half2float(dh);
+        const int s0 = (int)((sl & 15u) | ((sh & 3u) << 4)) - 32;
+        const int s1 = (int)((sl >> 4) | ((sh >> 2) << 4)) - 32;
+        const float sc0 = d * (float)s0;
+        const float sc1 = d * (float)s1;
+        const uint32_t ex = hd.x >> (16 + 2 * jg);
+        const float off0 = ((ex & 1u) ? -126.f : -128.f) * sc0;
+        const float off1 = ((ex & 2u) ? -126.f : -128.f) * sc1;
+        const uint32_t hb = pw.hb0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t u  = words[j];
+            const uint32_t h8 = (hb >> (8 * j)) & 255u;
+            const uint32_t q0 = iq5_perm32(iq5_indices4(u, h8));
+            const uint32_t q1 = iq5_perm32(iq5_indices4(u >> 16, h8 >> 4));
+            const float sc  = j < 2 ? sc0 : sc1;
+            const float off = j < 2 ? off0 : off1;
+            uint4 result;
+            iq5_conv4f(q0, sc, off, result.x, result.y);
+            iq5_conv4f(q1, sc, off, result.z, result.w);
+            f16x8 v;
+            __builtin_memcpy(&v, &result, sizeof(v));
+            st_f16x8(dst + 8 * j, v);
+        }
+    } else if constexpr (FMT == moe2::FI5S) {
         // consecutive elements (byte k of word j: low, high nibble) -> one iq5_tab pair
         _Float16 af[2];
         int eo[2];
@@ -267,7 +374,7 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
     __half* __restrict__ eh) {
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
-    if constexpr (moe2::uses_iq5<FG, FU>) { moe2::iq5_fill(); __syncthreads(); }
+    if constexpr (pf_needs_iq5_table<FG, FU>) { moe2::iq5_fill(); __syncthreads(); }
     const MoETile tile = tiles[tidx];
     const int n0 = blockIdx.x * 32;
     const int tid = threadIdx.x;
@@ -333,10 +440,11 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
         }
     };
 
+    IQ5KPlaneCache<4> cache{};
     PrefW<FG, moe::H> pwg;
     PrefW<FU, moe::H> pwu;
-    if (!is_up) pwg = prefetch_w32<FG, moe::H>(wg, g_base + b_row, b_q);
-    else        pwu = prefetch_w32<FU, moe::H>(wu, u_base + b_row, b_q);
+    if (!is_up) pwg = prefetch_pf_cached<FG, moe::H, 4>(wg, g_base + b_row, b_q, cache);
+    else        pwu = prefetch_pf_cached<FU, moe::H, 4>(wu, u_base + b_row, b_q, cache);
 
     const int lr = lane & 15;
     for (int k0 = 0; k0 < moe::H; k0 += 128) {
@@ -351,8 +459,8 @@ __global__ void __launch_bounds__(256) moe_gateup_pf(
         // Prefetch next K-tile weights while WMMA runs on current LDS tile
         if (k0 + 128 < moe::H) {
             const int ng = ((k0 + 128) >> 5) + b_q;
-            if (!is_up) pwg = prefetch_w32<FG, moe::H>(wg, g_base + b_row, ng);
-            else        pwu = prefetch_w32<FU, moe::H>(wu, u_base + b_row, ng);
+            if (!is_up) pwg = prefetch_pf_cached<FG, moe::H, 4>(wg, g_base + b_row, ng, cache);
+            else        pwu = prefetch_pf_cached<FU, moe::H, 4>(wu, u_base + b_row, ng, cache);
         }
 
         if (act) {
@@ -397,7 +505,7 @@ __global__ void __launch_bounds__(256) moe_down_pf(
     __half* __restrict__ moe_y, int c0 = 0, int ys = moe::H) {
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
-    if constexpr (moe2::uses_iq5<FD>) { moe2::iq5_fill(); __syncthreads(); }
+    if constexpr (pf_needs_iq5_table<FD>) { moe2::iq5_fill(); __syncthreads(); }
     const MoETile tile = tiles[tidx];
     const int n0 = c0 + blockIdx.x * 128;
     const int tid = threadIdx.x;
@@ -418,7 +526,8 @@ __global__ void __launch_bounds__(256) moe_down_pf(
     const int b_row = tid >> 1;          // 0..127
     const int b_half = tid & 1;          // 0 or 1
 
-    PrefW<FD, moe::F> pwd = prefetch_w32<FD, moe::F>(wd, d_base + b_row, b_half);
+    IQ5KPlaneCache<2> cache{};
+    PrefW<FD, moe::F> pwd = prefetch_pf_cached<FD, moe::F, 2>(wd, d_base + b_row, b_half, cache);
 
     const int lr = lane & 15;
     for (int k0 = 0; k0 < moe::F; k0 += 64) {
@@ -437,7 +546,7 @@ __global__ void __launch_bounds__(256) moe_down_pf(
         __syncthreads();
 
         if (k0 + 64 < moe::F) {
-            pwd = prefetch_w32<FD, moe::F>(wd, d_base + b_row, ((k0 + 64) >> 5) + b_half);
+            pwd = prefetch_pf_cached<FD, moe::F, 2>(wd, d_base + b_row, ((k0 + 64) >> 5) + b_half, cache);
         }
 
 #pragma unroll
@@ -491,7 +600,7 @@ __global__ void __launch_bounds__(256) moe_gateup_pf128(
     __half* __restrict__ eh) {
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
-    if constexpr (moe2::uses_iq5<FG, FU>) { moe2::iq5_fill(); __syncthreads(); }
+    if constexpr (pf_needs_iq5_table<FG, FU>) { moe2::iq5_fill(); __syncthreads(); }
     const MoETile tile = tiles[tidx];
     const int n0 = blockIdx.x * 64;
     const int tid = threadIdx.x;
@@ -518,10 +627,11 @@ __global__ void __launch_bounds__(256) moe_gateup_pf128(
     const size_t g_base = (size_t)tile.exp * wg.stride + n0;
     const size_t u_base = (size_t)tile.exp * wu.stride + n0;
 
+    IQ5KPlaneCache<2> cache{};
     PrefW<FG, moe::H> pwg;
     PrefW<FU, moe::H> pwu;
-    if (!is_up) pwg = prefetch_w32<FG, moe::H>(wg, g_base + b_row, b_h);
-    else        pwu = prefetch_w32<FU, moe::H>(wu, u_base + b_row, b_h);
+    if (!is_up) pwg = prefetch_pf_cached<FG, moe::H, 2>(wg, g_base + b_row, b_h, cache);
+    else        pwu = prefetch_pf_cached<FU, moe::H, 2>(wu, u_base + b_row, b_h, cache);
 
     const int lr = lane & 15;
     for (int k0 = 0; k0 < moe::H; k0 += 64) {
@@ -543,8 +653,8 @@ __global__ void __launch_bounds__(256) moe_gateup_pf128(
 
         if (k0 + 64 < moe::H) {
             const int ng = ((k0 + 64) >> 5) + b_h;
-            if (!is_up) pwg = prefetch_w32<FG, moe::H>(wg, g_base + b_row, ng);
-            else        pwu = prefetch_w32<FU, moe::H>(wu, u_base + b_row, ng);
+            if (!is_up) pwg = prefetch_pf_cached<FG, moe::H, 2>(wg, g_base + b_row, ng, cache);
+            else        pwu = prefetch_pf_cached<FU, moe::H, 2>(wu, u_base + b_row, ng, cache);
         }
 
         if (act0) {
@@ -600,7 +710,7 @@ __global__ void __launch_bounds__(256) moe_down_pf128(
     __half* __restrict__ moe_y, int c0 = 0, int ys = moe::H) {
     const int tidx = blockIdx.y;
     if (tidx >= *n_tiles) return;
-    if constexpr (moe2::uses_iq5<FD>) { moe2::iq5_fill(); __syncthreads(); }
+    if constexpr (pf_needs_iq5_table<FD>) { moe2::iq5_fill(); __syncthreads(); }
     const MoETile tile = tiles[tidx];
     const int n0 = c0 + blockIdx.x * 128;
     const int tid = threadIdx.x;
@@ -623,7 +733,8 @@ __global__ void __launch_bounds__(256) moe_down_pf128(
     const int b_row = tid >> 1;
     const int b_half = tid & 1;
 
-    PrefW<FD, moe::F> pwd = prefetch_w32<FD, moe::F>(wd, d_base + b_row, b_half);
+    IQ5KPlaneCache<2> cache{};
+    PrefW<FD, moe::F> pwd = prefetch_pf_cached<FD, moe::F, 2>(wd, d_base + b_row, b_half, cache);
 
     const int lr = lane & 15;
     for (int k0 = 0; k0 < moe::F; k0 += 64) {
@@ -640,7 +751,7 @@ __global__ void __launch_bounds__(256) moe_down_pf128(
         dequant32_pref_to_f16<FD, moe::F>(pwd, g, &Bs[b_row][b_half * 32]);
         __syncthreads();
 
-        if (k0 + 64 < moe::F) pwd = prefetch_w32<FD, moe::F>(wd, d_base + b_row, ((k0 + 64) >> 5) + b_half);
+        if (k0 + 64 < moe::F) pwd = prefetch_pf_cached<FD, moe::F, 2>(wd, d_base + b_row, ((k0 + 64) >> 5) + b_half, cache);
 
         if (act0) {
 #pragma unroll 1

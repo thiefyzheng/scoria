@@ -345,7 +345,10 @@ private:
     bool cuda_pipe_active_ = false;
     // speculative verify: per-token GDN state / conv slots per GDN layer (gi * spec_m_ + t) and PLE state slots
     int spec_m_ = 0, vpos0_ = -1, vM_ = 0;
-    std::vector<float*> rslot_, cslot_, pslot_;
+    std::vector<uint16_t*> rslot_;
+    std::vector<float*> cslot_, pslot_;
+    uint16_t* rslot_arena_ = nullptr;
+    size_t rslot_bytes_ = 0;
     std::vector<int> gdn_index_;   // layer -> GDN ordinal (or -1)
     // lm_head (i8g64 or q6g32)
     bool head_q6_ = false;
@@ -366,11 +369,13 @@ private:
     int *mtk_pi_ = nullptr, *mtk_oi_ = nullptr, *mtk_hi_ = nullptr;
     std::vector<int> mtk_id_;
     uint16_t* dvemb_ = nullptr;          // bf16 input embeddings of the draft vocabulary (device)
+    uint16_t* dvemb_host_ = nullptr;     // pinned mapped host backing when KVBits is active
     int *chain_pos_ = nullptr, *chain_pos_pin_ = nullptr, *chain_out_ = nullptr, *chain_out_pin_ = nullptr;
     float *tk_pv_ = nullptr, *tk_ov_ = nullptr, *tk_hv_ = nullptr;
     int *tk_pi_ = nullptr, *tk_oi_ = nullptr, *tk_hi_ = nullptr;
     struct Snap {
         int pos = -1, rope_delta = 0;
+        bool host = false;
         std::vector<float*> bufs, tails;   // recurrent state; QSA/MTP tail per attention layer
         float* res = nullptr;              // b_.res[0] (hc::HD floats), when b_ is allocated
         bool has_res = false;

@@ -31,8 +31,13 @@ public:
 
     // block_out must hold block_size() tokens, starting with anchor_tok.
     // Request tree_width nodes for greedy verification, or zero for a chain.
+    // max_width caps drafted nodes (including anchor_tok); 0 means block_size().
+    // p_cum > 0 stops a greedy linear chain once cumulative argmax selector probability drops below p_cum
+    // (always keeping at least 1 draft token when the width budget is >= 2).
+    // Returns the active draft width in [1, block_size()] to pass to step_batch and accept.
     // Pass tree() to step_batch before accepting the target predictions.
-    void draft(int anchor_tok, int ctx_len, int* block_out, int tree_width = 0);
+    int draft(int anchor_tok, int ctx_len, int* block_out, int tree_width = 0,
+              int max_width = 0, float p_cum = 0.f);
     glimmer::VerifyTree tree() const;
     // Keep only the greedy target path, compact KV and capture rows, return its length.
     int accept(int pos, int width, int* block, const int* predictions, int& bonus);

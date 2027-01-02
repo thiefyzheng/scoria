@@ -1,4 +1,5 @@
 #include "gguf_loader.h"
+#include "kernels/kq_repack.h"
 
 #include <hip/hip_runtime.h>
 #include <fcntl.h>
@@ -10,8 +11,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -539,24 +543,147 @@ void kq_repack_row(const uint8_t* src, int32_t type, int K,
     }
 }
 
-// Parallel-for helper over [0, total)
+// Persistent worker thread pool reused across all tensors during load/upload.
+class WorkerPool {
+public:
+    WorkerPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned raw_nt = std::max<unsigned>(1, std::min<unsigned>(hw ? hw : 1, 16));
+        // Skip the 2 LP-E cores on Arrow Lake-P (6P+8E+2LP-E = 16) to avoid barrier stragglers.
+        n_threads_ = (raw_nt == 16) ? 14 : raw_nt;
+        if (n_threads_ > 1) {
+            workers_.reserve(n_threads_ - 1);
+            for (size_t t = 1; t < n_threads_; ++t) {
+                workers_.emplace_back([this, t] { worker_loop(t); });
+            }
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (auto& w : workers_) w.join();
+    }
+
+    size_t max_threads() const { return n_threads_; }
+
+    void run(size_t total, void* ctx, void (*trampoline)(void*, size_t, size_t)) {
+        const size_t nt = std::min(n_threads_, total);
+        if (nt <= 1) {
+            trampoline(ctx, 0, total);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ctx_ = ctx;
+            fn_ = trampoline;
+            total_ = total;
+            active_nt_ = nt;
+            chunk_ = (total + nt - 1) / nt;
+            ex_ = nullptr;
+            remaining_.store(nt, std::memory_order_relaxed);
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        exec_slice(0);
+
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
+        }
+
+        if (ex_) std::rethrow_exception(ex_);
+    }
+
+private:
+    void exec_slice(size_t tid) {
+        if (tid >= active_nt_) return;
+        const size_t a = tid * chunk_;
+        const size_t b = std::min(total_, a + chunk_);
+        if (a < b) {
+            try {
+                fn_(ctx_, a, b);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ex_) ex_ = std::current_exception();
+            }
+        }
+    }
+
+    void worker_loop(size_t tid) {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&] { return gen_ != seen || stop_; });
+                if (stop_) return;
+                seen = gen_;
+            }
+            exec_slice(tid);
+            if (tid < active_nt_) {
+                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    size_t n_threads_ = 1;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    bool stop_ = false;
+    uint64_t gen_ = 0;
+    void* ctx_ = nullptr;
+    void (*fn_)(void*, size_t, size_t) = nullptr;
+    size_t total_ = 0;
+    size_t active_nt_ = 0;
+    size_t chunk_ = 0;
+    std::exception_ptr ex_;
+    std::atomic<size_t> remaining_{0};
+    std::vector<std::thread> workers_;
+};
+
 template <class Fn>
-void par_for(size_t total, Fn fn) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    const size_t nt = std::min<size_t>(std::max<unsigned>(1, std::min<unsigned>(hw, 16)), total);
-    if (nt <= 1) {
+void par_for(size_t total, Fn&& fn) {
+    static WorkerPool pool;
+    thread_local bool in_par_for = false;
+    if (total == 0) return;
+    if (total == 1 || pool.max_threads() <= 1 || in_par_for) {
         fn(0, total);
         return;
     }
-    std::vector<std::thread> th;
-    th.reserve(nt);
-    const size_t chunk = (total + nt - 1) / nt;
-    for (size_t t = 0; t < nt; ++t) {
-        const size_t a = t * chunk;
-        const size_t b = std::min(total, a + chunk);
-        if (a < b) th.emplace_back([&, a, b] { fn(a, b); });
+    struct Guard {
+        bool& flag;
+        Guard(bool& f) : flag(f) { flag = true; }
+        ~Guard() { flag = false; }
+    } g{in_par_for};
+    using FnRef = std::remove_reference_t<Fn>;
+    pool.run(total, const_cast<void*>(static_cast<const void*>(&fn)),
+             [](void* p, size_t a, size_t b) { (*static_cast<FnRef*>(p))(a, b); });
+}
+
+void parallel_memcpy(void* dst, const void* src, size_t bytes) {
+    constexpr size_t kParThresh = 4ull << 20;
+    constexpr size_t kBlock = 256ull << 10;
+    if (bytes < kParThresh) {
+        std::memcpy(dst, src, bytes);
+        return;
     }
-    for (auto& x : th) x.join();
+    const size_t nblk = (bytes + kBlock - 1) / kBlock;
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    par_for(nblk, [&](size_t a, size_t b) {
+        const size_t off = a * kBlock;
+        const size_t len = std::min(bytes - off, (b - a) * kBlock);
+        std::memcpy(d + off, s + off, len);
+    });
 }
 
 // GDN V-head permutation: GGUF head i -> Scoria head perm[i] = 2*(i%16) + (i/16)
@@ -1745,59 +1872,187 @@ double gguf_upload(GgufState& st,
         dst += (p->bytes + kAlign - 1) / kAlign * kAlign;
     }
 
-    // 2. Stream-repack each GPU tensor and DMA directly into its assigned dev pointers
-    constexpr size_t kStage = 64ull << 20;
-    void* stage[2];
-    HIPCHECK(hipHostMalloc(&stage[0], kStage));
-    HIPCHECK(hipHostMalloc(&stage[1], kStage));
-    hipStream_t s;
-    hipEvent_t done[2];
-    HIPCHECK(hipStreamCreate(&s));
-    HIPCHECK(hipEventCreate(&done[0]));
-    HIPCHECK(hipEventCreate(&done[1]));
-    bool busy[2] = {false, false};
-    int cur = 0;
+    // 2. Pipelined upload:
+    //    - 4 x 32 MiB pinned host staging ring + 2 x 32 MiB raw GPU scratch buffers.
+    //    - Stream EXPERT_KQ (Q4_K/Q5_K/Q6_K, !keep_host) raw bytes -> H2D -> GPU repack kernel.
+    //    - Overlap host staging copies / CPU build_job_parts with async H2D DMA and GPU repack.
+    struct UploadPipe {
+        enum : size_t {
+            kHostSlots = 4,
+            kDevSlots = 2,
+            kStage = 32ull << 20,
+        };
+        void* h_stage[kHostSlots]{};
+        void* d_raw[kDevSlots]{};
+        hipStream_t s_dma = nullptr;
+        hipStream_t s_rep = nullptr;
+        hipEvent_t ev_h2d[kHostSlots]{};
+        hipEvent_t ev_rep[kDevSlots]{};
+        bool h_busy[kHostSlots]{};
+        bool d_busy[kDevSlots]{};
+        int h_cur = 0;
+        int d_cur = 0;
 
-    auto dma_upload = [&](void* dev_ptr, const uint8_t* src, uint64_t bytes) {
-        for (uint64_t o = 0; o < bytes; o += kStage) {
-            const size_t n = std::min<uint64_t>(kStage, bytes - o);
-            if (busy[cur]) HIPCHECK(hipEventSynchronize(done[cur]));
-            std::memcpy(stage[cur], src + o, n);
-            HIPCHECK(hipMemcpyAsync(static_cast<uint8_t*>(dev_ptr) + o, stage[cur], n, hipMemcpyHostToDevice, s));
-            HIPCHECK(hipEventRecord(done[cur], s));
-            busy[cur] = true;
-            cur ^= 1;
+        UploadPipe() {
+            for (int i = 0; i < kHostSlots; ++i) HIPCHECK(hipHostMalloc(&h_stage[i], kStage));
+            for (int i = 0; i < kDevSlots; ++i) HIPCHECK(hipMalloc(&d_raw[i], kStage));
+            HIPCHECK(hipStreamCreateWithFlags(&s_dma, hipStreamNonBlocking));
+            HIPCHECK(hipStreamCreateWithFlags(&s_rep, hipStreamNonBlocking));
+            for (int i = 0; i < kHostSlots; ++i) HIPCHECK(hipEventCreateWithFlags(&ev_h2d[i], hipEventDisableTiming));
+            for (int i = 0; i < kDevSlots; ++i) HIPCHECK(hipEventCreateWithFlags(&ev_rep[i], hipEventDisableTiming));
+        }
+
+        ~UploadPipe() {
+            if (s_dma) (void)hipStreamSynchronize(s_dma);
+            if (s_rep) (void)hipStreamSynchronize(s_rep);
+            for (int i = 0; i < kHostSlots; ++i) if (ev_h2d[i]) (void)hipEventDestroy(ev_h2d[i]);
+            for (int i = 0; i < kDevSlots; ++i) if (ev_rep[i]) (void)hipEventDestroy(ev_rep[i]);
+            if (s_rep) (void)hipStreamDestroy(s_rep);
+            if (s_dma) (void)hipStreamDestroy(s_dma);
+            for (int i = 0; i < kDevSlots; ++i) if (d_raw[i]) (void)hipFree(d_raw[i]);
+            for (int i = 0; i < kHostSlots; ++i) if (h_stage[i]) (void)hipHostFree(h_stage[i]);
+        }
+
+        void dma_upload(void* dev_ptr, const uint8_t* src, uint64_t bytes) {
+            for (uint64_t o = 0; o < bytes; o += kStage) {
+                const size_t n = std::min<uint64_t>(kStage, bytes - o);
+                if (h_busy[h_cur]) HIPCHECK(hipEventSynchronize(ev_h2d[h_cur]));
+                parallel_memcpy(h_stage[h_cur], src + o, n);
+                HIPCHECK(hipMemcpyAsync(static_cast<uint8_t*>(dev_ptr) + o, h_stage[h_cur], n,
+                                        hipMemcpyHostToDevice, s_dma));
+                HIPCHECK(hipEventRecord(ev_h2d[h_cur], s_dma));
+                h_busy[h_cur] = true;
+                h_cur = (h_cur + 1) & (kHostSlots - 1);
+            }
+        }
+
+        void gpu_repack_upload(const GgufRawTensor& rt, int K, size_t rows, Tensor& t) {
+            const size_t nb_row = (size_t)(K / 256);
+            const size_t blk_bytes = (rt.type == GGML_Q4_K) ? 144u : (rt.type == GGML_Q5_K ? 176u : 210u);
+            const size_t rb = nb_row * blk_bytes;
+            if (rb == 0 || rb > kStage)
+                throw std::runtime_error("GGUF row too large for staging buffer: " + rt.name);
+            const size_t max_rows = std::max<size_t>(1, kStage / rb);
+
+            uint8_t* d_codes = static_cast<uint8_t*>(t.parts.at("codes").dev);
+            uint8_t* d_hdr   = static_cast<uint8_t*>(t.parts.at("hdr").dev);
+            uint8_t* d_hbits = (rt.type == GGML_Q5_K || rt.type == GGML_Q6_K)
+                                   ? static_cast<uint8_t*>(t.parts.at("hbits").dev) : nullptr;
+            uint16_t* d_d    = (rt.type == GGML_Q6_K)
+                                   ? static_cast<uint16_t*>(t.parts.at("d").dev) : nullptr;
+
+            const size_t codes_rb = (size_t)(K / 2);
+            const size_t hdr_rb   = nb_row * 16u;
+            const size_t hbits_rb = (rt.type == GGML_Q5_K) ? (size_t)(K / 8) : (size_t)(K / 4);
+
+            for (size_t r0 = 0; r0 < rows; r0 += max_rows) {
+                const size_t nr = std::min(max_rows, rows - r0);
+                const size_t nbytes = nr * rb;
+                const size_t nblocks = nr * nb_row;
+
+                if (h_busy[h_cur]) HIPCHECK(hipEventSynchronize(ev_h2d[h_cur]));
+                parallel_memcpy(h_stage[h_cur], rt.data + r0 * rb, nbytes);
+
+                if (d_busy[d_cur]) HIPCHECK(hipStreamWaitEvent(s_dma, ev_rep[d_cur], 0));
+                HIPCHECK(hipMemcpyAsync(d_raw[d_cur], h_stage[h_cur], nbytes,
+                                        hipMemcpyHostToDevice, s_dma));
+                HIPCHECK(hipEventRecord(ev_h2d[h_cur], s_dma));
+                h_busy[h_cur] = true;
+
+                HIPCHECK(hipStreamWaitEvent(s_rep, ev_h2d[h_cur], 0));
+                if (rt.type == GGML_Q4_K) {
+                    kq_repack::launch_q4k(d_raw[d_cur],
+                                          d_codes + r0 * codes_rb,
+                                          d_hdr + r0 * hdr_rb,
+                                          nblocks, s_rep);
+                } else if (rt.type == GGML_Q5_K) {
+                    kq_repack::launch_q5k(d_raw[d_cur],
+                                          d_codes + r0 * codes_rb,
+                                          d_hdr + r0 * hdr_rb,
+                                          d_hbits + r0 * hbits_rb,
+                                          nblocks, s_rep);
+                } else {
+                    kq_repack::launch_q6k(d_raw[d_cur],
+                                          d_codes + r0 * codes_rb,
+                                          d_hdr + r0 * hdr_rb,
+                                          d_hbits + r0 * hbits_rb,
+                                          d_d + r0 * nb_row,
+                                          nblocks, s_rep);
+                }
+                HIPCHECK(hipEventRecord(ev_rep[d_cur], s_rep));
+                d_busy[d_cur] = true;
+
+                h_cur = (h_cur + 1) & (kHostSlots - 1);
+                d_cur = (d_cur + 1) & (kDevSlots - 1);
+            }
+        }
+
+        void sync_all() {
+            HIPCHECK(hipStreamSynchronize(s_dma));
+            HIPCHECK(hipStreamSynchronize(s_rep));
+            HIPCHECK(hipGetLastError());
         }
     };
+
+    UploadPipe pipe;
+
+    uint64_t gpu_bytes = 0, cpu_bytes = 0, owned_bytes = 0;
+    size_t n_gpu = 0, n_cpu = 0, n_owned = 0;
+    double gpu_s = 0.0, cpu_s = 0.0, owned_s = 0.0;
 
     std::map<std::string, std::vector<uint8_t>> tmp_parts;
     for (auto& [name, t] : tensors) {
         if (t.res != "gpu" || (want && !want(t))) continue;
         const auto& job = st.jobs.at(name);
         if (job.kind == GgufState::Job::OWNED_HOST_COPY) {
-            for (auto& [pn, p] : t.parts) dma_upload(p.dev, p.host, p.bytes);
+            const auto ts = std::chrono::steady_clock::now();
+            for (auto& [pn, p] : t.parts) {
+                pipe.dma_upload(p.dev, p.host, p.bytes);
+                owned_bytes += p.bytes;
+            }
+            owned_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+            ++n_owned;
             continue;
         }
+        if (job.kind == GgufState::Job::EXPERT_KQ && !job.keep_host && (job.K % 256 == 0)) {
+            const auto& rt = st.raw.at(job.src1);
+            if (rt.type == GGML_Q4_K || rt.type == GGML_Q5_K || rt.type == GGML_Q6_K) {
+                const auto ts = std::chrono::steady_clock::now();
+                const size_t rows = (size_t)job.E * job.N;
+                uint64_t tb = 0;
+                for (auto& [_, p] : t.parts) tb += p.bytes;
+                pipe.gpu_repack_upload(rt, job.K, rows, t);
+                gpu_bytes += tb;
+                gpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+                ++n_gpu;
+                continue;
+            }
+        }
+        const auto ts = std::chrono::steady_clock::now();
         build_job_parts(st, job, tmp_parts);
         for (auto& [pn, p] : t.parts) {
             auto& vec = tmp_parts.at(pn);
             if (vec.size() != p.bytes)
                 throw std::runtime_error("GGUF repack size mismatch for " + name + "." + pn);
-            dma_upload(p.dev, vec.data(), p.bytes);
+            pipe.dma_upload(p.dev, vec.data(), p.bytes);
             if (job.keep_host) p.host = keep_buf(st, std::move(vec));
+            cpu_bytes += p.bytes;
         }
+        cpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+        ++n_cpu;
     }
 
-    HIPCHECK(hipStreamSynchronize(s));
-    (void)hipEventDestroy(done[0]);
-    (void)hipEventDestroy(done[1]);
-    (void)hipStreamDestroy(s);
-    (void)hipHostFree(stage[0]);
-    (void)hipHostFree(stage[1]);
+    pipe.sync_all();
 
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "GGUF streaming repack + upload: %.2f GiB in %.2f s (%.2f GiB/s)\n",
-            total / 1073741824.0, dt, (total / 1073741824.0) / std::max(dt, 1e-6));
+    fprintf(stderr,
+            "GGUF streaming repack + upload: %.2f GiB in %.2f s (%.2f GiB/s) "
+            "[raw_dma+gpu_repack: %.2f GiB / %zu t / %.2f s, cpu_repack: %.2f GiB / %zu t / %.2f s, "
+            "owned_dma: %.2f GiB / %zu t / %.2f s]\n",
+            total / 1073741824.0, dt, (total / 1073741824.0) / std::max(dt, 1e-6),
+            gpu_bytes / 1073741824.0, n_gpu, gpu_s,
+            cpu_bytes / 1073741824.0, n_cpu, cpu_s,
+            owned_bytes / 1073741824.0, n_owned, owned_s);
     return dt;
 }
 

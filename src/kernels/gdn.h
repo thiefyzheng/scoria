@@ -11,10 +11,34 @@
 // gdn_norm_gate: grid 32 heads, block 128: y = rmsnorm(o_head) * w * sigmoid(z)
 #pragma once
 #include <hip/hip_runtime.h>
+#include <cstdint>
 
 namespace scoria::gdn {
 
 constexpr int NK = 16, NV = 32, D = 128, KD = NK * D, VD = NV * D, CONV = 2 * KD + VD;
+
+__device__ __forceinline__ uint16_t rec_to_bf16(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7fffu + lsb) >> 16);
+}
+
+__device__ __forceinline__ float rec_from_bf16(uint16_t x) {
+    return __uint_as_float((uint32_t)x << 16);
+}
+
+__device__ __forceinline__ void rec_store16_bf16(uint16_t* dst, const float* s) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        uint4 v;
+        v.x = (uint32_t)rec_to_bf16(s[8 * i + 0]) | (uint32_t)rec_to_bf16(s[8 * i + 1]) << 16;
+        v.y = (uint32_t)rec_to_bf16(s[8 * i + 2]) | (uint32_t)rec_to_bf16(s[8 * i + 3]) << 16;
+        v.z = (uint32_t)rec_to_bf16(s[8 * i + 4]) | (uint32_t)rec_to_bf16(s[8 * i + 5]) << 16;
+        v.w = (uint32_t)rec_to_bf16(s[8 * i + 6]) | (uint32_t)rec_to_bf16(s[8 * i + 7]) << 16;
+        reinterpret_cast<uint4*>(dst)[i] = v;
+    }
+}
 
 __device__ __forceinline__ float silu(float x) { return x / (1.f + __expf(-x)); }
 
@@ -147,7 +171,7 @@ __global__ void __launch_bounds__(128) gdn_norm_gate(const float* __restrict__ o
 // recurrent-state slice and its channels' conv windows in registers across the tokens and writes token t's state and
 // conv window to slot t (rollback slots: rec_slot[t], conv_slot[t]). Per token t: qkv/z/o/y at + t*xs, a/b at
 // ab + t*xs (b = a + 32), tail scratch ssq + t*NV*4, cnt + t*NV (zero on entry, left zero).
-struct Slots { float* rec[8]; float* conv[8]; };
+struct Slots { uint16_t* rec[8]; float* conv[8]; };
 __global__ void __launch_bounds__(256) gdn_core_m(int M, const float* __restrict__ qkv, int xs, const float* __restrict__ ab,
                                                   const float* __restrict__ conv_w, const float* __restrict__ conv_in,
                                                   const float* __restrict__ rec_in, Slots sl,
@@ -222,11 +246,7 @@ __global__ void __launch_bounds__(256) gdn_core_m(int M, const float* __restrict
             out += s[i] * qs[part * 16 + i] * qn;
         }
         out += __shfl_xor(out, 1, 32); out += __shfl_xor(out, 2, 32); out += __shfl_xor(out, 4, 32);
-        {
-            float4* sp = reinterpret_cast<float4*>(sl.rec[tk] + so);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) sp[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
-        }
+        rec_store16_bf16(sl.rec[tk] + so, s);
         float* o_t = o + (size_t)tk * xs;
         if (part == 0) o_t[vh * D + dv] = out;
         __syncthreads();

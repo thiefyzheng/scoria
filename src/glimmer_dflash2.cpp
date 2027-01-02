@@ -135,6 +135,8 @@ struct GlimmerDFlash2::Impl {
     std::vector<int>   h_topk_ids;
     std::vector<float> h_topk_vals;
     std::vector<float> h_gate;
+    std::vector<float> h_cond;
+    bool force_linear = false;
 
     Impl(const std::string& path, GlimmerModel& tgt) : pack(path), target(tgt), st(tgt.stream()) {
         auto cfg = nlohmann::json::parse(pack.config_json());
@@ -258,6 +260,10 @@ struct GlimmerDFlash2::Impl {
         h_topk_ids.resize(B * 64);
         h_topk_vals.resize(B * 64);
         h_gate.resize(B * sel_rank);
+        h_cond.resize(sel_rank);
+        if (const char* e = std::getenv("SCORIA_GLIMMER_LINEAR")) {
+            force_linear = (e[0] != '\0' && std::strcmp(e, "0") != 0);
+        }
     }
 
     glimmer::StepGraph graph{"draft"};
@@ -388,8 +394,12 @@ struct GlimmerDFlash2::Impl {
         glimmer::launch_gemm(target.lm_head_mat(), norm_d, H, logits_d, vocab, B, st, packed_d);
     }
 
-    void draft(int anchor_tok, int ctx_len, int* block_out, int tree_width) {
+    int draft(int anchor_tok, int ctx_len, int* block_out, int tree_width,
+              int max_width, float p_cum) {
         tree = {};
+        const int limit = (max_width > 0) ? std::min(max_width, B) : B;
+        block_out[0] = anchor_tok;
+        if (limit <= 1) return 1;
         // 1. Build input embeddings [anchor_tok, MASK, MASK, ..., MASK] from target's host token_embd (no embd_norm!)
         const uint8_t* emb_h = target.emb_host();
         const int emb_t = target.emb_ggml_type();
@@ -425,30 +435,61 @@ struct GlimmerDFlash2::Impl {
         HIPCHECK(hipStreamSynchronize(st));
 
         // 4. Score candidates on CPU using the host-resident selector tables.
-        block_out[0] = anchor_tok;
-        std::vector<float> cond(sel_rank);
-        auto score = [&](int p, int prev_tok, float* scores) {
-            const uint16_t* prev_row = sel_prev_host + (size_t)prev_tok * sel_rank;
-            const float* gp = h_gate.data() + (size_t)p * sel_rank;
-            for (int r = 0; r < sel_rank; ++r) cond[r] = bf16_to_f32(prev_row[r]) * gp[r];
+        auto score = [&](int p, int prev_tok, float* __restrict__ scores) {
+            const uint16_t* __restrict__ prev_row = sel_prev_host + (size_t)prev_tok * sel_rank;
+            const float* __restrict__ gp = h_gate.data() + (size_t)p * sel_rank;
+            float* __restrict__ cond = h_cond.data();
+            for (int r = 0; r < sel_rank; ++r) {
+                cond[r] = bf16_to_f32(prev_row[r]) * gp[r];
+            }
+            const int base = p * stride;
             for (int k = 0; k < sel_topk; ++k) {
-                const int cid = h_topk_ids[p * stride + k];
-                const uint16_t* next_row = sel_next_host + (size_t)cid * sel_rank;
-                float dot = 0.f;
-                for (int r = 0; r < sel_rank; ++r) dot += bf16_to_f32(next_row[r]) * cond[r];
-                scores[k] = h_topk_vals[p * stride + k] + dot;
+                const int cid = h_topk_ids[base + k];
+                const uint16_t* __restrict__ next_row = sel_next_host + (size_t)cid * sel_rank;
+                float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+                int r = 0;
+                for (; r + 7 < sel_rank; r += 8) {
+                    s0 += bf16_to_f32(next_row[r + 0]) * cond[r + 0] + bf16_to_f32(next_row[r + 4]) * cond[r + 4];
+                    s1 += bf16_to_f32(next_row[r + 1]) * cond[r + 1] + bf16_to_f32(next_row[r + 5]) * cond[r + 5];
+                    s2 += bf16_to_f32(next_row[r + 2]) * cond[r + 2] + bf16_to_f32(next_row[r + 6]) * cond[r + 6];
+                    s3 += bf16_to_f32(next_row[r + 3]) * cond[r + 3] + bf16_to_f32(next_row[r + 7]) * cond[r + 7];
+                }
+                float dot = (s0 + s1) + (s2 + s3);
+                for (; r < sel_rank; ++r) {
+                    dot += bf16_to_f32(next_row[r]) * cond[r];
+                }
+                scores[k] = h_topk_vals[base + k] + dot;
             }
         };
         float scores[64];
-        if (tree_width < 2 || ctx_len < 511 || tree_width > 16 || tree_width > B ||
-            std::getenv("SCORIA_GLIMMER_LINEAR")) {
-            for (int p = 1; p < B; ++p) {
+        if (tree_width < 2 || ctx_len < 511 || tree_width > 16 || tree_width > B || force_linear) {
+            float cum = 1.f;
+            int width = 1;
+            for (int p = 1; p < limit; ++p) {
                 score(p, block_out[p - 1], scores);
-                const int best = std::max_element(scores, scores + sel_topk) - scores;
-                block_out[p] = h_topk_ids[p * stride + best];
+                int best = 0;
+                float peak = scores[0];
+                for (int k = 1; k < sel_topk; ++k) {
+                    if (scores[k] > peak) {
+                        peak = scores[k];
+                        best = k;
+                    }
+                }
+                if (p_cum > 0.f) {
+                    float sum = 0.f;
+                    for (int k = 0; k < sel_topk; ++k) sum += std::exp(scores[k] - peak);
+                    cum /= sum;
+                    // Stop before appending once cum < p_cum, while keeping at least 1 draft token (width >= 2).
+                    if (p > 1 && cum < p_cum) break;
+                }
+                block_out[width++] = h_topk_ids[p * stride + best];
+                if (p_cum > 0.f && cum < p_cum) break;
             }
-            return;
+            return width;
         }
+
+        const int tw = std::min(tree_width, limit);
+        if (tw < 2) return 1;
 
         // Fill the verification budget in descending prefix probability.
         // Every parent precedes its children, so accepted rows are ordered.
@@ -457,7 +498,7 @@ struct GlimmerDFlash2::Impl {
         int count = 0;
         tree.path[0] = 1;
         float prefix = 0;
-        for (int i = 1; i < tree_width; ++i) {
+        for (int i = 1; i < tw; ++i) {
             const int p = __builtin_popcount(tree.path[i - 1]);
             score(p, block_out[i - 1], scores);
             const float peak = *std::max_element(scores, scores + sel_topk);
@@ -474,6 +515,7 @@ struct GlimmerDFlash2::Impl {
             tree.path[i] = tree.path[parent[i]] | (1u << i);
             *best = frontier[--count];
         }
+        return tw;
     }
 };
 
@@ -492,8 +534,9 @@ int GlimmerDFlash2::capture_buf_cap() const { return Impl::CAP_MAX; }
 
 void GlimmerDFlash2::inject(int n_tok, int pos0) { impl_->inject(n_tok, pos0); }
 
-void GlimmerDFlash2::draft(int anchor_tok, int ctx_len, int* block_out, int tree_width) {
-    impl_->draft(anchor_tok, ctx_len, block_out, tree_width);
+int GlimmerDFlash2::draft(int anchor_tok, int ctx_len, int* block_out, int tree_width,
+                          int max_width, float p_cum) {
+    return impl_->draft(anchor_tok, ctx_len, block_out, tree_width, max_width, p_cum);
 }
 
 glimmer::VerifyTree GlimmerDFlash2::tree() const { return impl_->tree; }

@@ -503,6 +503,86 @@ static void bench_moe128(const char* name, int E, int M) {
     if (nd) exit(1);
 }
 
+template <int G>
+__global__ void __launch_bounds__(32) test_iq5k_unpack_kernel(moe2::EW w, int K, _Float16* out) {
+    if constexpr (pf::pf_needs_iq5_table<moe2::FI5K>) { moe2::iq5_fill(); __syncthreads(); }
+    if (threadIdx.x != 0) return;
+    pf::IQ5KPlaneCache<G> cache{};
+    for (int g = 0; g < K / 32; ++g) {
+        const auto pw = pf::prefetch_pf_cached<moe2::FI5K, 512, G>(w, 0, g, cache);
+        pf::dequant32_pref_to_f16<moe2::FI5K, 512>(pw, g, out + g * 32);
+    }
+}
+
+static void test_iq5k_direct_unpack() {
+    static const int grid[32] = {
+        -126, -114, -103, -92, -83, -74, -65, -57,
+         -50,  -43,  -36, -30, -24, -18, -12,  -6,
+          -1,    5,   11,  17,  23,  29,  36,  43,
+          51,   59,   68,  77,  87,  97, 109, 121
+    };
+    const uint32_t hbs[] = {0x00000000u, 0xffffffffu, 0xaaaaaaaau, 0x55555555u, 0x01234567u, 0x89abcdefu};
+    constexpr int K = 512; // 2 superblocks x 8 groups = 16 groups
+    std::mt19937 rng(2028);
+    for (uint32_t hb_pat : hbs) {
+        HostEW hw;
+        hw.fmt = moe2::FI5K; hw.E = 1; hw.N = 1; hw.K = K;
+        hw.c.resize(K / 2);
+        hw.hb.resize(K / 8);
+        hw.hd.resize((K / 256) * 16);
+        hw.ref.resize(K);
+        // Pack sequential indices 0..15 into nibbles and asymmetric hb patterns
+        for (int i = 0; i < K / 2; ++i)
+            hw.c[i] = (uint8_t)(((2 * i) & 15) | (((2 * i + 1) & 15) << 4));
+        for (int g = 0; g < K / 32; ++g)
+            std::memcpy(&hw.hb[g * 4], &hb_pat, 4);
+        for (int sb = 0; sb < K / 256; ++sb) {
+            uint8_t* h = &hw.hd[sb * 16];
+            const __half dh = __float2half(sb == 0 ? 0.002f : 0.0035f);
+            std::memcpy(h, &dh, 2);
+            const uint16_t extra = sb == 0 ? 0x5a3cu : 0xa5c3u;
+            std::memcpy(h + 2, &extra, 2);
+            for (int j = 0; j < 16; ++j) {
+                const int sc = (sb * 16 + j * 4) & 63; // spans signed scales [-32, +31]
+                const int low4 = sc & 15, hi2 = (sc >> 4) & 3;
+                if (j % 2 == 0) h[8 + j / 2] = (uint8_t)low4;
+                else h[8 + j / 2] |= (uint8_t)(low4 << 4);
+                h[4 + j / 4] = (uint8_t)((h[4 + j / 4] & ~(3u << (2 * (j & 3)))) | (hi2 << (2 * (j & 3))));
+            }
+        }
+        for (int i = 0; i < K; ++i) {
+            const int u = ((hw.c[i / 2] >> (4 * (i & 1))) & 15) | (((hw.hb[i / 8] >> (i & 7)) & 1) << 4);
+            const uint8_t* h = &hw.hd[(i / 256) * 16];
+            const int sb = (i % 256) / 16;
+            __half dh; std::memcpy(&dh, h, 2);
+            const int extra = h[2] | (h[3] << 8);
+            const int sc = ((h[8 + sb / 2] >> (4 * (sb & 1))) & 15) | (((h[4 + sb / 4] >> (2 * (sb & 3))) & 3) << 4);
+            hw.ref[i] = (float)(grid[u] + 2 * ((extra >> sb) & 1)) * __half2float(dh) * (float)(sc - 32);
+        }
+        moe2::EW dw = upload_ew(hw);
+        _Float16* d_out = dalloc<_Float16>(K);
+        std::vector<__half> h_out(K);
+        for (int gmode = 0; gmode < 2; ++gmode) {
+            if (gmode == 0) test_iq5k_unpack_kernel<2><<<1, 32>>>(dw, K, d_out);
+            else            test_iq5k_unpack_kernel<4><<<1, 32>>>(dw, K, d_out);
+            HC(hipDeviceSynchronize());
+            HC(hipMemcpy(h_out.data(), d_out, K * 2, hipMemcpyDeviceToHost));
+            for (int i = 0; i < K; ++i) {
+                const float got = __half2float(h_out[i]);
+                const float exp_f16 = __half2float(__float2half(hw.ref[i]));
+                if (std::fabs(got - exp_f16) > 1e-3f * std::max(1.f, std::fabs(exp_f16))) {
+                    fprintf(stderr, "IQ5_K direct unpack FAIL (G=%d hb=%08x i=%d): got=%g exp=%g\n",
+                            gmode ? 4 : 2, hb_pat, i, got, exp_f16);
+                    exit(1);
+                }
+            }
+        }
+        HC(hipFree(d_out));
+        free_ew(dw);
+    }
+    printf("IQ5_K direct unpack (v_perm_b32+hdr_cache, 6 hb patterns, G=2&4, 2 superblocks): PASS\n");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {   // test_moe_pf E M [M ...]: benchmark only (pack G formats and g5u5d5), e.g. 256 1024 8192 32768
         const int E = atoi(argv[1]);
@@ -519,6 +599,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    test_iq5k_direct_unpack();
     test_format<moe2::FQ4, moe2::FQ5, moe2::FQ5>("g4u5d5 (q4g32/q5g64)");
     test_format<moe2::FQ5, moe2::FQ5, moe2::FQ5>("g5u5d5 (q5g64)");
     test_format<moe2::FK4, moe2::FK4, moe2::FK4>("Q4_K");

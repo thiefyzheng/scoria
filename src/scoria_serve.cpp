@@ -974,6 +974,32 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
     int rewind_floor = 0;
     const char* depth_env = std::getenv("SCORIA_GLIMMER_VERIFY");
     const int fixed_depth = depth_env ? std::atoi(depth_env) : 0;
+    const int df_B = df ? df->block_size() : 16;
+    bool linear_env = false;
+    if (const char* e = std::getenv("SCORIA_GLIMMER_LINEAR")) {
+        linear_env = (e[0] != '\0' && std::strcmp(e, "0") != 0);
+    }
+    int tree_width_cfg = df_B;  // 0 = linear mode (p_cum truncation), 2..B = greedy tree width cap (default: B=16)
+    if (linear_env) {
+        tree_width_cfg = 0;
+    } else if (const char* e = std::getenv("SCORIA_GLIMMER_TREE_WIDTH")) {
+        const int v = std::atoi(e);
+        tree_width_cfg = (v <= 0) ? 0 : std::clamp(v, 2, df_B);
+    }
+    float pcum_cfg = 0.3f;
+    if (const char* e = std::getenv("SCORIA_GLIMMER_DFLASH_PCUM")) {
+        const float v = std::strtof(e, nullptr);
+        pcum_cfg = (v <= 0.f) ? 0.f : std::min(v, 1.f);
+    }
+    if (df) {
+        if (fixed_depth > 0) {
+            fprintf(stderr, "scoria-serve: DFlash-2 mode=fixed w=%d\n", fixed_depth);
+        } else if (tree_width_cfg > 0) {
+            fprintf(stderr, "scoria-serve: DFlash-2 mode=tree w=%d\n", tree_width_cfg);
+        } else {
+            fprintf(stderr, "scoria-serve: DFlash-2 mode=linear pcum=%.2f\n", pcum_cfg);
+        }
+    }
     struct ImageSpan { int end_row = 0; std::string hash; };
     std::string pending_image;
     std::vector<ImageSpan> live_images;
@@ -1176,10 +1202,10 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
                     const auto& tl = df->target_layers();
                     std::vector<int> block(B), v_argmax(B), batch_out;
                     int next = first;
-                    // Greedy trees can spend otherwise idle rows on sibling
-                    // branches. Widths 2..16 use the same WMMA tile.
-                    const bool tree_decode = temp <= 0.f && !std::getenv("SCORIA_GLIMMER_LINEAR");
-                    int adaptive = 8, plain_left = 0, samples = 0;
+                    const bool tree_decode = temp <= 0.f && tree_width_cfg >= 2;
+                    const float pcum_thresh = (temp <= 0.f && !tree_decode) ? pcum_cfg : 0.f;
+                    int adaptive = tree_decode ? tree_width_cfg : (pcum_thresh > 0.f ? B : 8);
+                    int plain_left = 0, samples = 0;
                     double kept = 2.0, spec_ms = 0, plain_ms = 0;
                     auto sample_verified = [&](int row) {
                         return compact ? sample_row(v_logits.data() + row * 64, v_ids.data() + row * 64)
@@ -1187,23 +1213,32 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
                     };
                     while (!stopped && !cancelled && n_gen < max_new && pos < max_ctx - 1) {
                         const auto round_start = clk::now();
-                        const int preferred = tree_decode && pos >= 511 ? B : adaptive;
+                        const int preferred = (tree_decode && pos >= 511)
+                            ? (kept < 1.3 ? std::min(adaptive, tree_width_cfg) : tree_width_cfg)
+                            : adaptive;
                         const int depth = fixed_depth > 0 ? fixed_depth : (plain_left ? 1 : preferred);
-                        const int width = std::min({B, depth, max_new - n_gen, max_ctx - pos - 1});
-                        if (width > 1) df->draft(next, pos, block.data(), temp <= 0.f ? width : 0);
-                        else block[0] = next;
-                        gm.step_batch(block.data(), width, pos,
+                        const int budget = std::min({B, depth, max_new - n_gen, max_ctx - pos - 1});
+                        const int req_tree_w = (temp <= 0.f && tree_decode && pos >= 511 && budget >= 2)
+                            ? std::min(tree_width_cfg, budget) : 0;
+                        int draft_w = 1;
+                        if (budget > 1) {
+                            draft_w = df->draft(next, pos, block.data(), req_tree_w, budget, pcum_thresh);
+                        } else {
+                            block[0] = next;
+                        }
+                        const auto vtree = (draft_w > 1 && req_tree_w >= 2) ? df->tree() : scoria::glimmer::VerifyTree{};
+                        gm.step_batch(block.data(), draft_w, pos,
                                       temp > 0.f ? v_logits.data() : nullptr,
                                       temp > 0.f ? nullptr : v_argmax.data(),
                                       tl.data(), (int)tl.size(), df->capture_buf(),
-                                      compact ? v_ids.data() : nullptr, width > 1 ? df->tree() : scoria::glimmer::VerifyTree{});
+                                      compact ? v_ids.data() : nullptr, vtree);
                         int k = 0;
                         int bonus = -1;
                         if (temp <= 0.f) {
-                            k = df->accept(pos, width, block.data(), v_argmax.data(), bonus) - 1;
+                            k = df->accept(pos, draft_w, block.data(), v_argmax.data(), bonus) - 1;
                         } else {
                             // Sample sequentially from target logits at each position; accept while sampled == drafted
-                            while (k < width - 1) {
+                            while (k < draft_w - 1) {
                                 int st_tok = sample_verified(k);
                                 if (st_tok == block[k + 1]) {
                                     ++k;
@@ -1219,10 +1254,10 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
                         for (int j = 0; j < n_commit; ++j) live_tokens.push_back(block[j]);
                         pos += n_commit;
                         ++rounds;
-                        drafted += (width - 1);
+                        drafted += (draft_w - 1);
                         accepted += k;
 
-                        if (fixed_depth <= 0 && width == depth) {
+                        if (fixed_depth <= 0 && budget == depth) {
                             const double ms = ms_since(round_start);
                             if (depth == 1) {
                                 plain_ms = plain_ms ? 0.8 * plain_ms + 0.2 * ms : ms;
@@ -1231,7 +1266,13 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
                                 kept = 0.85 * kept + 0.15 * k;
                                 spec_ms = spec_ms ? 0.85 * spec_ms + 0.15 * ms : ms;
                                 if (++samples >= 8) {
-                                    adaptive = kept >= 4 ? 16 : kept < 1.3 ? 4 : 8;
+                                    if (tree_decode) {
+                                        adaptive = kept < 1.3 ? std::min(4, tree_width_cfg) : tree_width_cfg;
+                                    } else if (pcum_thresh > 0.f) {
+                                        adaptive = kept < 1.3 ? 4 : B;
+                                    } else {
+                                        adaptive = kept >= 4 ? B : kept < 1.3 ? 4 : 8;
+                                    }
                                     // Probe direct decode when few drafts match. Periodically
                                     // retry speculation even if direct decode wins.
                                     if (kept < 1.3 && (!plain_ms || spec_ms > plain_ms * (1 + kept))) {
@@ -1277,8 +1318,28 @@ static int serve_glimmer(const std::string& pack, int max_ctx, int kv_bits, cons
             }
             // Extra target batch space covers even rejected speculative writes.
             rewind_floor = std::max(rewind_floor, pos - scoria::glimmer::rewind_guard);
+            const double dec_ms = ms_since(td0);
+            if (df && rounds > 0) {
+                char mode_buf[64];
+                if (fixed_depth > 0) {
+                    snprintf(mode_buf, sizeof(mode_buf), "fixed w=%d", fixed_depth);
+                } else if (temp <= 0.f && tree_width_cfg >= 2) {
+                    snprintf(mode_buf, sizeof(mode_buf), "tree w=%d", tree_width_cfg);
+                } else if (temp <= 0.f) {
+                    snprintf(mode_buf, sizeof(mode_buf), "linear pcum=%.2f", pcum_cfg);
+                } else {
+                    snprintf(mode_buf, sizeof(mode_buf), "sample");
+                }
+                fprintf(stderr, "glimmer_spec: mode=%s accepted=%d/%d (%.1f%%) rounds=%d tok/round=%.2f avg_w=%.2f dec_ms=%.1f\n",
+                        mode_buf, accepted, drafted,
+                        drafted ? 100.0 * accepted / drafted : 0.0,
+                        rounds,
+                        (double)(accepted + rounds) / rounds,
+                        (double)(drafted + rounds) / rounds,
+                        dec_ms);
+            }
             const char* reason = stopped ? "stop" : (cancelled ? "cancel" : "length");
-            printf("D %s %d %.1f %d %d %d\n", reason, n_gen, ms_since(td0), rounds, drafted, accepted);
+            printf("D %s %d %.1f %d %d %d\n", reason, n_gen, dec_ms, rounds, drafted, accepted);
             fflush(stdout);
         } catch (const std::exception& e) {
             printf("E %s\n", e.what());

@@ -18,6 +18,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
+#include "kernels/gemm_pf.h"
 #include "kernels/qsa.h"
 
 namespace scoria::kvbits {
@@ -731,6 +732,498 @@ __global__ void __launch_bounds__(256) kvbits_decode_v(
         const float num = acc_v[(size_t)gh * HD + d] + l_comp[gh] * L.mu_V[(size_t)kvh * HD + d] + sum;
         const float g = gate[(size_t)gh * HD + d];
         out[(size_t)gh * HD + d] = (num / l_tot[gh]) / (1.f + __expf(-g));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Prefill WMMA kernels + single-split 16-key tiled code-space attention
+// ---------------------------------------------------------------------------
+
+struct PFWorkspace {
+    float*  z_raw;    // [U][C] FP32, lives across all layers of one macro batch
+    __half* chunk_K;  // [U][NKV][HD] FP16, lives across all sub-chunks of one QSA layer
+    __half* chunk_V;  // [U][NKV][HD] FP16
+    __half* z;        // [S][NH][R_LAYER] FP16 (project_q out -> normalized acc_z out)
+    float*  q_bias;   // [S][NH] FP32
+    float*  l_tot;    // [S][NH] FP32
+    float*  l_comp;   // [S][NH] FP32
+    float*  acc_v;    // [S][NH][HD] FP32, unnormalized exact V accumulator
+};
+
+struct PFEncode {
+    const __half* W;
+    const float*  mu_K;
+    const float*  mu_V;
+    const __half* chunk_K;
+    const __half* chunk_V;
+    float*        z_raw;
+    int           layer;
+    int           row0;
+    int           M;
+};
+
+struct PFProject {
+    const float* q;
+    CodecLayer   L;
+    __half*      q_z;
+    float*       q_bias;
+    int          M;
+};
+
+struct PFDecode {
+    const __half* az_norm;
+    const float*  acc_v;
+    const float*  l_tot;
+    const float*  l_comp;
+    const float*  gate;
+    CodecLayer    L;
+    float*        out;
+    int           M;
+    int           os;
+};
+
+enum PFOperation : int {
+    PF_ENCODE = 0,
+    PF_QUERY  = 1,
+    PF_VALUE  = 2,
+};
+
+__device__ __forceinline__ pf::f16x8 kvbits_load8h(const __half* p) {
+    pf::f16x8 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// Common BM=64, BN=64, BK=64 Wave32 WMMA body (8 waves: 4x2, each computes 16x32 via 2 WMMA accumulators).
+template <int OP, class Args>
+__device__ __forceinline__ void kvbits_wmma_pf_body(
+    Args P,
+    _Float16 (&As)[64][72],
+    _Float16 (&Bs)[64][72])
+{
+    using pf::f16x8;
+    using pf::f16x16;
+    using pf::f32x8;
+    using pf::ld_f16x16;
+    using pf::st_f16x8;
+
+    constexpr int BK = 64;
+    constexpr int K = (OP == PF_ENCODE) ? KV_DIM_LAYER :
+                      (OP == PF_QUERY)  ? HD : R_LAYER;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int lr   = lane & 15;
+    const int lh   = lane >> 4;
+    const int wm   = (wave >> 1) * 16;
+    const int wn   = (wave & 1) * 32;
+    const int m0   = blockIdx.y * 64;
+    const int n0   = blockIdx.x * 64;
+    const int kvh  = blockIdx.z;
+    const int rows = (OP == PF_ENCODE) ? P.M : P.M * QH;
+
+    f32x8 c0 = {};
+    f32x8 c1 = {};
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int v  = tid + pass * 256;
+            const int r  = v >> 3;
+            const int kk = (v & 7) * 8;
+            const int mr = m0 + r;
+            const int nr = n0 + r;
+
+            f16x8 av = {};
+            if (mr < rows) {
+                if constexpr (OP == PF_ENCODE) {
+                    const int tok = P.row0 + mr;
+                    const int d0 = k0 + kk;
+                    const bool is_v = d0 >= NKV * HD;
+                    const int d = is_v ? d0 - NKV * HD : d0;
+                    const f16x8 xv = kvbits_load8h((is_v ? P.chunk_V : P.chunk_K) + (size_t)tok * NKV * HD + d);
+                    const float* mu = (is_v ? P.mu_V : P.mu_K) + d;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        av[i] = (_Float16)((float)xv[i] - mu[i]);
+                } else {
+                    const int tok = mr / QH;
+                    const int gh  = kvh * QH + mr % QH;
+                    if constexpr (OP == PF_QUERY) {
+                        const float* q = P.q + ((size_t)tok * NH + gh) * HD + k0 + kk;
+                        const float4 q0 = *reinterpret_cast<const float4*>(q);
+                        const float4 q1 = *reinterpret_cast<const float4*>(q + 4);
+                        av[0] = (_Float16)(q0.x * 0.0625f); av[1] = (_Float16)(q0.y * 0.0625f);
+                        av[2] = (_Float16)(q0.z * 0.0625f); av[3] = (_Float16)(q0.w * 0.0625f);
+                        av[4] = (_Float16)(q1.x * 0.0625f); av[5] = (_Float16)(q1.y * 0.0625f);
+                        av[6] = (_Float16)(q1.z * 0.0625f); av[7] = (_Float16)(q1.w * 0.0625f);
+                    } else {
+                        av = kvbits_load8h(P.az_norm + ((size_t)tok * NH + gh) * R_LAYER + k0 + kk);
+                    }
+                }
+            }
+            st_f16x8(&As[r][kk], av);
+
+            if constexpr (OP == PF_ENCODE) {
+                st_f16x8(&Bs[r][kk], kvbits_load8h(P.W + (size_t)nr * KV_DIM_LAYER + k0 + kk));
+            } else if constexpr (OP == PF_VALUE) {
+                st_f16x8(&Bs[r][kk], kvbits_load8h(P.L.W_dec_V + ((size_t)kvh * HD + nr) * R_LAYER + k0 + kk));
+            } else {
+                // W_dec_K[kvh][d][r]: load 8 contiguous output coords, transpose into Bs[output_coord][d].
+                const f16x8 wv = kvbits_load8h(P.L.W_dec_K + ((size_t)kvh * HD + k0 + r) * R_LAYER + n0 + kk);
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    Bs[kk + i][r] = wv[i];
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const f16x16 a  = ld_f16x16(&As[wm + lr][ks]);
+            const f16x16 b0 = ld_f16x16(&Bs[wn + lr][ks]);
+            const f16x16 b1 = ld_f16x16(&Bs[wn + 16 + lr][ks]);
+            c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, c0);
+            c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, c1);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int mr = m0 + wm + 2 * i + lh;
+        if (mr >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int nr = n0 + wn + j * 16 + lr;
+            const float value = j ? c1[i] : c0[i];
+            if constexpr (OP == PF_ENCODE) {
+                const int gc = sector_coord_idx(P.layer, nr);
+                P.z_raw[(size_t)(P.row0 + mr) * C + gc] += value;
+            } else {
+                const int tok = mr / QH;
+                const int gh  = kvh * QH + mr % QH;
+                const size_t h = (size_t)tok * NH + gh;
+                if constexpr (OP == PF_QUERY) {
+                    P.q_z[h * R_LAYER + nr] = __float2half(value);
+                } else {
+                    const float lt = P.l_tot[h];
+                    const float lc = P.l_comp[h];
+                    const size_t x = h * HD + nr;
+                    const float exact_and_mean = P.acc_v[x] + lc * P.L.mu_V[kvh * HD + nr];
+                    const float y = (lt > 0.f) ? (value + exact_and_mean / lt) : 0.f;
+                    const float g = P.gate[x];
+                    P.out[(size_t)tok * P.os + gh * HD + nr] = y / (1.f + __expf(-g));
+                }
+            }
+        }
+    }
+}
+
+// Grid: (R_LAYER / 64, (M + 63) / 64, 1), Block: 256.
+__global__ void __launch_bounds__(256) kvbits_encode_layer_accum_pf(PFEncode P) {
+    __shared__ alignas(16) _Float16 As[64][72];
+    __shared__ alignas(16) _Float16 Bs[64][72];
+    kvbits_wmma_pf_body<PF_ENCODE>(P, As, Bs);
+}
+
+// Grid: (R_LAYER / 64, (M * QH + 63) / 64, NKV), Block: 256.
+__global__ void __launch_bounds__(256) kvbits_project_q_pf(PFProject P) {
+    __shared__ alignas(16) _Float16 As[64][72];
+    __shared__ alignas(16) _Float16 Bs[64][72];
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (blockIdx.x == 0) {
+        const int kvh = blockIdx.z;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int mr = blockIdx.y * 64 + wave + 8 * j;
+            if (mr < P.M * QH) {
+                const int tok = mr / QH;
+                const int gh  = kvh * QH + mr % QH;
+                const size_t h = (size_t)tok * NH + gh;
+                const float* q  = P.q + h * HD;
+                const float* mu = P.L.mu_K + kvh * HD;
+                float sum = 0.f;
+#pragma unroll
+                for (int d = lane; d < HD; d += 32)
+                    sum = fmaf(q[d] * 0.0625f, mu[d], sum);
+#pragma unroll
+                for (int off = 16; off; off >>= 1)
+                    sum += __shfl_xor(sum, off, 32);
+                if (lane == 0) P.q_bias[h] = sum;
+            }
+        }
+    }
+    kvbits_wmma_pf_body<PF_QUERY>(P, As, Bs);
+}
+
+// Grid: (HD / 64, (M * QH + 63) / 64, NKV), Block: 256.
+__global__ void __launch_bounds__(256) kvbits_decode_v_pf(PFDecode P) {
+    __shared__ alignas(16) _Float16 As[64][72];
+    __shared__ alignas(16) _Float16 Bs[64][72];
+    kvbits_wmma_pf_body<PF_VALUE>(P, As, Bs);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Single-split 16-key tiled code-space attention (8 waves = 8 query heads / KV head)
+// ---------------------------------------------------------------------------
+
+constexpr int PF_KEY_TILE = 16;
+
+struct alignas(16) PFKeyTile {
+    uint32_t data[PF_KEY_TILE][256]; // compressed: [0..191] INT4 words; exact: K[0..127], V[128..255]
+    float    alpha[PF_KEY_TILE];
+    int      kind[PF_KEY_TILE];      // 0=compressed, 1=exact, 2=padding
+};
+static_assert(sizeof(PFKeyTile) == 16512);
+
+struct PFAttn {
+    const float*  q;
+    __half*       z;       // in: projected FP16 q_z, out: normalized FP16 acc_z
+    const float*  q_bias;
+    CodecLayer    L;
+    CodeCache     CC;
+    const int*    sel_groups;
+    const int*    nsel;
+    const int*    pos;
+    const __half* chunk_K;
+    const __half* chunk_V;
+    int           chunk_pos0;
+    float*        l_tot;
+    float*        l_comp;
+    float*        acc_v;
+};
+
+__device__ __forceinline__ float pf_wave_sum(float x) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) x += __shfl_xor(x, o, 32);
+    return x;
+}
+
+__device__ __forceinline__ float pf_i4(uint32_t w, int i) {
+    return (float)((int)((w >> (4 * i)) & 15u) - 8);
+}
+
+__device__ __forceinline__ float2 pf_unpack_half2(uint32_t u) {
+    __half2 h;
+    __builtin_memcpy(&h, &u, sizeof(h));
+    return __half22float2(h);
+}
+
+using kvh2 = _Float16 __attribute__((ext_vector_type(2)));
+
+// Unpack two consecutive signed INT4 nibbles [-8..7] from byte `uk` into exact packed _Float16x2.
+__device__ __forceinline__ kvh2 pf_i4x2_h(uint32_t uk) {
+    const uint32_t b = (uk & 0x0fu) | ((uk & 0xf0u) << 12) | 0x64006400u;
+    kvh2 q;
+    __builtin_memcpy(&q, &b, 4);
+    return q + kvh2{(_Float16)-1032.f, (_Float16)-1032.f};
+}
+
+__device__ __forceinline__ float pf_dot2(uint32_t qu, kvh2 k, float acc) {
+    kvh2 q;
+    __builtin_memcpy(&q, &qu, 4);
+    return __builtin_amdgcn_fdot2(q, k, acc, false);
+}
+
+__device__ __forceinline__ void pf_load_keys(
+    PFKeyTile& T, const PFAttn& P, int qrow, int kvh,
+    int j0, int total, int n_sel_tok, int ng, int win_start)
+{
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int* sel = P.sel_groups + (size_t)qrow * BUDGET_G;
+
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int tj = wave + 8 * pass;
+        const int j  = j0 + tj;
+        if (j >= total) {
+            if (lane == 0) { T.kind[tj] = 2; T.alpha[tj] = 0.f; }
+            continue;
+        }
+        const int tok = (j < n_sel_tok) ? (sel[j >> 2] * GS + (j & 3)) : (ng * GS + (j - n_sel_tok));
+        const bool chunk = P.chunk_K && P.chunk_V && tok >= P.chunk_pos0;
+        const bool compressed = !chunk && tok >= SINK && tok < win_start;
+        if (compressed) {
+            if (lane == 0) {
+                T.kind[tj]  = 0;
+                T.alpha[tj] = __half2float(P.CC.alpha[tok]);
+            }
+#pragma unroll
+            for (int g = 0; g < 6; ++g) {
+                const int lw = lane + 32 * g;
+                const int gw = sector_word_idx(P.L.layer, lw);
+                T.data[tj][lw] = P.CC.codes[(size_t)tok * CW + gw];
+            }
+        } else {
+            if (lane == 0) {
+                T.kind[tj]  = 1;
+                T.alpha[tj] = 0.f;
+            }
+            const size_t off = chunk
+                ? ((size_t)(tok - P.chunk_pos0) * NKV + kvh) * HD
+                : ((size_t)(P.L.layer * EXACT_CAP + exact_slot(tok)) * NKV + kvh) * HD;
+            const uint32_t* kw = reinterpret_cast<const uint32_t*>((chunk ? P.chunk_K : P.CC.exact_K) + off);
+            const uint32_t* vw = reinterpret_cast<const uint32_t*>((chunk ? P.chunk_V : P.CC.exact_V) + off);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int i = lane + 32 * g;
+                T.data[tj][i]       = kw[i];
+                T.data[tj][128 + i] = vw[i];
+            }
+        }
+    }
+}
+
+// Grid: (NKV, M), Block: 256 (8 waves, 1 query head per wave).
+__global__ void __launch_bounds__(256) kvbits_qsa_attn_pf(PFAttn P) {
+    __shared__ PFKeyTile T;
+
+    const int kvh  = blockIdx.x;
+    const int qr   = blockIdx.y;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gh   = kvh * QH + wave;
+    const size_t h = (size_t)qr * NH + gh;
+
+    const int pos       = P.pos[qr];
+    const int n_tok     = pos + 1;
+    const int ng        = n_tok / GS;
+    const int n_sel_tok = P.nsel[qr] * GS;
+    const int total     = n_sel_tok + n_tok - ng * GS;
+    const int win_start = max(SINK, n_tok - WINDOW);
+    const float qb      = P.q_bias[h];
+
+    const __half* z_in = P.z + h * R_LAYER;
+    const float*  q_in = P.q + h * HD;
+
+    uint32_t qz[6][4];
+    float az[6][8] = {};
+    float av[8] = {};
+    float qs[8];
+
+#pragma unroll
+    for (int g = 0; g < 6; ++g) {
+        const int r = (lane + 32 * g) * 8;
+        const uint4 qv = *reinterpret_cast<const uint4*>(z_in + r);
+        qz[g][0] = qv.x; qz[g][1] = qv.y; qz[g][2] = qv.z; qz[g][3] = qv.w;
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int d = 2 * (lane + 32 * g);
+        qs[2 * g]     = q_in[d]     * 0.0625f;
+        qs[2 * g + 1] = q_in[d + 1] * 0.0625f;
+    }
+
+    float m = -INFINITY, lt = 0.f, lc = 0.f;
+
+    for (int j0 = 0; j0 < total; j0 += PF_KEY_TILE) {
+        pf_load_keys(T, P, qr, kvh, j0, total, n_sel_tok, ng, win_start);
+        __syncthreads();
+
+        const int valid = min(PF_KEY_TILE, total - j0);
+        float own_score = -INFINITY;
+
+#pragma unroll 1
+        for (int j = 0; j < valid; ++j) {
+            float dot = 0.f;
+            if (T.kind[j] == 0) {
+#pragma unroll
+                for (int g = 0; g < 6; ++g) {
+                    const uint32_t w = T.data[j][lane + 32 * g];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p)
+                        dot = pf_dot2(qz[g][p], pf_i4x2_h(w >> (8 * p)), dot);
+                }
+                dot = pf_wave_sum(dot);
+                dot = fmaf(T.alpha[j], dot, qb);
+            } else {
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int i = lane + 32 * g;
+                    const float2 k = pf_unpack_half2(T.data[j][i]);
+                    dot = fmaf(qs[2 * g], k.x, dot);
+                    dot = fmaf(qs[2 * g + 1], k.y, dot);
+                }
+                dot = pf_wave_sum(dot);
+            }
+            if (lane == j) own_score = dot;
+        }
+
+        float tile_max = own_score;
+#pragma unroll
+        for (int off = 16; off; off >>= 1)
+            tile_max = fmaxf(tile_max, __shfl_xor(tile_max, off, 32));
+
+        const float mn = fmaxf(m, tile_max);
+        const float scale = (m == -INFINITY || mn == -INFINITY) ? 0.f : __expf(m - mn);
+        lt *= scale;
+        lc *= scale;
+#pragma unroll
+        for (int g = 0; g < 6; ++g)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                az[g][i] *= scale;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) av[i] *= scale;
+
+        const float own_p = (lane < valid) ? __expf(own_score - mn) : 0.f;
+
+#pragma unroll 1
+        for (int j = 0; j < valid; ++j) {
+            const float p = __shfl(own_p, j, 32);
+            lt += p;
+            if (T.kind[j] == 0) {
+                lc += p;
+                const float pa = p * T.alpha[j];
+#pragma unroll
+                for (int g = 0; g < 6; ++g) {
+                    const uint32_t w = T.data[j][lane + 32 * g];
+#pragma unroll
+                    for (int pt = 0; pt < 4; ++pt) {
+                        const kvh2 kv = pf_i4x2_h(w >> (8 * pt));
+                        az[g][2 * pt]     = fmaf(pa, (float)kv[0], az[g][2 * pt]);
+                        az[g][2 * pt + 1] = fmaf(pa, (float)kv[1], az[g][2 * pt + 1]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int i = lane + 32 * g;
+                    const float2 v = pf_unpack_half2(T.data[j][128 + i]);
+                    av[2 * g]     = fmaf(p, v.x, av[2 * g]);
+                    av[2 * g + 1] = fmaf(p, v.y, av[2 * g + 1]);
+                }
+            }
+        }
+        m = mn;
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        P.l_tot[h]  = lt;
+        P.l_comp[h] = lc;
+    }
+    const float inv_l = (lt > 0.f) ? (1.f / lt) : 0.f;
+    __half* z_out = P.z + h * R_LAYER;
+#pragma unroll
+    for (int g = 0; g < 6; ++g) {
+        const int r = (lane + 32 * g) * 8;
+        pf::f16x8 out;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            out[i] = (_Float16)(az[g][i] * inv_l);
+        __builtin_memcpy(z_out + r, &out, sizeof(out));
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int d = 2 * (lane + 32 * g);
+        P.acc_v[h * HD + d]     = av[2 * g];
+        P.acc_v[h * HD + d + 1] = av[2 * g + 1];
     }
 }
 

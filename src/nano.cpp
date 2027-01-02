@@ -9,6 +9,7 @@
 #include "nano.h"
 #include "nlohmann/json.hpp"
 #include "glimmer_model.h"  // shared GPU top-64 reduction
+#include "kernels/kq_repack.h"
 #include "kernels/nano_split_attention.h"
 #include "kernels/nano_wave_gemv.h"
 #include "nano_cpu.h"
@@ -1749,34 +1750,156 @@ struct NanoEngine {
         return model->raw.contains(prefix + name + ".weight");
     }
 
-    F32Vec upload_f32(const string& prefix, const string& name, size_t count) {
+    struct StartupUploadPipe {
+        static constexpr int kHostSlots = 4;
+        static constexpr int kDevSlots = 2;
+        static constexpr size_t kStage = 32ull << 20;
+
+        void* h_stage[kHostSlots]{};
+        void* d_raw[kDevSlots]{};
+        hipStream_t s_dma = nullptr;
+        hipStream_t s_rep = nullptr;
+        hipEvent_t ev_h2d[kHostSlots]{};
+        hipEvent_t ev_rep[kDevSlots]{};
+        bool h_busy[kHostSlots]{};
+        bool d_busy[kDevSlots]{};
+        size_t h_off[kHostSlots]{};
+        int h_cur = 0;
+        int d_cur = 0;
+
+        StartupUploadPipe() {
+            for (int i = 0; i < kHostSlots; ++i) HIPCK(hipHostMalloc(&h_stage[i], kStage));
+            for (int i = 0; i < kDevSlots; ++i) HIPCK(hipMalloc(&d_raw[i], kStage));
+            HIPCK(hipStreamCreateWithFlags(&s_dma, hipStreamNonBlocking));
+            HIPCK(hipStreamCreateWithFlags(&s_rep, hipStreamNonBlocking));
+            for (int i = 0; i < kHostSlots; ++i) HIPCK(hipEventCreateWithFlags(&ev_h2d[i], hipEventDisableTiming));
+            for (int i = 0; i < kDevSlots; ++i) HIPCK(hipEventCreateWithFlags(&ev_rep[i], hipEventDisableTiming));
+        }
+
+        ~StartupUploadPipe() {
+            if (s_dma) (void)hipStreamSynchronize(s_dma);
+            if (s_rep) (void)hipStreamSynchronize(s_rep);
+            for (int i = 0; i < kHostSlots; ++i) if (ev_h2d[i]) (void)hipEventDestroy(ev_h2d[i]);
+            for (int i = 0; i < kDevSlots; ++i) if (ev_rep[i]) (void)hipEventDestroy(ev_rep[i]);
+            if (s_rep) (void)hipStreamDestroy(s_rep);
+            if (s_dma) (void)hipStreamDestroy(s_dma);
+            for (int i = 0; i < kDevSlots; ++i) if (d_raw[i]) (void)hipFree(d_raw[i]);
+            for (int i = 0; i < kHostSlots; ++i) if (h_stage[i]) (void)hipHostFree(h_stage[i]);
+        }
+
+        void close_slot() {
+            if (h_off[h_cur] == 0) return;
+            HIPCK(hipEventRecord(ev_h2d[h_cur], s_dma));
+            h_busy[h_cur] = true;
+            h_off[h_cur] = 0;
+            h_cur = (h_cur + 1) & (kHostSlots - 1);
+        }
+
+        void acquire_space(size_t need) {
+            const size_t aligned = (need + 15u) & ~size_t(15u);
+            if (h_off[h_cur] > 0 && h_off[h_cur] + aligned > kStage) close_slot();
+            if (h_off[h_cur] == 0 && h_busy[h_cur]) {
+                HIPCK(hipEventSynchronize(ev_h2d[h_cur]));
+                h_busy[h_cur] = false;
+            }
+        }
+
+        void upload_raw_async(void* dev_ptr, const uint8_t* src, size_t bytes) {
+            for (size_t o = 0; o < bytes; o += kStage) {
+                const size_t n = std::min(kStage, bytes - o);
+                acquire_space(n);
+                const size_t off = h_off[h_cur];
+                uint8_t* dst = static_cast<uint8_t*>(h_stage[h_cur]) + off;
+                std::memcpy(dst, src + o, n);
+                HIPCK(hipMemcpyAsync(static_cast<uint8_t*>(dev_ptr) + o, dst, n,
+                                     hipMemcpyHostToDevice, s_dma));
+                h_off[h_cur] += (n + 15u) & ~size_t(15u);
+                if (h_off[h_cur] >= kStage) close_slot();
+            }
+        }
+
+        void upload_q8_async(const uint8_t* src, int rows, int width,
+                             int8_t* d_codes, uint16_t* d_scales) {
+            const size_t n_blk = (size_t)(width / 32);
+            const size_t rb = n_blk * 34u;
+            if (rb == 0 || rb > kStage)
+                throw std::runtime_error("Nano Q8_0 row too large for staging buffer");
+            const size_t max_rows = std::max<size_t>(1, kStage / rb);
+            for (size_t r0 = 0; r0 < (size_t)rows; r0 += max_rows) {
+                const size_t nr = std::min(max_rows, (size_t)rows - r0);
+                const size_t nbytes = nr * rb;
+                acquire_space(nbytes);
+                const size_t off = h_off[h_cur];
+                uint8_t* dst = static_cast<uint8_t*>(h_stage[h_cur]) + off;
+                std::memcpy(dst, src + r0 * rb, nbytes);
+                h_off[h_cur] += (nbytes + 15u) & ~size_t(15u);
+
+                if (d_busy[d_cur]) HIPCK(hipStreamWaitEvent(s_dma, ev_rep[d_cur], 0));
+                HIPCK(hipMemcpyAsync(d_raw[d_cur], dst, nbytes, hipMemcpyHostToDevice, s_dma));
+                const int h_idx = h_cur;
+                close_slot();
+
+                HIPCK(hipStreamWaitEvent(s_rep, ev_h2d[h_idx], 0));
+                kq_repack::launch_q8_0_soa(d_raw[d_cur], nr, (size_t)width,
+                                           d_codes + r0 * (size_t)width,
+                                           d_scales + r0 * n_blk,
+                                           s_rep);
+                HIPCK(hipEventRecord(ev_rep[d_cur], s_rep));
+                d_busy[d_cur] = true;
+                d_cur = (d_cur + 1) & (kDevSlots - 1);
+            }
+        }
+
+        void sync_all() {
+            close_slot();
+            HIPCK(hipStreamSynchronize(s_dma));
+            HIPCK(hipStreamSynchronize(s_rep));
+            HIPCK(hipGetLastError());
+        }
+    };
+
+    F32Vec upload_f32(const string& prefix, const string& name, size_t count,
+                      StartupUploadPipe* pipe = nullptr) {
         const auto& t = get_t(prefix, name);
         if (t.type != 0 || t.nbytes != count * sizeof(float))
             throw std::runtime_error("invalid F32 tensor " + t.name);
         F32Vec v;
         v.count = count;
         v.data = DevBuf(t.nbytes);
-        HIPCK(hipMemcpy(v.data.p, t.data, t.nbytes, hipMemcpyHostToDevice));
+        if (pipe) {
+            pipe->upload_raw_async(v.data.p, t.data, t.nbytes);
+        } else {
+            HIPCK(hipMemcpy(v.data.p, t.data, t.nbytes, hipMemcpyHostToDevice));
+        }
         return v;
     }
 
     Q8Mat upload_q8(const string& prefix, const string& name, int rows, int width,
-                    std::vector<int8_t>& tmp_c, std::vector<uint16_t>& tmp_s) {
+                    std::vector<int8_t>& tmp_c, std::vector<uint16_t>& tmp_s,
+                    StartupUploadPipe* pipe = nullptr) {
         const auto& t = get_t(prefix, name);
         if (t.type != 8 || t.ne.size() < 2 || t.ne[0] != (size_t)width || t.ne[1] != (size_t)rows ||
             t.nbytes != (size_t)rows * (size_t)(width / 32) * 34)
             throw std::runtime_error("invalid Q8_0 tensor " + t.name);
         size_t cbytes = (size_t)rows * (size_t)width;
         size_t sbytes = (size_t)rows * (size_t)(width / 32) * sizeof(uint16_t);
-        if (tmp_c.size() < cbytes) tmp_c.resize(cbytes);
-        if (tmp_s.size() < sbytes / 2) tmp_s.resize(sbytes / 2);
-        nano_repack_q8_0_soa(t.data, (size_t)rows, (size_t)width, tmp_c.data(), tmp_s.data());
         Q8Mat m;
         m.N = rows; m.K = width;
         m.codes = DevBuf(cbytes);
         m.scales = DevBuf(sbytes);
-        HIPCK(hipMemcpy(m.codes.p, tmp_c.data(), cbytes, hipMemcpyHostToDevice));
-        HIPCK(hipMemcpy(m.scales.p, tmp_s.data(), sbytes, hipMemcpyHostToDevice));
+        if (pipe) {
+            (void)tmp_c;
+            (void)tmp_s;
+            pipe->upload_q8_async(t.data, rows, width,
+                                  reinterpret_cast<int8_t*>(m.codes.p),
+                                  reinterpret_cast<uint16_t*>(m.scales.p));
+        } else {
+            if (tmp_c.size() < cbytes) tmp_c.resize(cbytes);
+            if (tmp_s.size() < sbytes / 2) tmp_s.resize(sbytes / 2);
+            nano_repack_q8_0_soa(t.data, (size_t)rows, (size_t)width, tmp_c.data(), tmp_s.data());
+            HIPCK(hipMemcpy(m.codes.p, tmp_c.data(), cbytes, hipMemcpyHostToDevice));
+            HIPCK(hipMemcpy(m.scales.p, tmp_s.data(), sbytes, hipMemcpyHostToDevice));
+        }
         return m;
     }
 
@@ -1948,115 +2071,141 @@ struct NanoEngine {
         h_hit_wts  = (float*)(sb + kNanoOffHitWts);
         h_cpu_out  = (float*)(sb + kNanoOffCpuOut);
 
-        // Optional RTX 5060M 4-layer vault (blk.3, 4, 5, 7)
+        // Optional RTX 5060M 4-layer vault (blk.3, 4, 5, 7) overlapped with XTX dense upload
+        std::thread cu_thread;
+        std::exception_ptr cu_ex;
+        double cu_init_s = 0.0;
+        struct ThreadJoinGuard {
+            std::thread& t;
+            ~ThreadJoinGuard() { if (t.joinable()) t.join(); }
+        } cu_join{cu_thread};
 #ifdef SCORIA_CUDA
         int req_5060 = 4;
         if (const char* env = std::getenv("SCORIA_NANO_5060M")) req_5060 = std::atoi(env);
         if (req_5060 > 0) {
-            try {
-                cu = std::make_unique<Nano5060m>();
-                int fit = cu->max_fit_layers(req_5060);
-                if (fit > 0) {
-                    static const int kCandidates[4] = {3, 4, 5, 7};
-                    for (int i = 0; i < fit; ++i) {
-                        int b = kCandidates[i];
-                        string pfx = "blk." + std::to_string(b) + ".";
-                        const auto& tu = get_t(pfx, "ffn_up_exps");
-                        const auto& td = get_t(pfx, "ffn_down_exps");
-                        int slot = cu->upload_layer(tu.data, td.data);
-                        cu_slot_of_layer[b] = slot;
+            cu_thread = std::thread([this, req_5060, &cu_ex, &cu_init_s] {
+                const auto tc0 = clk::now();
+                try {
+                    cu = std::make_unique<Nano5060m>();
+                    int fit = cu->max_fit_layers(req_5060);
+                    if (fit > 0) {
+                        static const int kCandidates[4] = {3, 4, 5, 7};
+                        for (int i = 0; i < fit; ++i) {
+                            int b = kCandidates[i];
+                            string pfx = "blk." + std::to_string(b) + ".";
+                            const auto& tu = get_t(pfx, "ffn_up_exps");
+                            const auto& td = get_t(pfx, "ffn_down_exps");
+                            int slot = cu->upload_layer(tu.data, td.data);
+                            cu_slot_of_layer[b] = slot;
+                        }
+                        cu->finish_upload();
+                        cu->register_staging(stage_buf, kNanoStageBytes);
+                        cu->capture_graphs();
+                    } else {
+                        cu.reset();
                     }
-                    cu->finish_upload();
-                    cu->register_staging(stage_buf, kNanoStageBytes);
-                    cu->capture_graphs();
-                } else {
+                } catch (const std::exception& e) {
+                    fprintf(stderr, "NemoChonk: RTX 5060M disabled (%s)\n", e.what());
                     cu.reset();
+                    std::fill(cu_slot_of_layer, cu_slot_of_layer + kLayers, -1);
+                } catch (...) {
+                    cu.reset();
+                    std::fill(cu_slot_of_layer, cu_slot_of_layer + kLayers, -1);
+                    cu_ex = std::current_exception();
                 }
-            } catch (const std::exception& e) {
-                fprintf(stderr, "NemoChonk: RTX 5060M disabled (%s)\n", e.what());
-                cu.reset();
-                std::fill(cu_slot_of_layer, cu_slot_of_layer + kLayers, -1);
-            }
+                cu_init_s = std::chrono::duration<double>(clk::now() - tc0).count();
+            });
         }
 #endif
 
-        // Upload dense backbone + lm_head to RX 7900 XTX
+        // Upload dense backbone + lm_head to RX 7900 XTX via async pinned staging + GPU Q8_0 SoA repack
+        const auto td0 = clk::now();
         std::vector<int8_t> tmp_c;
         std::vector<uint16_t> tmp_s;
-        const auto& emb = get_t("", "token_embd");
-        if (emb.type != 8 || emb.nbytes != (size_t)3264 * kVocab)
-            throw std::runtime_error("invalid token_embd");
-        emb_host = emb.data;
-        hc_head_read = upload_f32("", "hc_head_read", 3);
-        output_norm = upload_f32("", "output_norm", kEmb);
-        lm_head = upload_q8("", "output", kVocab, kEmb, tmp_c, tmp_s);
-
         int gdn_n = 0, attn_n = 0, moe_n = 0;
-        for (int i = 0; i < kLayers; ++i) {
-            string pfx = "blk." + std::to_string(i) + ".";
-            auto& lw = L[i];
-            lw.hc_attn_read = upload_f32(pfx, "hc_attn_read", 3);
-            lw.hc_attn_write = upload_f32(pfx, "hc_attn_write", 3);
-            lw.hc_attn_mix = upload_f32(pfx, "hc_attn_mix", 9);
-            lw.attn_norm = upload_f32(pfx, "attn_norm", kEmb);
-            lw.is_gdn = has_t(pfx, "ssm_a");
-            lw.is_attn = !lw.is_gdn;
-            lw.has_ffn = has_t(pfx, "ffn_norm");
-            lw.is_moe = has_t(pfx, "hc_moe_read");
-            if (lw.is_gdn) {
-                lw.gdn_idx = gdn_n++;
-                lw.attn_q = upload_q8(pfx, "attn_q", 3072, kEmb, tmp_c, tmp_s);
-                lw.attn_k = upload_q8(pfx, "attn_k", 9216, kEmb, tmp_c, tmp_s);
-                lw.attn_v = upload_q8(pfx, "attn_v", 4608, kEmb, tmp_c, tmp_s);
-                lw.attn_gate = upload_q8(pfx, "attn_gate", 1536, kEmb, tmp_c, tmp_s);
-                lw.ssm_alpha = upload_q8(pfx, "ssm_alpha", 24, kEmb, tmp_c, tmp_s);
-                lw.ssm_beta = upload_q8(pfx, "ssm_beta", 72, kEmb, tmp_c, tmp_s);
-                lw.ssm_conv1d = upload_f32(pfx, "ssm_conv1d", 4 * 16896);
-                lw.ssm_dt = upload_f32(pfx, "ssm_dt.bias", 24);
-                lw.ssm_a = upload_f32(pfx, "ssm_a", 24);
-                lw.ssm_norm = upload_f32(pfx, "ssm_norm", 1536);
-                lw.attn_output = upload_q8(pfx, "attn_output", kEmb, 1536, tmp_c, tmp_s);
-            } else {
-                lw.attn_idx = attn_n++;
-                if (capacity > 2048) {
-                    const string idx = pfx + "indexer.";
-                    lw.index_k = upload_q8(idx,"attn_k",128,kEmb,tmp_c,tmp_s);
-                    lw.index_q = upload_q8(idx,"attn_q_b",512,kEmb,tmp_c,tmp_s);
-                    lw.index_proj = upload_f32(idx,"proj",4*kEmb);
-                    lw.index_kw = upload_f32(idx,"k_norm",128);
-                    lw.index_kb = upload_f32(idx,"k_norm.bias",128);
-                    lw.index_qw = upload_f32(idx,"q_norm",kEmb);
-                    lw.index_qb = upload_f32(idx,"q_norm.bias",kEmb);
-                }
-                lw.attn_q = upload_q8(pfx, "attn_q", 4096, kEmb, tmp_c, tmp_s);
-                lw.attn_k = upload_q8(pfx, "attn_k", 256, kEmb, tmp_c, tmp_s);
-                lw.attn_v = upload_q8(pfx, "attn_v", 256, kEmb, tmp_c, tmp_s);
-                lw.attn_output = upload_q8(pfx, "attn_output", kEmb, 4096, tmp_c, tmp_s);
-            }
-            if (lw.has_ffn) {
-                lw.hc_ffn_read = upload_f32(pfx, "hc_ffn_read", 3);
-                lw.hc_ffn_write = upload_f32(pfx, "hc_ffn_write", 3);
-                lw.hc_ffn_mix = upload_f32(pfx, "hc_ffn_mix", 9);
-                lw.ffn_norm = upload_f32(pfx, "ffn_norm", kEmb);
-                if (lw.is_moe) {
-                    lw.moe_idx = moe_n++;
-                    lw.hc_moe_read = upload_f32(pfx, "hc_moe_read", 3);
-                    lw.ffn_pre_exp_norm = upload_f32(pfx, "ffn_pre_exp_norm", kEmb);
-                    lw.ffn_routed_norm = upload_f32(pfx, "ffn_routed_norm", kHidden);
-                    lw.exp_probs_b = upload_f32(pfx, "exp_probs_b.bias", kExperts);
-                    lw.ffn_gate_inp = upload_f32(pfx, "ffn_gate_inp", (size_t)kExperts * kEmb);
-                    lw.ffn_latent_down = upload_q8(pfx, "ffn_latent_down", kHidden, kEmb, tmp_c, tmp_s);
-                    lw.ffn_latent_up = upload_q8(pfx, "ffn_latent_up", kEmb, kHidden, tmp_c, tmp_s);
-                    lw.ffn_up_shexp = upload_q8(pfx, "ffn_up_shexp", kInter, kEmb, tmp_c, tmp_s);
-                    lw.ffn_down_shexp = upload_q8(pfx, "ffn_down_shexp", kEmb, kInter, tmp_c, tmp_s);
-                    lw.up_exps_host = get_t(pfx, "ffn_up_exps").data;
-                    lw.down_exps_host = get_t(pfx, "ffn_down_exps").data;
+        {
+            StartupUploadPipe pipe;
+            const auto& emb = get_t("", "token_embd");
+            if (emb.type != 8 || emb.nbytes != (size_t)3264 * kVocab)
+                throw std::runtime_error("invalid token_embd");
+            emb_host = emb.data;
+            hc_head_read = upload_f32("", "hc_head_read", 3, &pipe);
+            output_norm = upload_f32("", "output_norm", kEmb, &pipe);
+            lm_head = upload_q8("", "output", kVocab, kEmb, tmp_c, tmp_s, &pipe);
+
+            for (int i = 0; i < kLayers; ++i) {
+                string pfx = "blk." + std::to_string(i) + ".";
+                auto& lw = L[i];
+                lw.hc_attn_read = upload_f32(pfx, "hc_attn_read", 3, &pipe);
+                lw.hc_attn_write = upload_f32(pfx, "hc_attn_write", 3, &pipe);
+                lw.hc_attn_mix = upload_f32(pfx, "hc_attn_mix", 9, &pipe);
+                lw.attn_norm = upload_f32(pfx, "attn_norm", kEmb, &pipe);
+                lw.is_gdn = has_t(pfx, "ssm_a");
+                lw.is_attn = !lw.is_gdn;
+                lw.has_ffn = has_t(pfx, "ffn_norm");
+                lw.is_moe = has_t(pfx, "hc_moe_read");
+                if (lw.is_gdn) {
+                    lw.gdn_idx = gdn_n++;
+                    lw.attn_q = upload_q8(pfx, "attn_q", 3072, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.attn_k = upload_q8(pfx, "attn_k", 9216, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.attn_v = upload_q8(pfx, "attn_v", 4608, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.attn_gate = upload_q8(pfx, "attn_gate", 1536, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.ssm_alpha = upload_q8(pfx, "ssm_alpha", 24, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.ssm_beta = upload_q8(pfx, "ssm_beta", 72, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.ssm_conv1d = upload_f32(pfx, "ssm_conv1d", 4 * 16896, &pipe);
+                    lw.ssm_dt = upload_f32(pfx, "ssm_dt.bias", 24, &pipe);
+                    lw.ssm_a = upload_f32(pfx, "ssm_a", 24, &pipe);
+                    lw.ssm_norm = upload_f32(pfx, "ssm_norm", 1536, &pipe);
+                    lw.attn_output = upload_q8(pfx, "attn_output", kEmb, 1536, tmp_c, tmp_s, &pipe);
                 } else {
-                    lw.ffn_up = upload_q8(pfx, "ffn_up", 12288, kEmb, tmp_c, tmp_s);
-                    lw.ffn_down = upload_q8(pfx, "ffn_down", kEmb, 12288, tmp_c, tmp_s);
+                    lw.attn_idx = attn_n++;
+                    if (capacity > 2048) {
+                        const string idx = pfx + "indexer.";
+                        lw.index_k = upload_q8(idx,"attn_k",128,kEmb,tmp_c,tmp_s,&pipe);
+                        lw.index_q = upload_q8(idx,"attn_q_b",512,kEmb,tmp_c,tmp_s,&pipe);
+                        lw.index_proj = upload_f32(idx,"proj",4*kEmb,&pipe);
+                        lw.index_kw = upload_f32(idx,"k_norm",128,&pipe);
+                        lw.index_kb = upload_f32(idx,"k_norm.bias",128,&pipe);
+                        lw.index_qw = upload_f32(idx,"q_norm",kEmb,&pipe);
+                        lw.index_qb = upload_f32(idx,"q_norm.bias",kEmb,&pipe);
+                    }
+                    lw.attn_q = upload_q8(pfx, "attn_q", 4096, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.attn_k = upload_q8(pfx, "attn_k", 256, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.attn_v = upload_q8(pfx, "attn_v", 256, kEmb, tmp_c, tmp_s, &pipe);
+                    lw.attn_output = upload_q8(pfx, "attn_output", kEmb, 4096, tmp_c, tmp_s, &pipe);
+                }
+                if (lw.has_ffn) {
+                    lw.hc_ffn_read = upload_f32(pfx, "hc_ffn_read", 3, &pipe);
+                    lw.hc_ffn_write = upload_f32(pfx, "hc_ffn_write", 3, &pipe);
+                    lw.hc_ffn_mix = upload_f32(pfx, "hc_ffn_mix", 9, &pipe);
+                    lw.ffn_norm = upload_f32(pfx, "ffn_norm", kEmb, &pipe);
+                    if (lw.is_moe) {
+                        lw.moe_idx = moe_n++;
+                        lw.hc_moe_read = upload_f32(pfx, "hc_moe_read", 3, &pipe);
+                        lw.ffn_pre_exp_norm = upload_f32(pfx, "ffn_pre_exp_norm", kEmb, &pipe);
+                        lw.ffn_routed_norm = upload_f32(pfx, "ffn_routed_norm", kHidden, &pipe);
+                        lw.exp_probs_b = upload_f32(pfx, "exp_probs_b.bias", kExperts, &pipe);
+                        lw.ffn_gate_inp = upload_f32(pfx, "ffn_gate_inp", (size_t)kExperts * kEmb, &pipe);
+                        lw.ffn_latent_down = upload_q8(pfx, "ffn_latent_down", kHidden, kEmb, tmp_c, tmp_s, &pipe);
+                        lw.ffn_latent_up = upload_q8(pfx, "ffn_latent_up", kEmb, kHidden, tmp_c, tmp_s, &pipe);
+                        lw.ffn_up_shexp = upload_q8(pfx, "ffn_up_shexp", kInter, kEmb, tmp_c, tmp_s, &pipe);
+                        lw.ffn_down_shexp = upload_q8(pfx, "ffn_down_shexp", kEmb, kInter, tmp_c, tmp_s, &pipe);
+                        lw.up_exps_host = get_t(pfx, "ffn_up_exps").data;
+                        lw.down_exps_host = get_t(pfx, "ffn_down_exps").data;
+                    } else {
+                        lw.ffn_up = upload_q8(pfx, "ffn_up", 12288, kEmb, tmp_c, tmp_s, &pipe);
+                        lw.ffn_down = upload_q8(pfx, "ffn_down", kEmb, 12288, tmp_c, tmp_s, &pipe);
+                    }
                 }
             }
+            pipe.sync_all();
         }
+        const double dense_s = std::chrono::duration<double>(clk::now() - td0).count();
+        if (cu_thread.joinable()) cu_thread.join();
+        if (cu_ex) std::rethrow_exception(cu_ex);
+        const double upload_wall_s = std::chrono::duration<double>(clk::now() - td0).count();
+        fprintf(stderr, "Nano upload: dense_gpu_repack=%.2f s, 5060m_init=%.2f s, overlapped_wall=%.2f s\n",
+                dense_s, cu_init_s, upload_wall_s);
 
         // Scratch & state buffers (sized to max_prefill_rows; default kBatch=64).
         if (max_prefill_rows > kBatch) {

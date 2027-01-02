@@ -78,6 +78,10 @@ add_executable(test_nano tests/test_nano.cpp)
 set_source_files_properties(tests/test_nano.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_nano PRIVATE scoria_core)
 
+add_executable(test_kq_repack tests/test_kq_repack.cpp)
+set_source_files_properties(tests/test_kq_repack.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_kq_repack PRIVATE scoria_core)
+
 add_executable(test_gdn tests/test_gdn.cpp)
 set_source_files_properties(tests/test_gdn.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_gdn PRIVATE scoria_core)
