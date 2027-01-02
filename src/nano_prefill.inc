@@ -32,8 +32,9 @@ void prefill_experts(int layer, int rows, PrefillStageView host, PrefillStageVie
 #ifdef SCORIA_CUDA
     if (cu_slot_of_layer[layer] >= 0) {
         t = clk::now();
-        for (int off = 0; off < rows; off += kNanoPrefillRows) {
-            const int chunk = std::min(kNanoPrefillRows, rows - off);
+        constexpr int kCuBatch = 512;
+        for (int off = 0; off < rows; off += kCuBatch) {
+            const int chunk = std::min(kCuBatch, rows - off);
             const int c_count = chunk * kTopK;
             auto* order = host.order;
             const int* c_ids = host.ids + off * kTopK;

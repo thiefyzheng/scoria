@@ -13,6 +13,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace scoria {
 namespace {
@@ -133,6 +134,214 @@ extern "C" __global__ void moe_down_combine_v2(
     }
 }
 
+// Exact E2M1 -> FP16x2 bits: {0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign from bit 3.
+__device__ __forceinline__ unsigned int e2m1_pair_f16x2(unsigned int n0, unsigned int n1) {
+    unsigned int h0 = ((__byte_perm(0x3e3c3800u, 0x46444240u, n0 & 7u) & 0xffu) << 8) | ((n0 & 8u) << 12);
+    unsigned int h1 = ((__byte_perm(0x3e3c3800u, 0x46444240u, n1 & 7u) & 0xffu) << 8) | ((n1 & 8u) << 12);
+    return h0 | (h1 << 16);
+}
+
+// Blackwell/Ada Tensor Core grouped-expert MXFP4 up+act: m16n8k16 FP16xFP16->FP32 with per-block FP32 E8M0 scaling.
+// Reads each expert's weights once for up to 8 sorted routes; 8 warps/CTA = 128 output rows -> Grid (32, n_grp), Block 256.
+// Note: e2m1_pair_f16x2 produces exact 1x E2M1 values, so scales use 1.0f * e8m0_to_f32 (unlike decode_e2m1_2x's 0.5f).
+extern "C" __global__ void moe_up_tc_g8(
+    const uint4* __restrict__ up_codes,
+    const unsigned char* __restrict__ up_scales,
+    const float* __restrict__ x_in,
+    const int* __restrict__ expert_ids,
+    int k_exp,
+    float* __restrict__ h_out,
+    const int* __restrict__ order,
+    const int* __restrict__ grp_off) {
+    __shared__ __align__(16) unsigned int xs[8][384];
+    const int grp = blockIdx.y;
+    const int g0 = grp_off[grp];
+    const int cnt = grp_off[grp + 1] - g0;
+    const int e = expert_ids[order[g0]];
+    for (int r = 0; r < cnt; ++r) {
+        const int tok = order[g0 + r] / k_exp;
+        const float2* src = reinterpret_cast<const float2*>(x_in + (size_t)tok * 768);
+        unsigned int* dst = xs[r];
+        for (int i = threadIdx.x; i < 384; i += 256) {
+            float2 v = src[i];
+            unsigned int h2;
+            asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(v.x), "f"(v.y));
+            dst[i] = h2;
+        }
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int row0 = blockIdx.x * 128 + warp * 16;
+    const int r_lo = row0 + gid;
+    const int r_hi = row0 + gid + 8;
+    const size_t base_lo = ((size_t)e * 4096 + (size_t)r_lo) * 24;
+    const size_t base_hi = ((size_t)e * 4096 + (size_t)r_hi) * 24;
+    const unsigned int* x_row = (gid < cnt) ? xs[gid] : xs[0];
+
+    const int sh_pair = (tid & 1) * 16;
+    const int q0 = tid >> 1;
+    const int q1 = 2 + q0;
+    const unsigned int* u_lo = reinterpret_cast<const unsigned int*>(up_codes + base_lo);
+    const unsigned int* u_hi = reinterpret_cast<const unsigned int*>(up_codes + base_hi);
+    const unsigned char* s_lo = up_scales + base_lo;
+    const unsigned char* s_hi = up_scales + base_hi;
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int b = 0; b < 24; ++b) {
+        const unsigned int w_lo0 = u_lo[b * 4 + q0] >> sh_pair;
+        const unsigned int w_lo1 = u_lo[b * 4 + q1] >> sh_pair;
+        const unsigned int w_hi0 = u_hi[b * 4 + q0] >> sh_pair;
+        const unsigned int w_hi1 = u_hi[b * 4 + q1] >> sh_pair;
+        const float sc_lo = e8m0_to_f32(s_lo[b]);
+        const float sc_hi = e8m0_to_f32(s_hi[b]);
+
+        unsigned int a0 = e2m1_pair_f16x2(w_lo0, w_lo0 >> 8);
+        unsigned int a1 = e2m1_pair_f16x2(w_hi0, w_hi0 >> 8);
+        unsigned int a2 = e2m1_pair_f16x2(w_lo1, w_lo1 >> 8);
+        unsigned int a3 = e2m1_pair_f16x2(w_hi1, w_hi1 >> 8);
+        unsigned int b0 = x_row[b * 16 + tid];
+        unsigned int b1 = x_row[b * 16 + 4 + tid];
+        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+        a0 = e2m1_pair_f16x2(w_lo0 >> 4, w_lo0 >> 12);
+        a1 = e2m1_pair_f16x2(w_hi0 >> 4, w_hi0 >> 12);
+        a2 = e2m1_pair_f16x2(w_lo1 >> 4, w_lo1 >> 12);
+        a3 = e2m1_pair_f16x2(w_hi1 >> 4, w_hi1 >> 12);
+        b0 = x_row[b * 16 + 8 + tid];
+        b1 = x_row[b * 16 + 12 + tid];
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+        acc0 = fmaf(d0, sc_lo, acc0);
+        acc1 = fmaf(d1, sc_lo, acc1);
+        acc2 = fmaf(d2, sc_hi, acc2);
+        acc3 = fmaf(d3, sc_hi, acc3);
+    }
+    const int c0 = 2 * tid, c1 = 2 * tid + 1;
+    if (c0 < cnt) {
+        const int sl = order[g0 + c0];
+        float t0 = 16.f * tanhf(fmaxf(0.f, acc0) * 0.0625f);
+        float t2 = 16.f * tanhf(fmaxf(0.f, acc2) * 0.0625f);
+        h_out[(size_t)sl * 4096 + r_lo] = t0 * t0;
+        h_out[(size_t)sl * 4096 + r_hi] = t2 * t2;
+    }
+    if (c1 < cnt) {
+        const int sl = order[g0 + c1];
+        float t1 = 16.f * tanhf(fmaxf(0.f, acc1) * 0.0625f);
+        float t3 = 16.f * tanhf(fmaxf(0.f, acc3) * 0.0625f);
+        h_out[(size_t)sl * 4096 + r_lo] = t1 * t1;
+        h_out[(size_t)sl * 4096 + r_hi] = t3 * t3;
+    }
+}
+
+// Blackwell/Ada Tensor Core grouped-expert MXFP4 down: 4 warps/CTA = 64 output rows -> Grid (12, n_grp), Block 128.
+// Tiles K=4096 in 8 passes of 16 blocks (512 f16 -> 8 KiB smem).
+extern "C" __global__ void moe_dn_tc_g8(
+    const uint4* __restrict__ dn_codes,
+    const unsigned char* __restrict__ dn_scales,
+    const float* __restrict__ h_in,
+    const int* __restrict__ expert_ids,
+    const float* __restrict__ expert_wts,
+    float* __restrict__ d_out,
+    const int* __restrict__ order,
+    const int* __restrict__ grp_off) {
+    __shared__ __align__(16) unsigned int hs[8][256];
+    const int grp = blockIdx.y;
+    const int g0 = grp_off[grp];
+    const int cnt = grp_off[grp + 1] - g0;
+    const int e = expert_ids[order[g0]];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int row0 = blockIdx.x * 64 + warp * 16;
+    const int r_lo = row0 + gid;
+    const int r_hi = row0 + gid + 8;
+    const size_t base_lo = ((size_t)e * 768 + (size_t)r_lo) * 128;
+    const size_t base_hi = ((size_t)e * 768 + (size_t)r_hi) * 128;
+    const unsigned int* u_lo = reinterpret_cast<const unsigned int*>(dn_codes + base_lo);
+    const unsigned int* u_hi = reinterpret_cast<const unsigned int*>(dn_codes + base_hi);
+    const unsigned char* s_lo = dn_scales + base_lo;
+    const unsigned char* s_hi = dn_scales + base_hi;
+    const unsigned int* h_row = (gid < cnt) ? hs[gid] : hs[0];
+    const int sh_pair = (tid & 1) * 16;
+    const int q0 = tid >> 1, q1 = 2 + q0;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+
+    for (int kt = 0; kt < 128; kt += 16) {
+        for (int r = 0; r < cnt; ++r) {
+            const int sl = order[g0 + r];
+            const float2* src = reinterpret_cast<const float2*>(h_in + (size_t)sl * 4096 + kt * 32);
+            unsigned int* dst = hs[r];
+            for (int i = threadIdx.x; i < 256; i += 128) {
+                float2 v = src[i];
+                unsigned int h2;
+                asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(v.x), "f"(v.y));
+                dst[i] = h2;
+            }
+        }
+        __syncthreads();
+        #pragma unroll 4
+        for (int bi = 0; bi < 16; ++bi) {
+            const int b = kt + bi;
+            const unsigned int w_lo0 = u_lo[b * 4 + q0] >> sh_pair;
+            const unsigned int w_lo1 = u_lo[b * 4 + q1] >> sh_pair;
+            const unsigned int w_hi0 = u_hi[b * 4 + q0] >> sh_pair;
+            const unsigned int w_hi1 = u_hi[b * 4 + q1] >> sh_pair;
+            const float sc_lo = e8m0_to_f32(s_lo[b]);
+            const float sc_hi = e8m0_to_f32(s_hi[b]);
+
+            unsigned int a0 = e2m1_pair_f16x2(w_lo0, w_lo0 >> 8);
+            unsigned int a1 = e2m1_pair_f16x2(w_hi0, w_hi0 >> 8);
+            unsigned int a2 = e2m1_pair_f16x2(w_lo1, w_lo1 >> 8);
+            unsigned int a3 = e2m1_pair_f16x2(w_hi1, w_hi1 >> 8);
+            unsigned int b0 = h_row[bi * 16 + tid];
+            unsigned int b1 = h_row[bi * 16 + 4 + tid];
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+            a0 = e2m1_pair_f16x2(w_lo0 >> 4, w_lo0 >> 12);
+            a1 = e2m1_pair_f16x2(w_hi0 >> 4, w_hi0 >> 12);
+            a2 = e2m1_pair_f16x2(w_lo1 >> 4, w_lo1 >> 12);
+            a3 = e2m1_pair_f16x2(w_hi1 >> 4, w_hi1 >> 12);
+            b0 = h_row[bi * 16 + 8 + tid];
+            b1 = h_row[bi * 16 + 12 + tid];
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+            acc0 = fmaf(d0, sc_lo, acc0);
+            acc1 = fmaf(d1, sc_lo, acc1);
+            acc2 = fmaf(d2, sc_hi, acc2);
+            acc3 = fmaf(d3, sc_hi, acc3);
+        }
+        __syncthreads();
+    }
+    const int c0 = 2 * tid, c1 = 2 * tid + 1;
+    if (c0 < cnt) {
+        const int sl = order[g0 + c0];
+        const float w = expert_wts[sl];
+        d_out[(size_t)sl * 768 + r_lo] = acc0 * w;
+        d_out[(size_t)sl * 768 + r_hi] = acc2 * w;
+    }
+    if (c1 < cnt) {
+        const int sl = order[g0 + c1];
+        const float w = expert_wts[sl];
+        d_out[(size_t)sl * 768 + r_lo] = acc1 * w;
+        d_out[(size_t)sl * 768 + r_hi] = acc3 * w;
+    }
+}
+
 // Restore the router order after grouping the batch by expert.
 extern "C" __global__ void combine_routes(const float* parts, float* out, int k) {
     const int d = blockIdx.x * 256 + threadIdx.x;
@@ -173,6 +382,7 @@ constexpr size_t kCodesBytes = kNumBlocksPerTensor * 16ull;               // 768
 constexpr size_t kScalesBytes = kNumBlocksPerTensor;                      //  48 MiB
 constexpr int kMaxLayers = 4;
 constexpr int kKexp = 10;
+constexpr int kMaxBatchRows = 512;
 
 void repack_soa(const uint8_t* src, uint8_t* dst_c, uint8_t* dst_s) {
     #pragma omp parallel for schedule(static)
@@ -188,6 +398,8 @@ struct State {
     CUmodule mod = nullptr;
     CUfunction fn_up = nullptr;
     CUfunction fn_down = nullptr;
+    CUfunction fn_up_g8 = nullptr;
+    CUfunction fn_down_g8 = nullptr;
     CUfunction fn_combine = nullptr;
     CUfunction fn_copy_f32 = nullptr;
     CUfunction fn_f16_to_f32 = nullptr;
@@ -207,7 +419,9 @@ struct State {
     float* d_x = nullptr;
     int* d_ids = nullptr;
     int* d_order = nullptr;
+    int* d_grp = nullptr;
     float* d_wts = nullptr;
+    std::vector<int> h_grp;
 
     void* h_base = nullptr;
     void* h_dev_base = nullptr;
@@ -301,16 +515,20 @@ Nano5060m::Nano5060m() {
     DRCK(cuModuleGetFunction(&s->fn_combine, s->mod, "combine_routes"));
     DRCK(cuModuleGetFunction(&s->fn_up, s->mod, "moe_up_act_v2"));
     DRCK(cuModuleGetFunction(&s->fn_down, s->mod, "moe_down_combine_v2"));
+    DRCK(cuModuleGetFunction(&s->fn_up_g8, s->mod, "moe_up_tc_g8"));
+    DRCK(cuModuleGetFunction(&s->fn_down_g8, s->mod, "moe_dn_tc_g8"));
     DRCK(cuModuleGetFunction(&s->fn_copy_f32, s->mod, "copy_f32"));
     DRCK(cuModuleGetFunction(&s->fn_f16_to_f32, s->mod, "f16_to_f32"));
     DRCK(cuModuleGetFunction(&s->fn_f32_to_f16, s->mod, "f32_to_f16"));
 
-    CUCK(cudaMalloc(&s->d_h, kNanoPrefillRows * (size_t)kKexp * 4096 * sizeof(float)));
-    CUCK(cudaMalloc(&s->d_out, kNanoPrefillRows * kKexp * 768 * sizeof(float)));
-    CUCK(cudaMalloc(&s->d_x, kNanoPrefillRows * 768 * sizeof(float)));
-    CUCK(cudaMalloc(&s->d_order, kNanoPrefillRows * kKexp * sizeof(int)));
-    CUCK(cudaMalloc(&s->d_ids, kNanoPrefillRows * kKexp * sizeof(int)));
-    CUCK(cudaMalloc(&s->d_wts, kNanoPrefillRows * kKexp * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_h, (size_t)kMaxBatchRows * kKexp * 4096 * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_out, (size_t)kMaxBatchRows * kKexp * 768 * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_x, (size_t)kMaxBatchRows * 768 * sizeof(float)));
+    CUCK(cudaMalloc(&s->d_order, (size_t)kMaxBatchRows * kKexp * sizeof(int)));
+    CUCK(cudaMalloc(&s->d_grp, ((size_t)kMaxBatchRows * kKexp + 1) * sizeof(int)));
+    CUCK(cudaMalloc(&s->d_ids, (size_t)kMaxBatchRows * kKexp * sizeof(int)));
+    CUCK(cudaMalloc(&s->d_wts, (size_t)kMaxBatchRows * kKexp * sizeof(float)));
+    s->h_grp.reserve((size_t)kMaxBatchRows * kKexp + 1);
     state_ = s;
 }
 
@@ -336,6 +554,7 @@ Nano5060m::~Nano5060m() {
     if (s->d_out) (void)cudaFree(s->d_out);
     if (s->d_x) (void)cudaFree(s->d_x);
     if (s->d_order) (void)cudaFree(s->d_order);
+    if (s->d_grp) (void)cudaFree(s->d_grp);
     if (s->d_ids) (void)cudaFree(s->d_ids);
     if (s->d_wts) (void)cudaFree(s->d_wts);
     if (s->st) (void)cudaStreamDestroy(s->st);
@@ -423,22 +642,36 @@ void Nano5060m::launch_layer(int slot, bool fp16_io) {
 }
 
 // Both CUDA kernels already index their inputs by token. Copy the full
-// contiguous tile once instead of reading host-mapped activations per CTA.
+// contiguous tile once instead of reading host-mapped activations per CTA,
+// and pack consecutive same-expert sorted routes into groups of up to 8 so
+// each expert's MXFP4 weights are read once per group.
 void Nano5060m::launch_batch(int slot, int rows, const float* latent, const int* ids,
                              const float* weights, const int* order, float* output) {
     auto* s = (State*)state_;
     CUCK(cudaSetDevice(0));
     int k = kKexp;
-    const int routes = rows*k;
-    const size_t bytes = rows*768*sizeof(float);
+    const int routes = rows * k;
+    const size_t bytes = (size_t)rows * 768 * sizeof(float);
+    s->h_grp.clear();
+    int i = 0;
+    while (i < routes) {
+        s->h_grp.push_back(i);
+        const int e = ids[order[i]];
+        int j = i + 1;
+        while (j < routes && j - i < 8 && ids[order[j]] == e) ++j;
+        i = j;
+    }
+    s->h_grp.push_back(routes);
+    const int n_grp = (int)s->h_grp.size() - 1;
     CUCK(cudaMemcpyAsync(s->d_x, latent, bytes, cudaMemcpyHostToDevice, s->st));
-    CUCK(cudaMemcpyAsync(s->d_ids, ids, routes*sizeof(int), cudaMemcpyHostToDevice, s->st));
-    CUCK(cudaMemcpyAsync(s->d_wts, weights, routes*sizeof(float), cudaMemcpyHostToDevice, s->st));
-    CUCK(cudaMemcpyAsync(s->d_order, order, routes*sizeof(int), cudaMemcpyHostToDevice, s->st));
-    void* up[] = {&s->d_up_c[slot], &s->d_up_s[slot], &s->d_x, &s->d_ids, &k, &s->d_h, &s->d_order};
-    DRCK(cuLaunchKernel(s->fn_up, 128, routes, 1, 256, 1, 1, 0, (CUstream)s->st, up, nullptr));
-    void* down[] = {&s->d_dn_c[slot], &s->d_dn_s[slot], &s->d_h, &s->d_ids, &s->d_wts, &k, &s->d_out, &s->d_order};
-    DRCK(cuLaunchKernel(s->fn_down, 48, routes, 1, 256, 1, 1, 0, (CUstream)s->st, down, nullptr));
+    CUCK(cudaMemcpyAsync(s->d_ids, ids, (size_t)routes * sizeof(int), cudaMemcpyHostToDevice, s->st));
+    CUCK(cudaMemcpyAsync(s->d_wts, weights, (size_t)routes * sizeof(float), cudaMemcpyHostToDevice, s->st));
+    CUCK(cudaMemcpyAsync(s->d_order, order, (size_t)routes * sizeof(int), cudaMemcpyHostToDevice, s->st));
+    CUCK(cudaMemcpyAsync(s->d_grp, s->h_grp.data(), s->h_grp.size() * sizeof(int), cudaMemcpyHostToDevice, s->st));
+    void* up[] = {&s->d_up_c[slot], &s->d_up_s[slot], &s->d_x, &s->d_ids, &k, &s->d_h, &s->d_order, &s->d_grp};
+    DRCK(cuLaunchKernel(s->fn_up_g8, 32, n_grp, 1, 256, 1, 1, 0, (CUstream)s->st, up, nullptr));
+    void* down[] = {&s->d_dn_c[slot], &s->d_dn_s[slot], &s->d_h, &s->d_ids, &s->d_wts, &s->d_out, &s->d_order, &s->d_grp};
+    DRCK(cuLaunchKernel(s->fn_down_g8, 12, n_grp, 1, 128, 1, 1, 0, (CUstream)s->st, down, nullptr));
     void* reduce[] = {&s->d_out, &s->d_x, &k};
     DRCK(cuLaunchKernel(s->fn_combine, 3, rows, 1, 256, 1, 1, 0, (CUstream)s->st, reduce, nullptr));
     CUCK(cudaMemcpyAsync(output, s->d_x, bytes, cudaMemcpyDeviceToHost, s->st));
